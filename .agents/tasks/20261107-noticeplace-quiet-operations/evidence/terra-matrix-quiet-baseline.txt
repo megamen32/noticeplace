@@ -1,0 +1,21 @@
+FF.F.FFFFFFFFFFFFFFF                                                     [100%]
+=========================== short test summary info ============================
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_consumer_token_schedules_operator_policy_and_ack_cancels_phone
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_each_consumer_default_quiet_hours_defer_calls_but_not_messages
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_generic_policy_accepts_vk_message_as_an_independent_spoke
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_generic_policy_repeat_budget_then_schedules_successor
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_generic_policy_schedules_only_root_step_initially
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_incident_matrix_destination_comes_from_the_server_policy
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_legacy_event_is_assigned_to_a_builtin_profile
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_matrix_delivery_may_not_leave_the_explicit_matrix_route
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_matrix_only_policy_denies_every_non_matrix_transport_for_its_incident
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_matrix_only_policy_keeps_a_refused_delivery_inside_matrix
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_matrix_repeat_stays_inside_the_explicit_route
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_matrix_reply_binds_only_to_the_notice_it_answers
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_matrix_reply_is_consumed_once_and_never_acks_twice
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_matrix_reply_needs_a_declared_sender_in_the_route
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_matrix_reply_needs_a_known_notice_and_a_declared_sender
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_matrix_reply_never_binds_across_consumers
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_matrix_stage_is_scheduled_after_its_operator_deadline_and_ack_cancels_it
+FAILED tests/test_consumer_policy.py::ConsumerPolicyTests::test_producer_cannot_override_consumer_policy_or_legacy_route
+18 failed, 2 passed in 24.89s

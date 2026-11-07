@@ -1,0 +1,50 @@
+(Linux uses --headless by default. To override, use --headed / --gui. For Xvfb mode instead, use --xvfb. Or you can hide this info by using --headless / --headless2 / --uc.)
+F...........F                                                            [100%]
+=================================== FAILURES ===================================
+_____ test_explicit_empty_quiet_hours_admits_only_authorized_matrix_route ______
+
+center = <notification_center.core.NotificationCenter object at 0x710479087cd0>
+
+    def test_explicit_empty_quiet_hours_admits_only_authorized_matrix_route(center):
+        consumer, created, claims = arrange(center)
+        assert center.get_consumer(consumer['id'])['quiet_hours'] == []
+        assert len(claims) == 1
+        matrix, row = deliver(center, claims[0])
+>       assert row['status'] == 'sent', row['last_error']
+E       AssertionError: Автоматический звонок отменён: тихие часы
+E       assert 'cancelled' == 'sent'
+E         
+E         - sent
+E         + cancelled
+
+tests/test_s13_matrix_qa_quiet_hours.py:72: AssertionError
+_________ test_unknown_matrix_result_does_not_schedule_phone_or_retry __________
+
+center = <notification_center.core.NotificationCenter object at 0x7104787bf310>
+
+    def test_unknown_matrix_result_does_not_schedule_phone_or_retry(center):
+        _, created, claims = arrange(center)
+        matrix, row = deliver(center, claims[0], {'answered': None, 'uncertain': True})
+>       matrix.send.assert_called_once()
+
+tests/test_s13_matrix_qa_quiet_hours.py:122: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <Mock name='mock.send' id='124264010153792'>
+
+    def assert_called_once(self):
+        """assert that the mock was called only once.
+        """
+        if not self.call_count == 1:
+            msg = ("Expected '%s' to have been called once. Called %s times.%s"
+                   % (self._mock_name or 'mock',
+                      self.call_count,
+                      self._calls_repr()))
+>           raise AssertionError(msg)
+E           AssertionError: Expected 'send' to have been called once. Called 0 times.
+
+/usr/lib/python3.10/unittest/mock.py:908: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_s13_matrix_qa_quiet_hours.py::test_explicit_empty_quiet_hours_admits_only_authorized_matrix_route
+FAILED tests/test_s13_matrix_qa_quiet_hours.py::test_unknown_matrix_result_does_not_schedule_phone_or_retry
+2 failed, 11 passed in 13.18s

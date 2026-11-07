@@ -1,6 +1,6 @@
 {
   "created_at": "2026-11-07T20:05:08+00:00",
-  "details": "Published ccb8e326 core/HTTP fixes independently matched installed release metadata and source hashes on100/44/88. Exactly one new authorized consumer intake qa-s13-ack-20261108-a35157bc -> dlv_aecc5500b37d4fca93daf7c5fe1dac00 was cancelled by global quiet-hours guard BEFORE adapter admission (http_api.py:1247-1258); incident open, no ACK, result_json null. This is NOT evidence of ACK regression and does not accept/falsify the fix. QA consumer quiet_hours_json=[]; global android_phone_quiet_start_hour=0/end=12 applies to every .call. Acceptance remains unproven; no replay or second canary. Evidence: evidence/terra-matrix.md.",
+  "details": "ACK fix ccb8e326 installed on100/44/88; its prior sole canary was cancelled before UserIO by global quiet hours. Owner-assigned HTTP guard repair now source GREEN for exact persisted QA consumer and A→B route only: 16 new regressions and69 existing delivery-worker tests pass. Empty quiet_hours=[] is no consumer restriction; None inherits defaults. Human/unverified routes and global kill switch remain blocked. 18 unchanged consumer-policy failures match baseline exactly. Detached source commit is for Lead integration/install only; no push/deploy/live replay. ACK consumer acceptance remains unproven pending installation and a fresh authorized canary. evidence/terra-matrix.md and terra-matrix-quiet-{red,green,baseline}.txt.",
   "events": [
     {
       "action": "register",
@@ -21,6 +21,15 @@
         "details": "Published ccb8e326 core/HTTP fixes independently matched installed release metadata and source hashes on100/44/88. Exactly one new authorized consumer intake qa-s13-ack-20261108-a35157bc -> dlv_aecc5500b37d4fca93daf7c5fe1dac00 was cancelled by global quiet-hours guard BEFORE adapter admission (http_api.py:1247-1258); incident open, no ACK, result_json null. This is NOT evidence of ACK regression and does not accept/falsify the fix. QA consumer quiet_hours_json=[]; global android_phone_quiet_start_hour=0/end=12 applies to every .call. Acceptance remains unproven; no replay or second canary. Evidence: evidence/terra-matrix.md."
       },
       "reason": ""
+    },
+    {
+      "action": "update",
+      "actor": "Terra S13 guard source fix",
+      "at": "2026-11-07T22:03:15.839310+00:00",
+      "changes": {
+        "details": "ACK fix ccb8e326 installed on100/44/88; its prior sole canary was cancelled before UserIO by global quiet hours. Owner-assigned HTTP guard repair now source GREEN for exact persisted QA consumer and A→B route only: 16 new regressions and69 existing delivery-worker tests pass. Empty quiet_hours=[] is no consumer restriction; None inherits defaults. Human/unverified routes and global kill switch remain blocked. 18 unchanged consumer-policy failures match baseline exactly. Detached source commit is for Lead integration/install only; no push/deploy/live replay. ACK consumer acceptance remains unproven pending installation and a fresh authorized canary. evidence/terra-matrix.md and terra-matrix-quiet-{red,green,baseline}.txt."
+      },
+      "reason": "Owner assigned narrow HTTP fix; keep ACK business acceptance open until installed consumer proof."
     }
   ],
   "id": "Bd90883307716438db9b8",
@@ -29,5 +38,5 @@
   "source": "S13 consumer dlv_63f26414e3164357bea25761a188ca99; tests/test_delivery_worker.py::test_confirmed_matrix_answer_acknowledges_only_that_incident",
   "status": "open",
   "title": "ACK Matrix отменяет уже выполненный звонок и теряет квитанцию",
-  "updated_at": "2026-11-07T21:52:39+00:00"
+  "updated_at": "2026-11-07T22:03:15.839310+00:00"
 }
