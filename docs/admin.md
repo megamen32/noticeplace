@@ -1,5 +1,25 @@
 # NoticePlace operator console
 
+## Managed operator console
+
+Open [Notice Place](https://notify.bezrabotnyi.com/admin/). After SSO,
+nginx strips the `/admin/` prefix and sends requests to the operator console
+service, `noticeplace-console-api.service` on port 8094. The public landing
+links to this entry. The producer API and HTTP MCP remain separate.
+
+The source of the managed console is
+[`ServersAdministartion/automation/noticeplace-console`](https://github.com/megamen32/ServersAdministartion/tree/main/automation/noticeplace-console).
+The browser panel is in its `panel/` directory and shares a deployment with
+`console_api.py` and `mesh_data.py`. See the
+[canonical inventory entry](https://github.com/megamen32/ServersAdministartion/blob/main/docs/inventory/sites/notify.md#operator-console-on-the-canonical-address-2026-10-26)
+for routing, verification and rollback.
+
+## Built-in admin listener for a standalone installation
+
+This repository also provides `bin/notify-center-admin`; the sections below
+document that listener. It is a separate implementation and is retired on
+the managed public service.
+
 `GET /` redirects to `/admin/`. `/admin/` is the protected operator surface,
 not a producer API. Nginx uses the existing `auth.bezrabotnyi.com` login flow,
 then overwrites `X-Notify-Admin: 1` before proxying to the loopback-only admin
@@ -105,6 +125,58 @@ Matrix, Android Telegram, and Android phone calls are optional real adapter
 paths. An unconfigured or failed adapter is a retryable delivery failure. A
 successful HTTP/GPTAdmin response proves adapter acceptance only, not that a
 phone carrier connected or a person answered.
+
+### Цепочка консьюмера
+
+Откройте **Доставка → Консьюмеры → Настроить**. Выберите шаблон или
+измените порядок, канал, адресата и интервалы шагов. Проверьте цепочку
+в предпросмотре и сохраните. Предпросмотр проверяет настройки и не
+отправляет уведомлений. Встроенные профили открываются для просмотра.
+
+Новый инцидент получает текущую версию цепочки. Повторное событие,
+попавшее в открытый инцидент, и все последующие попытки доставки этого
+инцидента используют ранее выбранную версию. У инцидентов, созданных до
+обновления, версия 0 соответствует цепочке, сохранённой до первого
+редактирования. Идентификатор и токен консьюмера сохраняются. При конфликте
+версий перечитайте настройки перед сохранением.
+
+При штатном обновлении сначала обновите все узлы, которые принимают
+инциденты или выполняют доставки, затем установите консоль с редактором.
+После первой правки цепочки откат к воркеру без поддержки версий требует
+отдельного плана восстановления. Такой воркер читает только текущую цепочку.
+
+### Подключение проекта и замена токена
+
+В разделе «Подключения» создайте профиль проекта. Для первого теста
+используйте комнату Matrix с доступом у настроенной учётной записи.
+Сохраните выданный токен в хранилище секретов проекта как
+`NOTIFY_CENTER_TOKEN`. Консоль показывает его один раз.
+
+В блоке «Доставка и токены» нажмите «Отправить тестовое сообщение».
+Тест проверяет выданный токен и отправляет одно уведомление в комнату
+первого шага. Шаг должен быть сообщением Matrix. Тест соблюдает тихие
+часы и не запускает эскалацию. Консоль показывает очередь, отказ,
+неизвестный исход или квитанцию Matrix. Квитанция доступна после
+перезагрузки страницы. У повтора запроса с потерянным ответом сохраняется
+исходный ключ операции.
+
+Для замены откройте нужный источник и выпустите новый токен. Пока идёт
+замена, работают оба токена. Обновите секрет у источника, проверьте его
+и нажмите «Отключить старый токен». Если новый токен потерян или источник
+пока не готов, отмените замену. Идентификатор профиля, его политика и
+история остаются связаны с тем же консьюмером.
+
+Установите версию с поддержкой замены токенов на всех приёмниках до
+включения новой консоли. Перед откатом на версию без поддержки двух
+токенов завершите замену либо верните потребителя на действующий токен и
+отмените замену. После завершённой замены активный токен читается из
+той же записи профиля и предыдущими версиями.
+
+### Сохранённые виды журнала
+
+Примените фильтры в «Инцидентах», затем сохраните вид под именем.
+Открытие вида восстанавливает фильтры и сортировку на первой странице.
+Виды хранятся в этом браузере для текущего адреса консоли.
 
 ## What remains server-owned
 

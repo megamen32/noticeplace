@@ -21,8 +21,9 @@ from zoneinfo import ZoneInfo
 
 from .agentcall_phone import AgentCallPhoneAdapter
 from .android_phone import AndroidPhoneAdapter, AndroidPhoneConfig
-from .core import (AuthorizationError, IdempotencyConflict, NotificationCenter,
-                   NotificationCenterError, RECONCILIATION_PENDING, ValidationError)
+from .core import (CONNECTION_TEST_EVENT, RECONCILIATION_PENDING,
+                   AuthorizationError, IdempotencyConflict, NotificationCenter,
+                   NotificationCenterError, ValidationError)
 from .gptadmin_phone import GptAdminPhoneAdapter
 from .gptadmin_agent import DirectHealthRemediationAdapter, DurableHealthRemediationAdapter, GptAdminAgentJobAdapter
 from .health_workflow import HealthWorkflow, TelegramHealthPlanCodec, health_plan_keyboard as health_plan_keyboard_cards, normalize_health_recommendation, sanitize_bounded_text, validate_health_plans
@@ -1316,6 +1317,8 @@ class DeliveryWorker:
         """Deliver one claimed job; callers may run this in a bounded worker pool."""
         call_reserved = False
         agent_reserved = False
+        connection_test = False
+        message_reserved = False
         try:
             from .incident_call_chain import intended
             if intended(delivery) and call_chain_metadata(delivery) is None:
@@ -1323,6 +1326,11 @@ class DeliveryWorker:
                     claimed_at=delivery.get('claimed_at'),attempt=delivery.get('attempt'))
                 return
             payload = self._center.delivery_payload(delivery)
+            connection_test = (
+                delivery["channel"] == "matrix.message"
+                and payload["incident"].get("event_type") == CONNECTION_TEST_EVENT
+                and str(delivery["delivery_key"]).endswith(":connection-test")
+            )
             if str(delivery["channel"]).endswith(".call") and not self._automatic_calls_enabled():
                 self._center.complete_delivery(delivery["id"], "cancelled", "automatic calls disabled by operator")
                 return
@@ -1493,6 +1501,7 @@ class DeliveryWorker:
                     attempt=int(delivery["attempt"]),
                 ):
                     return
+                message_reserved = True
                 result = adapter.send(payload, str(delivery["delivery_key"]))
                 if isinstance(result, Mapping) and str(result.get("outcome") or "") == RECONCILIATION_PENDING:
                     self._center.complete_delivery(
@@ -1678,6 +1687,15 @@ class DeliveryWorker:
                 claimed_at=delivery.get("claimed_at"), attempt=delivery.get("attempt"),
             )
         except Exception as error:
+            if connection_test:
+                rejected = not message_reserved or isinstance(error, MatrixDeliveryRejected)
+                self._center.complete_delivery(
+                    delivery["id"], "failed" if rejected else "uncertain",
+                    "Matrix connection test did not return a receipt",
+                    claimed_at=delivery.get("claimed_at"), attempt=delivery.get("attempt"),
+                    schedule_failure_neighbours=False,
+                )
+                return
             from .incident_call_chain import metadata
             from .core import IncidentModelConfigurationError
             if isinstance(error, IncidentModelConfigurationError):
@@ -2096,8 +2114,7 @@ def complete_bound_matrix_question(
     if pending["mode"] != "question":
         return {**pending, "status": "skipped_unsupported_mode"}
     if actor not in set(request.get("allowed_actors") or []):
-        incident = center.get_incident(incident_id) or {}
-        scope = center.consumer_matrix_scope(str(incident.get("consumer_id") or "")) if incident.get("consumer_id") else None
+        scope = center.incident_matrix_scope(incident_id)
         declared = {f"matrix:{str(sender).strip()}" for sender in ((scope or {}).get("senders") or [])}
         if actor not in declared:
             return {**pending, "status": "sender_not_allowed"}
@@ -3297,6 +3314,18 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                 if len(parts) == 6 and parts[:3] == ["", "v1", "incidents"] and parts[4] == "health":
                     incident_id, action = parts[3], parts[5]
                     center.authorize_incident(token, incident_id)
+                    recommendation = normalize_health_recommendation(body.get("recommendation")) if action == "plans" else None
+                    auto_select = bool(recommendation and not recommendation["needs_human"] and recommendation["plan_id"])
+                    if action in {"plans", "select"}:
+                        role = center._token_scope(token).get("incident_role")
+                        if role == "verifier":
+                            raise AuthorizationError("source verification credentials cannot schedule remediation plans")
+                        # A source-managed incident already has a repair-first
+                        # route. A callback can report work, but cannot use the
+                        # legacy plan API to start another executor for it.
+                        if (role == "executor" and (action == "select" or auto_select)
+                                and center.incident_lifecycle(incident_id) is not None):
+                            raise AuthorizationError("executor credentials cannot schedule legacy remediation for a source-managed incident")
                     key = self.headers.get("Idempotency-Key") or ""
                     actor = str(body.get("actor") or "api")
                     if action == "work-finished":
@@ -3323,8 +3352,7 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                         # tap. Fail-open: only an explicit needs_human=false
                         # with a pinned plan id auto-selects; any conflict
                         # leaves the operator-facing selection card untouched.
-                        recommendation = normalize_health_recommendation(body.get("recommendation"))
-                        if recommendation is not None and recommendation["needs_human"] is False and recommendation["plan_id"]:
+                        if auto_select:
                             try:
                                 health_workflow.select_plan(
                                     incident_id,

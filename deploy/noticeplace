@@ -28,6 +28,7 @@ Usage: sudo ./deploy/noticeplace COMMAND [OPTIONS]
 Commands:
   install       Install a versioned release; start when configuration is ready
   upgrade       Install a new release while preserving configuration and data
+  enable-api-rollout  Install and enable the quorum-coordinated API updater
   rollback      Switch to the previous managed release
   start         Enable and start the two persistent NoticePlace services
   stop          Stop the two persistent NoticePlace services
@@ -93,6 +94,9 @@ release=$id
 revision=${id#*-}
 installed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
+    if [[ $DEPLOY_REVISION =~ ^[0-9a-f]{40}$ ]]; then
+        printf 'source_revision=%s\n' "$DEPLOY_REVISION" >>"$release/.noticeplace-release"
+    fi
     # The runtime services use a dedicated unprivileged account. Source
     # checkouts may use a restrictive umask, so normalize public release
     # readability without widening write permissions.
@@ -211,15 +215,48 @@ verify_publication() {
     timeout 30 "${publisher[@]}" -c safe.directory="$SOURCE_ROOT" -C "$SOURCE_ROOT" fetch --no-tags "$remote" refs/heads/main || die "publication verification failed; upgrade was not started"
     published=$(git -c safe.directory="$SOURCE_ROOT" -C "$SOURCE_ROOT" rev-parse FETCH_HEAD) || die "published source unavailable; upgrade was not started"
     git -c safe.directory="$SOURCE_ROOT" -C "$SOURCE_ROOT" merge-base --is-ancestor "$revision" "$published" || die "agreed source SHA is not published; upgrade was not started"
-    collisions=$(git -c safe.directory="$SOURCE_ROOT" -C "$SOURCE_ROOT" diff --name-only "$revision" "$published" -- bin notification_center deploy scripts package.json) || die "source verification failed; upgrade was not started"
-    [[ -z $collisions ]] || die "published runtime inputs changed after agreed SHA; upgrade was not started"
+    if mesh_api_alias; then
+        # Native mesh upgrades belong to the quorum rollout, not an arbitrary
+        # main commit with the same version. Check the CAS and immutable tag
+        # before staging anything. Newer main commits do not invalidate a tag.
+        local candidate_version active_version tag refs tag_revision stable_version
+        stable_version='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+        [[ -n ${NOTICEPLACE_EXPECTED_RELEASE:-} ]] ||
+            die "mesh upgrade requires the published release and quorum rollout; upgrade was not started"
+        [[ $(readlink -f "$APP_ROOT") == "$NOTICEPLACE_EXPECTED_RELEASE" ]] ||
+            die "installed API changed after rollout admission; upgrade was not started"
+        candidate_version=$(git -c safe.directory="$SOURCE_ROOT" -C "$SOURCE_ROOT" show "$revision:VERSION") ||
+            die "candidate version unavailable; upgrade was not started"
+        active_version=$(cat "$APP_ROOT/VERSION") ||
+            die "installed version unavailable; upgrade was not started"
+        [[ $candidate_version =~ $stable_version && $active_version =~ $stable_version ]] ||
+            die "invalid stable API version; upgrade was not started"
+        [[ $candidate_version != "$active_version" &&
+            $(printf '%s\n%s\n' "$active_version" "$candidate_version" | sort -V | tail -n 1) == "$candidate_version" ]] ||
+            die "mesh API upgrade must increase the version; upgrade was not started"
+        tag="refs/tags/v$candidate_version"
+        refs=$(timeout 30 "${publisher[@]}" -c safe.directory="$SOURCE_ROOT" -C "$SOURCE_ROOT" ls-remote --tags "$remote" "$tag" "$tag^{}") ||
+            die "release tag verification failed; upgrade was not started"
+        tag_revision=$(awk -v tag="$tag" '$2 == tag { plain=$1 } $2 == tag "^{}" { peeled=$1 } END { print (peeled ? peeled : plain) }' <<<"$refs")
+        [[ $tag_revision == "$revision" ]] ||
+            die "stable version tag does not identify the candidate; upgrade was not started"
+    else
+        collisions=$(git -c safe.directory="$SOURCE_ROOT" -C "$SOURCE_ROOT" diff --name-only "$revision" "$published" -- bin notification_center deploy scripts package.json) || die "source verification failed; upgrade was not started"
+        [[ -z $collisions ]] || die "published runtime inputs changed after agreed SHA; upgrade was not started"
+    fi
     DEPLOY_REVISION=$revision
     printf 'Verified published source: %s\n' "$revision"
 }
 
 install_release() {
     need_root
+    lock_local_deploy
     if [[ $COMMAND == upgrade && ( -z "$DESTDIR" || ${NOTICEPLACE_REQUIRE_PUBLISHED:-0} == 1 ) ]]; then
+        verify_publication
+    elif [[ $COMMAND == install ]] && mesh_api_alias; then
+        # A mesh node is production.  An install may not walk around the
+        # published version either: only the quorum rollout moves a mesh node,
+        # and only to the immutable published tag.
         verify_publication
     fi
     ensure_runtime_owner
@@ -228,6 +265,11 @@ install_release() {
     id=$(release_id)
     release=$(stage_release "$id")
 
+    if [[ -n ${NOTICEPLACE_EXPECTED_RELEASE:-} ]]; then
+        mesh_api_alias || die "mesh API service changed after rollout admission"
+        [[ $(readlink -f "$APP_ROOT") == "$NOTICEPLACE_EXPECTED_RELEASE" ]] ||
+            die "installed API changed after rollout admission"
+    fi
     if [[ -L "$APP_ROOT" ]]; then
         previous=$(readlink "$APP_ROOT")
     elif [[ -e "$APP_ROOT" ]]; then
@@ -239,9 +281,7 @@ install_release() {
     if [[ -n "$previous" ]]; then
         atomic_link "$previous" "$RELEASE_ROOT/previous"
     fi
-    atomic_link "$release" "$APP_ROOT"
-    mkdir -p -- "$STATE_ROOT"
-    printf '%s\n' "$release" >"$STATE_ROOT/current-release"
+    set_active_release "$release"
 
     install_units "$release"
     install_configuration "$release"
@@ -252,7 +292,7 @@ install_release() {
     elif configuration_ready; then
         if ! start_services; then
             if [[ -n "$previous" ]]; then
-                atomic_link "$previous" "$APP_ROOT"
+                set_active_release "$previous"
                 install_units "$previous"
                 daemon_reload
                 [[ -n "$DESTDIR" ]] || restart_services_after_rollback
@@ -267,8 +307,46 @@ install_release() {
     fi
 }
 
+lock_local_deploy() {
+    [[ -z "$DESTDIR" ]] || return 0
+    exec {DEPLOY_LOCK}>/run/lock/noticeplace-deploy.lock
+    flock -n "$DEPLOY_LOCK" || die "another API change is in progress on this host"
+}
+
+enable_api_rollout() {
+    need_root
+    mesh_api_alias || die "API rollout requires the existing NoticePlace mesh unit"
+    lock_local_deploy
+    verify_publication
+    local runner_root runner
+    runner_root=$(at_root /opt/noticeplace-rollout-releases)
+    mkdir -p -- "$runner_root"
+    runner=$(mktemp -d "$runner_root/${DEPLOY_REVISION:0:12}.XXXXXXXX")
+    git -c safe.directory="$SOURCE_ROOT" -C "$SOURCE_ROOT" archive "$DEPLOY_REVISION" \
+        VERSION bin/noticeplace-api-rollout notification_center \
+        deploy/noticeplace-api-rollout.service deploy/noticeplace-api-rollout.timer | tar -C "$runner" -xf -
+    atomic_link "$runner" "$(at_root /opt/noticeplace-api-rollout)"
+    install -D -m 0644 "$runner/deploy/noticeplace-api-rollout.service" "$SYSTEMD_ROOT/noticeplace-api-rollout.service"
+    install -D -m 0644 "$runner/deploy/noticeplace-api-rollout.timer" "$SYSTEMD_ROOT/noticeplace-api-rollout.timer"
+    daemon_reload
+    if [[ -z "$DESTDIR" ]] && (( ! NO_START )); then
+        systemctl enable --now noticeplace-api-rollout.timer
+    fi
+}
+
+set_active_release() {
+    local release=$1 marker
+    mkdir -p -- "$STATE_ROOT"
+    marker=$(mktemp "$STATE_ROOT/.current-release.XXXXXXXX")
+    printf '%s\n' "$release" >"$marker"
+    chmod 0644 "$marker"
+    atomic_link "$release" "$APP_ROOT"
+    mv -fT -- "$marker" "$STATE_ROOT/current-release"
+}
+
 rollback_release() {
     need_root
+    lock_local_deploy
     [[ -L "$RELEASE_ROOT/previous" ]] || die "no previous managed release is available"
     local previous current=
     previous=$(readlink "$RELEASE_ROOT/previous")
@@ -276,7 +354,7 @@ rollback_release() {
     if [[ -L "$APP_ROOT" ]]; then
         current=$(readlink "$APP_ROOT")
     fi
-    atomic_link "$previous" "$APP_ROOT"
+    set_active_release "$previous"
     [[ -z "$current" ]] || atomic_link "$current" "$RELEASE_ROOT/previous"
     install_units "$previous"
     daemon_reload
@@ -353,6 +431,7 @@ done
 
 case "$COMMAND" in
     install|upgrade) install_release ;;
+    enable-api-rollout) enable_api_rollout ;;
     rollback) rollback_release ;;
     start) need_root; daemon_reload; start_services ;;
     stop) need_root; stop_services ;;
