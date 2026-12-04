@@ -29,6 +29,9 @@ need Node, npm, Python, a database, or the primary notification-center package.
 - Recovery is sent only if a DOWN alert was actually delivered. A brief outage
   that recovered before any alert transport succeeded does not create a confusing
   standalone recovery message.
+- A response with `service_ready`, `storage_ready`, and `dispatcher_ready` set
+  to true but `status=degraded` produces at most one diagnostic message. It
+  does not clear a DOWN episode and never produces a recovery message.
 - State never contains health, Telegram, or Matrix credentials.
 
 ## Install on vpn2

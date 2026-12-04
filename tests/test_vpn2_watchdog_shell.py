@@ -349,6 +349,22 @@ esac
         self.assertEqual("0", self.state()["DEGRADED_SENT"])
         self.assertEqual(1, sum("api.telegram.org" in url for url in self.curl_urls()))
 
+    def test_ready_degraded_does_not_fake_recovery_after_outage(self) -> None:
+        """A degraded ready service must not clear a real DOWN episode."""
+        down = self.run_cycle(1000, FAIL_THRESHOLD="1", FAKE_HEALTH_RC="1")
+        self.assertEqual(0, down.returncode, down.stderr)
+        degraded_body = (
+            '{"schema":"notify.health.v1","service":"notification-center",'
+            '"status":"degraded","service_ready":true,"storage_ready":true,'
+            '"dispatcher_ready":true,"sending":9,"uncertain":1171}'
+        )
+        degraded = self.run_cycle(1010, FAKE_HEALTH_BODY=degraded_body)
+        self.assertEqual(0, degraded.returncode, degraded.stderr)
+        self.assertEqual("1", self.state()["DOWN"])
+        self.assertEqual("", self.state()["PENDING_KIND"])
+        delivery = self.delivery_log.read_text(encoding="utf-8")
+        self.assertNotIn("снова доступен", delivery)
+
     def test_check_config_rejects_missing_selected_channel_secret(self) -> None:
         """Fail before probing when a configured failover channel has incomplete credentials."""
         environment = {
