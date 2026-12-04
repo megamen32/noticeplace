@@ -111,7 +111,7 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(fresh_id, self.center.telegram_card_owner(fresh_id))
         newest = new_episode('fresh-sibling')
         self.assertEqual(fresh_id, self.center.telegram_card_owner(newest['incident_id']))
-        self.assertEqual('uncertain', self.center._connection.execute(
+        self.assertEqual('reconciliation_pending', self.center._connection.execute(
             'SELECT status FROM deliveries WHERE id=?', (delivery_id,)).fetchone()[0])
 
     def test_serial_fallback_uses_one_episode_and_retains_phone_ack_receipt(self):

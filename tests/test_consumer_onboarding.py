@@ -131,7 +131,7 @@ def test_connection_delivery_timeout_does_not_retry_or_escalate(center):
     [delivery] = worker.claim_due(channel_group="message")
     worker.deliver(delivery)
 
-    assert onboarding.connection_detail(center, source["id"], request_id)["test"]["state"] == "uncertain"
+    assert onboarding.connection_detail(center, source["id"], request_id)["test"]["state"] == "reconciliation_pending"
     assert [tuple(row) for row in center._connection.execute("SELECT channel, attempt FROM deliveries")] == [
         ("matrix.message", 1),
     ]
