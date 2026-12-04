@@ -1,0 +1,13 @@
+[Unit]
+Description=Recover a NoticePlace service through an independent SSH adapter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/noticeplace-recovery.env
+ExecStart=/opt/noticeplace/deploy/adapters/server-recovery/noticeplace-server-recovery.sh
+TimeoutStartSec=25s
+StandardOutput=null
+StandardError=journal

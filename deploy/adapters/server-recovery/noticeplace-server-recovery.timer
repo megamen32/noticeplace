@@ -1,0 +1,12 @@
+[Unit]
+Description=Check a NoticePlace service through an independent SSH adapter
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=1s
+Persistent=false
+Unit=noticeplace-server-recovery.service
+
+[Install]
+WantedBy=timers.target

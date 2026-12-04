@@ -102,3 +102,12 @@ The host operator executing `deploy/noticeplace` owns deployment and rollback.
 Systemd owns process supervision after installation. The repository owns the
 unit templates and lifecycle contract. Host-specific nginx SSO inclusion and
 external credentials remain operator-owned configuration.
+
+## Infrastructure adapters
+
+Reusable recovery and independent-check adapters live under
+`deploy/adapters/`. Operator-specific routes, host identities, service names,
+and thresholds belong under `deploy/local/<profile>/` and are copied into
+root-owned system configuration during installation. The
+`deploy/local/roomhacker/` profile contains the non-secret values for the
+current server-100 recovery route.
