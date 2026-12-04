@@ -30,6 +30,7 @@ MATRIX_ONLY_POLICY_PLATFORM = "matrix"
 NON_MATRIX_TRANSPORT_PLATFORMS = frozenset({"telegram", "phone", "android", "whatsapp", "vk"})
 # Session links and conclusions report existing work; ACK must not hide them.
 _SESSION_NOTICE_SQL = "(channel = 'telegram.main' AND (COALESCE(json_type(COALESCE(target_json, '{}'), '$.health_session'), '') = 'object' OR COALESCE(json_type(COALESCE(target_json, '{}'), '$.health_outcome'), '') = 'object'))"
+RECONCILIATION_PENDING = "reconciliation_pending"
 
 
 def _is_session_notice(delivery: Mapping[str, Any]) -> bool:
@@ -609,6 +610,13 @@ class NotificationCenter:
             ):
                 if column not in delivery_columns:
                     self._connection.execute(f"ALTER TABLE deliveries ADD COLUMN {column} {definition}")
+            # An old uncertain row is an unfinished observation, never a
+            # terminal delivery outcome. Move it into the explicit readback
+            # queue before any worker can treat it as history.
+            self._connection.execute(
+                "UPDATE deliveries SET status = ? WHERE status = 'uncertain'",
+                (RECONCILIATION_PENDING,),
+            )
             # Older databases stored health selections only as events. Seed the
             # durable single-winner guard without rewriting or deleting history.
             existing_health_selections = self._connection.execute(
@@ -2747,10 +2755,10 @@ class NotificationCenter:
                 pending = self._connection.execute(
                     "SELECT 1 FROM deliveries WHERE incident_id IN "
                     "(SELECT id FROM incidents WHERE id=? OR telegram_card_owner_id=?) "
-                    "AND channel='telegram.main' AND status IN ('claimed','sending','uncertain') "
+                    "AND channel='telegram.main' AND status IN ('claimed','sending','uncertain',?) "
                     "AND CAST(json_extract(target_json,'$.incident_card.chat_id') AS TEXT)=? "
                     "AND CAST(json_extract(target_json,'$.incident_card.message_id') AS TEXT)=? LIMIT 1",
-                    (owner.get('id', incident_id), owner.get('id', incident_id),
+                    (owner.get('id', incident_id), owner.get('id', incident_id), RECONCILIATION_PENDING,
                      str(card['chat_id']), str(card['message_id'])),
                 ).fetchone()
                 if pending:
@@ -3433,6 +3441,17 @@ class NotificationCenter:
                 result.append(dict(claimed))
             return result
 
+    def reconciliation_pending_deliveries(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return bounded readback work without reopening an external send."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT d.*, i.consumer_id FROM deliveries d JOIN incidents i ON i.id=d.incident_id "
+                "WHERE d.status = ? AND i.state != 'discarded' "
+                "ORDER BY d.updated_at, d.rowid LIMIT ?",
+                (RECONCILIATION_PENDING, max(1, min(int(limit), 100))),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
     @contextmanager
     def delivery_send_lock(self):
         """Serialize claim reconciliation with the final external delivery reservation."""
@@ -3502,8 +3521,8 @@ class NotificationCenter:
                 if self.original_telegram_card(str(row["incident_id"])) is None:
                     obstruction = self._connection.execute(
                         "SELECT id FROM deliveries WHERE incident_id IN (SELECT id FROM incidents WHERE id=? OR telegram_card_owner_id=?) AND (channel LIKE 'telegram.%' AND channel NOT LIKE '%.call') "
-                        "AND id!=? AND status IN ('sending','uncertain') LIMIT 1",
-                        (owner_id, owner_id, delivery_id),
+                        "AND id!=? AND status IN ('sending','uncertain',?) LIMIT 1",
+                        (owner_id, owner_id, delivery_id, RECONCILIATION_PENDING),
                     ).fetchone()
                     if obstruction:
                         from .delivery_retry import CARD_RECEIPT_PENDING, dependency_retry_delay
@@ -3572,8 +3591,8 @@ class NotificationCenter:
             history = self._connection.execute(
                 "SELECT i.project,i.recipient,i.dedup_key,i.collapse_key,d.incident_id,d.claimed_at,d.created_at,d.updated_at FROM deliveries d JOIN incidents i ON i.id=d.incident_id "
                 "WHERE i.project=? AND i.recipient=? AND d.channel LIKE '%.call' AND d.id!=? "
-                "AND d.updated_at>=? AND d.status IN ('sending','sent','failed','uncertain') ORDER BY d.updated_at DESC",
-                (row["project"], row["recipient"], row["id"], now-interval),
+                "AND d.updated_at>=? AND d.status IN ('sending','sent','failed','uncertain',?) ORDER BY d.updated_at DESC",
+                (row["project"], row["recipient"], row["id"], now-interval, RECONCILIATION_PENDING),
             )
             for candidate in history:
                 if self._call_problem_key(dict(candidate)) == key:
@@ -3696,8 +3715,10 @@ class NotificationCenter:
 
     def complete_delivery(self, delivery_id: str, outcome: str, error: str | None = None, retry_after_seconds: float = 30, claimed_at: float | None = None, attempt: int | None = None, result: Mapping[str, Any] | None = None, schedule_failure_neighbours: bool = True) -> None:
         """Mark one claim sent, cancelled, or safely queued for a future retry."""
-        if outcome not in ("sent", "failed", "cancelled", "retry", "uncertain", "superseded"):
-            raise ValidationError("delivery outcome must be sent, failed, cancelled, retry, uncertain, or superseded")
+        if outcome not in ("sent", "failed", "cancelled", "retry", "uncertain", RECONCILIATION_PENDING, "superseded"):
+            raise ValidationError("delivery outcome must be sent, failed, cancelled, retry, reconciliation_pending, or superseded")
+        if outcome == "uncertain":
+            outcome = RECONCILIATION_PENDING
         now = time.time()
         safe_error = " ".join((error or "").replace("\x00", "").splitlines())[-1000:] or None
         with self._lock, self._connection:
@@ -3706,7 +3727,7 @@ class NotificationCenter:
                 raise ValidationError("delivery not found")
             from .incident_call_chain import metadata, receipt_projection, advance
             chain = metadata(row)
-            if chain is not None and str(row['status']) not in {'claimed','sending'}:
+            if chain is not None and str(row['status']) not in {'claimed','sending',RECONCILIATION_PENDING}:
                 return
             bounded_result = receipt_projection(result) if chain is not None else result
             result_json = json.dumps(dict(bounded_result), ensure_ascii=False, sort_keys=True)[:4000] if isinstance(bounded_result, Mapping) else None
@@ -3751,8 +3772,7 @@ class NotificationCenter:
                     self.queue_incident_card_refresh(str(row['incident_id']), now)
             if chain is not None:
                 advance(self, row, outcome, bounded_result, now)
-            elif (outcome in {"failed", "retry", "uncertain"} and schedule_failure_neighbours
-                  and not (outcome == 'uncertain' and str(row['channel']).endswith('.call'))
+            elif (outcome in {"failed", "retry"} and schedule_failure_neighbours
                   and str(row["state"]) in DELIVERABLE_STATES and not _is_session_notice(row)):
                 self._schedule_failure_neighbours(row, now)
             if chain is None and outcome == "sent" and row["policy_step_id"] is not None and str(row["state"]) in DELIVERABLE_STATES:
@@ -6565,7 +6585,8 @@ class NotificationCenter:
         try:
             if acquired:
                 counts = {row['status']: int(row['n']) for row in self._connection.execute(
-                    "SELECT status,COUNT(*) AS n FROM deliveries WHERE status IN ('queued','sending','uncertain') GROUP BY status"
+                    "SELECT status,COUNT(*) AS n FROM deliveries WHERE status IN ('queued','sending',?,'uncertain') GROUP BY status",
+                    (RECONCILIATION_PENDING,)
                 ).fetchall()}
                 storage_ready = True
         except sqlite3.Error:
@@ -6575,7 +6596,7 @@ class NotificationCenter:
                 self._lock.release()
         dispatcher_ready = time.time() - self._dispatcher_heartbeat <= 30
         service_ready = storage_ready and dispatcher_ready
-        attention = bool(counts.get('uncertain', 0) or counts.get('sending', 0))
+        attention = bool(counts.get(RECONCILIATION_PENDING, 0) or counts.get('uncertain', 0) or counts.get('sending', 0))
         return {
             'schema': 'notify.health.v1', 'service': 'notification-center',
             'status': 'ok' if service_ready and not attention else 'degraded',
@@ -6583,7 +6604,8 @@ class NotificationCenter:
             'dispatcher_ready': dispatcher_ready,
             'queued_deliveries': counts.get('queued', 0) if storage_ready else None,
             'sending_deliveries': counts.get('sending', 0) if storage_ready else None,
-            'uncertain_deliveries': counts.get('uncertain', 0) if storage_ready else None,
+            'uncertain_deliveries': 0 if storage_ready else None,
+            'reconciliation_pending_deliveries': (counts.get(RECONCILIATION_PENDING, 0) + counts.get('uncertain', 0)) if storage_ready else None,
             'reconciliation_required': None, 'reconciliation_status': 'not_evaluated',
             'version': _ARTIFACT_VERSION,
         }
@@ -6594,24 +6616,29 @@ class NotificationCenter:
         queued: int | None = None
         sending: int | None = None
         uncertain: int | None = None
+        reconciliation_pending: int | None = None
         reconciliation_required: int | None = None
         try:
             with self._lock:
                 self._connection.execute("SELECT 1").fetchone()
                 queued = self._connection.execute("SELECT COUNT(*) AS count FROM deliveries WHERE status = 'queued'").fetchone()["count"]
                 sending = self._connection.execute("SELECT COUNT(*) AS count FROM deliveries WHERE status = 'sending'").fetchone()["count"]
-                uncertain = self._connection.execute("SELECT COUNT(*) AS count FROM deliveries WHERE status = 'uncertain'").fetchone()["count"]
+                uncertain = 0
+                reconciliation_pending = self._connection.execute(
+                    "SELECT COUNT(*) AS count FROM deliveries WHERE status = ?",
+                    (RECONCILIATION_PENDING,),
+                ).fetchone()["count"]
                 reconciliation_rows = self._connection.execute(
                     f"""WITH alarm_deliveries AS (SELECT * FROM deliveries WHERE NOT {_SESSION_NOTICE_SQL})
                     SELECT incident_id FROM (
                         SELECT d.incident_id
                         FROM alarm_deliveries d JOIN incidents i ON i.id = d.incident_id
-                        WHERE i.event_type LIKE 'health.%' AND (d.channel LIKE 'telegram.%' AND d.channel NOT LIKE '%.call') AND d.status IN ('sending', 'uncertain')
+                        WHERE i.event_type LIKE 'health.%' AND (d.channel LIKE 'telegram.%' AND d.channel NOT LIKE '%.call') AND d.status IN ('sending', ?)
                         GROUP BY d.incident_id
                         UNION
                         SELECT d.incident_id
                         FROM alarm_deliveries d JOIN incidents i ON i.id = d.incident_id
-                        WHERE i.event_type LIKE 'health.%' AND d.channel = 'telegram.edit' AND d.status IN ('queued', 'claimed', 'sending', 'uncertain')
+                        WHERE i.event_type LIKE 'health.%' AND d.channel = 'telegram.edit' AND d.status IN ('queued', 'claimed', 'sending', ?)
                         GROUP BY d.incident_id
                         UNION
                         SELECT d.incident_id
@@ -6658,7 +6685,7 @@ class NotificationCenter:
                           )
                         GROUP BY d.incident_id
                     ) AS reconciliation"""
-                ).fetchall()
+                , (RECONCILIATION_PENDING, RECONCILIATION_PENDING)).fetchall()
                 reconciliation_incidents = {
                     str(row["incident_id"])
                     for row in reconciliation_rows
@@ -6702,7 +6729,7 @@ class NotificationCenter:
         except sqlite3.Error:
             pass
         dispatcher_ready = time.time() - self._dispatcher_heartbeat <= 30
-        ready = storage_ready and dispatcher_ready and sending == 0 and uncertain == 0 and reconciliation_required == 0
+        ready = storage_ready and dispatcher_ready and sending == 0 and reconciliation_pending == 0 and reconciliation_required == 0
         return {
             "schema": "notify.health.v1",
             "service": "notification-center",
@@ -6712,6 +6739,7 @@ class NotificationCenter:
             "queued_deliveries": queued,
             "sending_deliveries": sending,
             "uncertain_deliveries": uncertain,
+            "reconciliation_pending_deliveries": reconciliation_pending,
             "reconciliation_required": reconciliation_required,
             "version": _ARTIFACT_VERSION,
         }
@@ -6828,7 +6856,7 @@ class NotificationCenter:
                     for row in telegram_rows:
                         if (
                             str(row["channel"]) == "telegram.edit"
-                            and str(row["status"]) in {"queued", "uncertain"}
+                            and str(row["status"]) == "queued"
                             and str(row["delivery_key"]) != migration_delivery_key
                         ):
                             self._connection.execute(
@@ -6843,15 +6871,15 @@ class NotificationCenter:
                             )
                     active = [
                         row for row in telegram_rows
-                        if str(row["status"]) in {"queued", "claimed", "sending", "sent", "uncertain"}
+                        if str(row["status"]) in {"queued", "claimed", "sending", "sent", "uncertain", RECONCILIATION_PENDING}
                         and not (
                             str(row["channel"]) == "telegram.edit"
-                            and str(row["status"]) in {"queued", "uncertain"}
+                            and str(row["status"]) in {"queued", "uncertain", RECONCILIATION_PENDING}
                             and str(row["delivery_key"]) != migration_delivery_key
                         )
                     ]
                     if active:
-                        uncertain_rows = [row for row in active if str(row["status"]) == "uncertain"]
+                        uncertain_rows = [row for row in active if str(row["status"]) in {"uncertain", RECONCILIATION_PENDING}]
                         sending_rows = [row for row in active if str(row["status"]) == "sending"]
                         sent_rows = [row for row in active if str(row["status"]) == "sent"]
                         sent_rows_are_compliant = bool(attached_plan_ids) and all(
@@ -6860,7 +6888,7 @@ class NotificationCenter:
                         )
                         if len(sent_rows) > 1:
                             for duplicate in active:
-                                if str(duplicate["status"]) in {"sent", "sending", "uncertain"}:
+                                if str(duplicate["status"]) in {"sent", "sending", "uncertain", RECONCILIATION_PENDING}:
                                     continue
                                 self._connection.execute(
                                     "UPDATE deliveries SET status = 'cancelled', last_error = ?, updated_at = ? WHERE id = ?",
@@ -6880,7 +6908,7 @@ class NotificationCenter:
                             )
                         elif sent_rows and sending_rows:
                             for duplicate in active:
-                                if str(duplicate["status"]) in {"sent", "sending", "uncertain"}:
+                                if str(duplicate["status"]) in {"sent", "sending", "uncertain", RECONCILIATION_PENDING}:
                                     continue
                                 self._connection.execute(
                                     "UPDATE deliveries SET status = 'cancelled', last_error = ?, updated_at = ? WHERE id = ?",

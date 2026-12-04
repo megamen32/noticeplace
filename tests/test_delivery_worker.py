@@ -1124,7 +1124,7 @@ class DeliveryWorkerTests(unittest.TestCase):
             (created["incident_id"],),
         ).fetchall()
         self.assertEqual(2, len(edits))
-        self.assertEqual(("cancelled", "queued"), tuple(row["status"] for row in edits))
+        self.assertEqual(("reconciliation_pending", "queued"), tuple(row["status"] for row in edits))
         self.assertNotEqual(edits[0]["id"], edits[1]["id"])
 
     def test_successor_persistence_failure_does_not_requeue_sent_delivery(self) -> None:
@@ -1305,7 +1305,7 @@ class DeliveryWorkerTests(unittest.TestCase):
         row = self.center._connection.execute(
             "SELECT status, attempt FROM deliveries WHERE id = ?", (created["initial_delivery_id"],)
         ).fetchone()
-        self.assertEqual("uncertain", row["status"])
+        self.assertEqual("reconciliation_pending", row["status"])
         self.assertEqual(1, row["attempt"])
 
     def test_send_reservation_is_not_reclaimed_after_worker_crash(self) -> None:
@@ -1972,7 +1972,7 @@ class DeliveryWorkerTests(unittest.TestCase):
             (created["incident_id"],),
         ).fetchone()
         self.assertIsNotNone(context)
-        self.assertEqual("uncertain", context["status"])
+        self.assertEqual("reconciliation_pending", context["status"])
         self.assertEqual("cancelled", self.center._connection.execute(
             "SELECT status FROM deliveries WHERE id=?", (phone_id,)
         ).fetchone()["status"])

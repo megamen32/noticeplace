@@ -253,7 +253,7 @@ class IncidentOutcomesTests(unittest.TestCase):
         worker = DeliveryWorker(self.center, object(), agent_jobs={'health-diagnosis':Agent()})
         worker.deliver(self.center.claim_due_deliveries(now_epoch=self.now+1, channel_group='agent')[0])
         self.assertEqual([], self.center.claim_due_deliveries(now_epoch=self.now+100, channel_group='agent'))
-        self.assertEqual('uncertain', self.center._connection.execute(
+        self.assertEqual('reconciliation_pending', self.center._connection.execute(
             'SELECT status FROM deliveries WHERE id=?', (delivery_id,)).fetchone()[0])
         self.assertEqual([], self.outcomes(created['incident_id']))
         self.assertEqual('open', self.center.get_incident(created['incident_id'])['state'])

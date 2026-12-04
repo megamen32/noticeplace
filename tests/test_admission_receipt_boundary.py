@@ -55,7 +55,7 @@ def test_ambiguous_real_admission_is_uncertain_without_retry_or_fallback(deliver
     worker = DeliveryWorker(center, Mock(), agent_jobs={'health-diagnosis': transport})
     worker.deliver(center.claim_due_deliveries(delivery_id=delivery_id)[0])
     row = center._connection.execute('SELECT status,result_json FROM deliveries WHERE id=?', (delivery_id,)).fetchone()
-    assert row['status'] == 'uncertain'
+    assert row['status'] == 'reconciliation_pending'
     assert 'agent_receipt_unconfirmed' in row['result_json']
     assert center.claim_due_deliveries(delivery_id=delivery_id, now_epoch=time.time()+3600) == []
     assert calls == ['POST']

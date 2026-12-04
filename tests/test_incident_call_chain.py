@@ -118,7 +118,7 @@ class ChainTests(unittest.TestCase):
             with self.subTest(outcome=type(outcome).__name__):
                 self.matrix.result=outcome
                 self.start(dict(self.event,dedup_key=str(len(self.calls))),key=str(len(self.calls)))
-                self.step();self.assertEqual('uncertain',self.rows()[-1]['status'])
+                self.step();self.assertEqual('reconciliation_pending',self.rows()[-1]['status'])
                 self.assertEqual([],self.step())
 
     def test_http_error_receipt_is_diagnostic_but_stays_uncertain_without_successor(self):
@@ -139,7 +139,7 @@ class ChainTests(unittest.TestCase):
         matrix=self.rows()
         self.assertEqual(1,len(matrix))
         self.assertEqual('matrix.call',matrix[0]['channel'])
-        self.assertEqual('uncertain',matrix[0]['status'])
+        self.assertEqual('reconciliation_pending',matrix[0]['status'])
         receipt=json.loads(matrix[0]['result_json'])
         self.assertEqual(502,receipt['http_status'])
         self.assertTrue(receipt['uncertain'])
@@ -240,7 +240,7 @@ class ChainTests(unittest.TestCase):
     def test_false_without_teardown_proof_does_not_fallback(self):
         self.matrix.result={'answered':False}
         self.start();self.step();self.assertEqual(['matrix'],self.calls)
-        self.assertEqual('uncertain',self.rows()[0]['status']);self.assertEqual([],self.step())
+        self.assertEqual('reconciliation_pending',self.rows()[0]['status']);self.assertEqual([],self.step())
 
     def test_restart_continues_exact_next_stage_but_duplicate_completion_cannot_requeue(self):
         self.start();first=self.step()[0]
@@ -345,7 +345,7 @@ class ChainTests(unittest.TestCase):
         for row in self.center.claim_due_deliveries(now_epoch=10**12,channel_group='message'):
             self.center.complete_delivery(row['id'],'sent',result={'message_id':17,'chat_id':'42'})
         self.center.schedule_escalation(created['incident_id'],'matrix.call',0)
-        self.step();self.assertEqual('uncertain',self.rows()[-1]['status'])
+        self.step();self.assertEqual('reconciliation_pending',self.rows()[-1]['status'])
         self.assertEqual(1,len(self.rows()));self.assertEqual([],self.step())
 
 
@@ -763,7 +763,7 @@ class ScopedCallWorkerTests(unittest.TestCase):
         self.assertTrue(attempted)
         for row in attempted:
             self.assertEqual('matrix.call',row['channel'])
-            self.assertEqual('uncertain',row['status'])
+            self.assertEqual('reconciliation_pending',row['status'])
             receipt=json.loads(row['result_json'])
             self.assertIsNone(receipt['answered'])
             self.assertTrue(receipt['uncertain'])

@@ -154,18 +154,18 @@ class MatrixDeliveryFailureTests(unittest.TestCase):
 
     def test_selected_send_lost_response_is_uncertain_without_retry_or_fallback(self):
         worker,created,calls=self._selected_send_outcome('send_timeout')
-        self.assertEqual('uncertain',self._delivery(created['initial_delivery_id'])['status'])
+        self.assertEqual('reconciliation_pending',self._delivery(created['initial_delivery_id'])['status'])
         self.assertEqual(0,worker.run_once())
-        self.assertEqual(['userio.messages.prepare','userio.messages.send'],calls)
+        self.assertEqual(['userio.messages.prepare','userio.messages.send','userio.draft.reconcile_delivery'],calls)
         rows=self.center._connection.execute('SELECT channel,status FROM deliveries WHERE incident_id=?',
                                             (created['incident_id'],)).fetchall()
-        self.assertEqual([('matrix.message','uncertain')],[(r['channel'],r['status']) for r in rows])
+        self.assertEqual([('matrix.message','reconciliation_pending')],[(r['channel'],r['status']) for r in rows])
 
     def test_selected_send_without_confirmed_receipt_is_uncertain(self):
         worker,created,calls=self._selected_send_outcome('unconfirmed')
-        self.assertEqual('uncertain',self._delivery(created['initial_delivery_id'])['status'])
+        self.assertEqual('reconciliation_pending',self._delivery(created['initial_delivery_id'])['status'])
         self.assertEqual(0,worker.run_once())
-        self.assertEqual(2,len(calls))
+        self.assertEqual(3,len(calls))
 
     def test_selected_prepare_timeout_is_not_an_uncertain_send(self):
         _worker,created,calls=self._selected_send_outcome('prepare_timeout')

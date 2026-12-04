@@ -193,7 +193,7 @@ class ManualCardQuietBoundaryTests(unittest.TestCase):
                 worker.run_once()
         self.assertEqual(['deleteMessage'], requests)
         self.assertEqual(1, self.center._connection.execute(
-            "SELECT COUNT(*) FROM deliveries WHERE incident_id=? AND status='uncertain'", (self.incident,)).fetchone()[0])
+            "SELECT COUNT(*) FROM deliveries WHERE incident_id=? AND status='reconciliation_pending'", (self.incident,)).fetchone()[0])
 
     def test_unknown_agent_result_does_not_repeat_launch(self):
         calls = []
@@ -208,7 +208,7 @@ class ManualCardQuietBoundaryTests(unittest.TestCase):
         worker.deliver(claimed[0])
         row = self.center._connection.execute('SELECT status,result_json FROM deliveries WHERE id=?',
             (first['agent_job_delivery_id'],)).fetchone()
-        self.assertEqual('uncertain', row['status'])
+        self.assertEqual('reconciliation_pending', row['status'])
         self.assertTrue(json.loads(row['result_json'])['uncertain'])
         repeated = self.request()
         self.assertTrue(repeated['idempotent'])

@@ -155,7 +155,8 @@ class QuietOperationsTests(unittest.TestCase):
             health = self.center.service_health()
         self.assertTrue(health['service_ready'])
         self.assertEqual('degraded', health['status'])
-        self.assertEqual(1, health['uncertain_deliveries'])
+        self.assertEqual(0, health['uncertain_deliveries'])
+        self.assertEqual(1, health['reconciliation_pending_deliveries'])
         self.assertIsNone(health['reconciliation_required'])
         self.assertEqual('uncertain', self.center._connection.execute(
             "SELECT status FROM deliveries WHERE id='old'").fetchone()[0])

@@ -38,7 +38,7 @@ class HealthSessionArchiver:
                 "SELECT state,event_type FROM incidents WHERE id=?", (incident_id,)).fetchone()
             active = self.center._connection.execute(
                 "SELECT 1 FROM deliveries WHERE incident_id=? AND channel LIKE 'gptadmin.agent:%' "
-                "AND status IN ('queued','claimed','sending','retry','uncertain') LIMIT 1", (incident_id,)).fetchone()
+                "AND status IN ('queued','claimed','sending','retry','uncertain','reconciliation_pending') LIMIT 1", (incident_id,)).fetchone()
         original = self.center._health_original_event(incident_id) or {}
         return bool(row and row['state'] == 'resolved' and str(row['event_type']).startswith('health.')
                     and not active and original.get('test') is not True
@@ -54,7 +54,7 @@ class HealthSessionArchiver:
                 "AND e.event_type IN ('health.diagnosis_session_started','health.orchestrator_session_started') "
                 "AND json_extract(e.payload_json,'$.harness')='codex' "
                 "AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.incident_id=e.incident_id "
-                "AND d.channel LIKE 'gptadmin.agent:%' AND d.status IN ('queued','claimed','sending','retry','uncertain')) "
+                "AND d.channel LIKE 'gptadmin.agent:%' AND d.status IN ('queued','claimed','sending','retry','uncertain','reconciliation_pending')) "
                 "AND NOT EXISTS (SELECT 1 FROM audit_events a WHERE a.incident_id=e.incident_id "
                 "AND a.type='health_controller_archive' "
                 "AND json_extract(a.payload_json,'$.session_id')=json_extract(e.payload_json,'$.session_id') "

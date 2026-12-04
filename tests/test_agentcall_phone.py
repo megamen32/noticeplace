@@ -172,7 +172,7 @@ class AgentCallPhoneAdapterTests(unittest.TestCase):
                                         android_phone_quiet_start_hour=0, android_phone_quiet_end_hour=0)
                 worker.run_once()
                 row = center._connection.execute("SELECT status,result_json FROM deliveries WHERE incident_id=? AND channel='android.phone.call'", (created["incident_id"],)).fetchone()
-                self.assertEqual("uncertain" if isinstance(outcome, Exception) else "sent", row["status"])
+                self.assertEqual("reconciliation_pending" if isinstance(outcome, Exception) else "sent", row["status"])
                 if not isinstance(outcome, Exception):
                     self.assertEqual("call-123", json.loads(row["result_json"])["call_id"])
             self.assertFalse(any(row["channel"] in {"phone.call", "android.phone.call"}

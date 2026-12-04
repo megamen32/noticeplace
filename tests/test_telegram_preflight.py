@@ -45,7 +45,7 @@ def test_timeout_in_legacy_edit_remains_uncertain_and_not_reclaimed():
         with patch.object(center, 'delivery_payload', side_effect=edit_payload), patch('urllib.request.urlopen', side_effect=TimeoutError('lost response')):
             worker.deliver(claim)
         status = center._connection.execute('SELECT status FROM deliveries WHERE id=?', (delivery_id,)).fetchone()['status']
-        assert status == 'uncertain'
+        assert status == 'reconciliation_pending'
         assert not any(d['id'] == delivery_id for d in center.claim_due_deliveries(now_epoch=10**12 + 1000))
         center._connection.close()
 
@@ -58,8 +58,34 @@ def test_timeout_remains_uncertain_and_is_not_reclaimed():
         claim = next(d for d in center.claim_due_deliveries(now_epoch=10**12) if d['id'] == created['initial_delivery_id'])
         with patch('urllib.request.urlopen', side_effect=TimeoutError('lost response')):
             worker.deliver(claim)
-        assert center._connection.execute('SELECT status FROM deliveries WHERE id=?', (claim['id'],)).fetchone()['status'] == 'uncertain'
+        assert center._connection.execute('SELECT status FROM deliveries WHERE id=?', (claim['id'],)).fetchone()['status'] == 'reconciliation_pending'
         assert not any(d['id'] == claim['id'] for d in center.claim_due_deliveries(now_epoch=10**12 + 1000))
+        center._connection.close()
+
+
+def test_provider_readback_resolves_pending_without_replaying_send():
+    with tempfile.TemporaryDirectory() as tmp:
+        center = NotificationCenter(Path(tmp) / 'test.sqlite', {'producer': {'project': 'test', 'max_severity': 'emergency'}}, default_quiet_hours=[])
+        created = center.create_event('producer', 'readback', {'schema': 'notify.event.v1', 'project': 'test', 'recipient': 'me', 'kind': 'incident', 'severity': 'emergency', 'title': 'test', 'body': 'test', 'dedup_key': 'readback'})
+        calls = []
+
+        class Adapter:
+            def send(self, payload, delivery_key):
+                calls.append(('send', delivery_key))
+                return {'outcome': 'reconciliation_pending', 'reason': 'receipt lost'}
+
+            def reconcile(self, payload, delivery_key, previous):
+                calls.append(('reconcile', delivery_key))
+                return {'outcome': 'sent', 'receipt': 'provider:123'}
+
+        center._connection.execute("UPDATE deliveries SET channel='matrix.message' WHERE id=?", (created['initial_delivery_id'],))
+        worker = DeliveryWorker(center, TelegramSender('', ''), message_adapters={'matrix.message': Adapter()})
+        claim = center.claim_due_deliveries(now_epoch=10**12)[0]
+        worker.deliver(claim)
+        assert center._connection.execute('SELECT status FROM deliveries WHERE id=?', (claim['id'],)).fetchone()['status'] == 'reconciliation_pending'
+        assert worker.reconcile_pending() == 1
+        assert center._connection.execute('SELECT status FROM deliveries WHERE id=?', (claim['id'],)).fetchone()['status'] == 'sent'
+        assert calls[0][0] == 'send' and [kind for kind, _ in calls] == ['send', 'reconcile']
         center._connection.close()
 
 def test_inactive_legacy_edit_branch_is_definite_without_network():

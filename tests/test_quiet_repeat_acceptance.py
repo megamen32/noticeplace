@@ -219,7 +219,7 @@ def test_1000_concurrent_intakes_one_attempt_across_api_restart(sandbox):
 
 
 @pytest.mark.parametrize('mode,status,expected_calls', [
-    ('unknown', 'uncertain', 1), ('crash', 'sending', 1), ('stop', 'cancelled', 0)])
+    ('unknown', 'reconciliation_pending', 1), ('crash', 'sending', 1), ('stop', 'cancelled', 0)])
 def test_stop_unknown_and_sending_crash_not_replayed(sandbox, mode, status, expected_calls):
     api = sandbox.api()
     created = api.post(0)

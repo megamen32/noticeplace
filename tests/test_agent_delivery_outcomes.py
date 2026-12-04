@@ -10,8 +10,8 @@ from notification_center.http_api import DeliveryWorker
 
 
 @pytest.mark.parametrize('error,outcome', [
-    (TimeoutError('receipt lost after admission'), 'uncertain'),
-    (RuntimeError('poll returned invalid JSON'), 'uncertain'),
+    (TimeoutError('receipt lost after admission'), 'reconciliation_pending'),
+    (RuntimeError('poll returned invalid JSON'), 'reconciliation_pending'),
     (GptAdminAdmissionUnavailable('Hub rejected admission'), 'queued'),
 ])
 def test_agent_exception_preserves_admission_boundary(tmp_path, error, outcome):
@@ -32,7 +32,7 @@ def test_agent_exception_preserves_admission_boundary(tmp_path, error, outcome):
         row = center._connection.execute('SELECT status FROM deliveries WHERE id=?',
                                         (delivery_id,)).fetchone()
         assert row['status'] == outcome
-        if outcome == 'uncertain':
+        if outcome == 'reconciliation_pending':
             assert center.claim_due_deliveries(now_epoch=time.time()+3600, delivery_id=delivery_id) == []
             adapter.send_with_progress.assert_called_once()
     finally:

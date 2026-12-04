@@ -147,7 +147,7 @@ def test_unknown_matrix_result_does_not_schedule_phone_or_retry(center):
     _, created, claims = arrange(center)
     matrix, row = deliver(center, claims[0], {'answered': None, 'uncertain': True})
     matrix.send.assert_called_once()
-    assert row['status'] == 'uncertain'
+    assert row['status'] == 'reconciliation_pending'
     rows = center._connection.execute('SELECT channel,attempt FROM deliveries WHERE incident_id=?',
                                       (created['incident_id'],)).fetchall()
     assert [(r['channel'], r['attempt']) for r in rows] == [('matrix.call', 1)]

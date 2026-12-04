@@ -88,7 +88,7 @@ class TelegramCleanupTests(unittest.TestCase):
         self.fail_delete=True; self.center.resolve(i,'monitor'); self.tick(); self.tick()
         self.assertEqual(['deleteMessage'], [m for m,_ in self.calls])
         self.assertIsNotNone(self.center.original_telegram_card(i))
-        self.assertEqual(1,self.center._connection.execute("select count(*) from deliveries where status='uncertain'").fetchone()[0])
+        self.assertEqual(1,self.center._connection.execute("select count(*) from deliveries where status='reconciliation_pending'").fetchone()[0])
 
     def test_shared_card_stays_until_last_member_recovers(self):
         first=self.create(); self.tick(); second=self.create('dns-two')

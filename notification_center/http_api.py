@@ -21,7 +21,8 @@ from zoneinfo import ZoneInfo
 
 from .agentcall_phone import AgentCallPhoneAdapter
 from .android_phone import AndroidPhoneAdapter, AndroidPhoneConfig
-from .core import AuthorizationError, IdempotencyConflict, NotificationCenter, NotificationCenterError, ValidationError
+from .core import (AuthorizationError, IdempotencyConflict, NotificationCenter,
+                   NotificationCenterError, RECONCILIATION_PENDING, ValidationError)
 from .gptadmin_phone import GptAdminPhoneAdapter
 from .gptadmin_agent import DirectHealthRemediationAdapter, DurableHealthRemediationAdapter, GptAdminAgentJobAdapter
 from .health_workflow import HealthWorkflow, TelegramHealthPlanCodec, health_plan_keyboard as health_plan_keyboard_cards, normalize_health_recommendation, sanitize_bounded_text, validate_health_plans
@@ -850,6 +851,33 @@ class MatrixMessageSender:
             raise RuntimeError("Matrix message send returned no event id")
         return {"event_id": event_id, "room_id": room_id, "transaction_id": transaction_id}
 
+    def reconcile(self, payload: dict[str, Any], delivery_key: str, previous: Mapping[str, Any]) -> dict[str, Any]:
+        """Read the existing UserIO draft and never submit it a second time."""
+        draft_id = str(previous.get("userio_draft_id") or "").strip()
+        target = payload.get("target") if isinstance(payload.get("target"), dict) else {}
+        account_ref = str(target.get("account_ref") or "").strip()
+        conversation_id = str(target.get("conversation_id") or target.get("room_id") or "").strip()
+        if not draft_id or not account_ref or not conversation_id:
+            return {"outcome": RECONCILIATION_PENDING, "reason": "userio_draft_identity_incomplete"}
+        incident = payload["incident"]
+        text = str(incident.get("title") or "").strip()
+        body = str(incident.get("body") or "").strip()
+        source = str(incident.get("correlation_id") or "").strip()
+        if body:
+            text += f"\n\n{body}"
+        if source:
+            text += f"\n\nSource: {source}"
+        result = self._userio_call("userio.draft.reconcile_delivery", {
+            "draft_id": draft_id, "confirm": True, "expected_text": text,
+            "expected_chat_id": conversation_id, "expected_attachments": [],
+        })
+        resolution = str(result.get("resolution") or "")
+        if resolution in {"delivered", "accepted"}:
+            return {"outcome": "sent", "receipt": result.get("receipt"), "reconciled": True}
+        if resolution in {"rejected", "cancelled", "not_submitted"}:
+            return {"outcome": "failed", "reconciled": True, "reason": resolution}
+        return {"outcome": RECONCILIATION_PENDING, "reconciled": True, "reason": resolution or "unknown"}
+
     def _userio_call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         request = urllib.request.Request(self._userio_url,
             data=json.dumps({"jsonrpc":"2.0", "id":name, "method":"tools/call",
@@ -1270,7 +1298,7 @@ class DeliveryWorker:
             return "blocked"
         if str(row["status"]) == "sent":
             return "sent"
-        if str(row["status"]) in {"uncertain", "failed", "cancelled", "superseded"}:
+        if str(row["status"]) in {"uncertain", RECONCILIATION_PENDING, "failed", "cancelled", "superseded"}:
             return "blocked"
         claimed = self._center.claim_due_deliveries(
             now_epoch=time.time(), limit=1, channel_group="message", delivery_id=context_id
@@ -1466,6 +1494,14 @@ class DeliveryWorker:
                 ):
                     return
                 result = adapter.send(payload, str(delivery["delivery_key"]))
+                if isinstance(result, Mapping) and str(result.get("outcome") or "") == RECONCILIATION_PENDING:
+                    self._center.complete_delivery(
+                        delivery["id"], RECONCILIATION_PENDING,
+                        str(result.get("reason") or "Provider receipt requires readback"),
+                        claimed_at=delivery.get("claimed_at"), attempt=delivery.get("attempt"), result=result,
+                        schedule_failure_neighbours=False,
+                    )
+                    return
                 self._center.complete_delivery(
                     delivery["id"], "sent",
                     claimed_at=delivery.get("claimed_at"), attempt=delivery.get("attempt"),
@@ -1653,7 +1689,7 @@ class DeliveryWorker:
                 )
                 return
             if intended(delivery) or call_reserved:
-                self._center.complete_delivery(delivery['id'],'uncertain' if call_reserved else 'failed',
+                self._center.complete_delivery(delivery['id'],RECONCILIATION_PENDING if call_reserved else 'failed',
                     'Звонок не подтверждён; автоматическое повторение остановлено',
                     claimed_at=delivery.get('claimed_at'),attempt=delivery.get('attempt'),
                     result={'answered':None,'uncertain':True,'error':type(error).__name__})
@@ -1707,13 +1743,47 @@ class DeliveryWorker:
     def run_once(self) -> int:
         """Deliver a bounded batch and retry failures; returns claims processed."""
         self.replay_human_completions()
+        reconciled = self.reconcile_pending()
         # The task-question clock and durable controls use this existing worker
         # tick. Missing action-owner integration leaves revocation pending.
         self.run_task_decision_tick()
         deliveries = self.claim_due()
         for delivery in deliveries:
             self.deliver(delivery)
-        return len(deliveries)
+        return reconciled + len(deliveries)
+
+    def reconcile_pending(self, limit: int = 20) -> int:
+        """Resolve persisted provider attempts through query-only adapters."""
+        resolved = 0
+        for delivery in self._center.reconciliation_pending_deliveries(limit):
+            channel = str(delivery["channel"])
+            adapter = self._message_adapters.get(channel) or self._call_adapters.get(channel)
+            if adapter is None and channel.startswith("matrix."):
+                adapter = self._matrix_call
+            reconcile = getattr(adapter, "reconcile", None)
+            if not callable(reconcile):
+                continue
+            try:
+                payload = self._center.delivery_payload(delivery)
+                previous = json.loads(delivery.get("result_json") or "{}")
+                result = reconcile(payload, str(delivery["delivery_key"]), previous)
+            except Exception as error:
+                _LOG.warning("delivery reconciliation failed (%s)", type(error).__name__)
+                continue
+            if not isinstance(result, Mapping):
+                continue
+            outcome = str(result.get("outcome") or RECONCILIATION_PENDING)
+            if outcome not in {"sent", "failed", "cancelled", RECONCILIATION_PENDING}:
+                continue
+            self._center.complete_delivery(
+                str(delivery["id"]), outcome,
+                str(result.get("reason") or "provider readback"),
+                result=result,
+                schedule_failure_neighbours=False,
+            )
+            if outcome != RECONCILIATION_PENDING:
+                resolved += 1
+        return resolved
 
     def run_task_decision_tick(self) -> int:
         """Advance receipt-started deadlines and reconcile controls on a worker tick."""
