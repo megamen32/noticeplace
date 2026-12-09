@@ -701,36 +701,50 @@ def due_checks_page(center, token, project, source_id, limit=20, cursor=None, wa
         except (ValueError, KeyError, TypeError, UnicodeError, json.JSONDecodeError):
             raise ValidationError('invalid or expired verification cursor') from None
     while True:
-        with center._lock, center._connection:
-            source_identity = "l.source_principal=? OR (l.source_principal='historical-unbound' AND ?)"
-            params = [project, source_id, authenticated, int(exact)]
-            if verification_consumer_ids:
-                placeholders = ','.join('?' for _ in verification_consumer_ids)
-                source_identity += f" OR i.consumer_id IN ({placeholders})"
-                params.extend(verification_consumer_ids)
-            sql = ("SELECT l.* FROM incident_lifecycle l JOIN incidents i ON i.id=l.incident_id "
-                   "WHERE i.project=? AND l.source_id=? AND (" + source_identity + ") "
-                   "AND i.state NOT IN ('resolved','discarded') AND l.verification_state IN ('due','unknown','degraded','recovering') "
-                   "AND (l.executor_principal IS NULL OR l.executor_principal!=?) "
-                   "AND l.verification_due<=?")
-            params.extend([authenticated, time.time()])
-            if position:
-                sql += ' AND (l.verification_due>? OR (l.verification_due=? AND l.incident_id>?))'
-                params.extend([position[0], position[0], position[1]])
-            rows = center._connection.execute(sql + ' ORDER BY l.verification_due,l.incident_id LIMIT ?', (*params, limit + 1)).fetchall()
-            result = []
+        source_identity = "l.source_principal=? OR (l.source_principal='historical-unbound' AND ?)"
+        params = [project, source_id, authenticated, int(exact)]
+        if verification_consumer_ids:
+            placeholders = ','.join('?' for _ in verification_consumer_ids)
+            source_identity += f" OR i.consumer_id IN ({placeholders})"
+            params.extend(verification_consumer_ids)
+        sql = ("SELECT l.* FROM incident_lifecycle l JOIN incidents i ON i.id=l.incident_id "
+               "WHERE i.project=? AND l.source_id=? AND (" + source_identity + ") "
+               "AND i.state NOT IN ('resolved','discarded') AND l.verification_state IN ('due','unknown','degraded','recovering') "
+               "AND (l.executor_principal IS NULL OR l.executor_principal!=?) "
+               "AND l.verification_due<=?")
+        params.extend([authenticated, time.time()])
+        if position:
+            sql += ' AND (l.verification_due>? OR (l.verification_due=? AND l.incident_id>?))'
+            params.extend([position[0], position[0], position[1]])
+        # A page is a read. Holding the store's write lock for it starves every
+        # writer on every node, so the page reads without one.
+        with center._lock:
+            rows = center._read_connection.execute(
+                sql + ' ORDER BY l.verification_due,l.incident_id LIMIT ?', (*params, limit + 1)).fetchall()
+            matched, expired = [], []
             for row in rows[:limit]:
                 if json.loads(row['metadata_json'])['source_id'] == source_id:
-                    verifier(center,token,row['incident_id'])
+                    verifier(center, token, row['incident_id'])
                     if request_expired(row, time.time()):
-                        rearm_unknown(center, row, time.time())
-                    result.append(view(center,row['incident_id']))
-            next_cursor = None
-            if len(rows) > limit:
-                last = rows[limit - 1]
-                payload = {'scope':[authenticated,project,source_id], 'due':last['verification_due'], 'incident':last['incident_id'], 'expires':expires}
-                encoded = base64.urlsafe_b64encode(json.dumps(payload,separators=(',',':')).encode()).rstrip(b'=').decode()
-                next_cursor = encoded + '.' + hmac.new(key, encoded.encode(), hashlib.sha256).hexdigest()
+                        expired.append(str(row['incident_id']))
+                    matched.append(str(row['incident_id']))
+        # Expiry is re-checked inside the write transaction: another node may
+        # have rearmed the same request since the page was read.
+        if expired:
+            with center._lock, center._connection:
+                for incident_id in expired:
+                    current = center._connection.execute(
+                        'SELECT * FROM incident_lifecycle WHERE incident_id=?', (incident_id,)).fetchone()
+                    if current is not None and request_expired(current, time.time()):
+                        rearm_unknown(center, current, time.time())
+        with center._lock:
+            result = [view(center, incident_id) for incident_id in matched]
+        next_cursor = None
+        if len(rows) > limit:
+            last = rows[limit - 1]
+            payload = {'scope':[authenticated,project,source_id], 'due':last['verification_due'], 'incident':last['incident_id'], 'expires':expires}
+            encoded = base64.urlsafe_b64encode(json.dumps(payload,separators=(',',':')).encode()).rstrip(b'=').decode()
+            next_cursor = encoded + '.' + hmac.new(key, encoded.encode(), hashlib.sha256).hexdigest()
         if result or next_cursor or time.monotonic() >= deadline:
             return {'requests':result, 'next_cursor':next_cursor, 'cursor_expires_at':expires if next_cursor else None,
                     'cursor_resume_supported': True}
