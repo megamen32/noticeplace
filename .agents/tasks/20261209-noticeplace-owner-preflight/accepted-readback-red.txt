@@ -1,0 +1,14 @@
+FF                                                                       [100%]
+=================================== FAILURES ===================================
+_ DiagnosisOnceTests.test_lost_readback_keeps_accepted_session_instead_of_replaying_admission _
+tests/test_health_profile_target.py:248: in test_lost_readback_keeps_accepted_session_instead_of_replaying_admission
+    self.assertTrue(result["awaiting_executor"])
+E   KeyError: 'awaiting_executor'
+_ DiagnosisOnceTests.test_native_failure_is_a_visible_observation_without_replaying_admission _
+tests/test_health_profile_target.py:237: in test_native_failure_is_a_visible_observation_without_replaying_admission
+    self.assertEqual("failed", result["native_status"])
+E   KeyError: 'native_status'
+=========================== short test summary info ============================
+FAILED tests/test_health_profile_target.py::DiagnosisOnceTests::test_lost_readback_keeps_accepted_session_instead_of_replaying_admission
+FAILED tests/test_health_profile_target.py::DiagnosisOnceTests::test_native_failure_is_a_visible_observation_without_replaying_admission
+2 failed, 10 deselected in 0.32s

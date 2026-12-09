@@ -1,0 +1,58 @@
+FF.F.FFFFF                                                               [100%]
+=================================== FAILURES ===================================
+_ HealthProfileTargetTests.test_admission_arm_and_observation_use_one_protected_profile_target _
+tests/test_health_profile_target.py:117: in test_admission_arm_and_observation_use_one_protected_profile_target
+    self.assertEqual("completed", result["status"])
+E   AssertionError: 'completed' != 'source_blocked'
+E   - completed
+E   + source_blocked
+_ HealthProfileTargetTests.test_owner_stop_after_admission_blocks_arm_on_the_same_target _
+tests/test_health_profile_target.py:141: in test_owner_stop_after_admission_blocks_arm_on_the_same_target
+    self.assertEqual([], off_target)
+E   AssertionError: Lists differ: [] != ['http://127.0.0.1:18787/api/settings/automation/disarm']
+E   
+E   Second list contains 1 additional elements.
+E   First extra element 0:
+E   'http://127.0.0.1:18787/api/settings/automation/disarm'
+E   
+E   - []
+E   + ['http://127.0.0.1:18787/api/settings/automation/disarm']
+_ DiagnosisOnceTests.test_diagnosis_once_is_refused_for_remediation_before_any_io _
+RuntimeError: health remediation event has no safe selected plan
+
+During handling of the above exception, another exception occurred:
+tests/test_health_profile_target.py:196: in test_diagnosis_once_is_refused_for_remediation_before_any_io
+    with self.assertRaisesRegex(RuntimeError, "diagnosis_once.*health-diagnosis"):
+E   AssertionError: "diagnosis_once.*health-diagnosis" does not match "health remediation event has no safe selected plan"
+_ DiagnosisOnceTests.test_diagnostic_observer_timeout_keeps_one_accepted_session_without_replay _
+tests/test_health_profile_target.py:221: in test_diagnostic_observer_timeout_keeps_one_accepted_session_without_replay
+    self.assertTrue(result["awaiting_executor"])
+E   KeyError: 'awaiting_executor'
+_ DiagnosisOnceTests.test_event_cannot_downgrade_the_protected_repair_profile __
+tests/test_health_profile_target.py:211: in test_event_cannot_downgrade_the_protected_repair_profile
+    self.assertTrue(result["autopilot_armed"])
+E   AssertionError: False is not true
+_ DiagnosisOnceTests.test_explicit_diagnosis_once_returns_visible_result_without_arming_or_claiming_repair _
+tests/test_health_profile_target.py:155: in test_explicit_diagnosis_once_returns_visible_result_without_arming_or_claiming_repair
+    self.assertEqual("completed", result["status"])
+E   AssertionError: 'completed' != 'source_blocked'
+E   - completed
+E   + source_blocked
+___ DiagnosisOnceTests.test_unknown_execution_mode_is_refused_before_any_io ____
+tests/test_health_profile_target.py:203: in test_unknown_execution_mode_is_refused_before_any_io
+    with self.assertRaisesRegex(RuntimeError, "execution mode"):
+E   AssertionError: RuntimeError not raised
+_ DiagnosisOnceTests.test_unstructured_diagnostic_output_is_bounded_and_redacted _
+tests/test_health_profile_target.py:180: in test_unstructured_diagnostic_output_is_bounded_and_redacted
+    self.assertIn("diagnostic observation", result["diagnosis"])
+E   KeyError: 'diagnosis'
+=========================== short test summary info ============================
+FAILED tests/test_health_profile_target.py::HealthProfileTargetTests::test_admission_arm_and_observation_use_one_protected_profile_target
+FAILED tests/test_health_profile_target.py::HealthProfileTargetTests::test_owner_stop_after_admission_blocks_arm_on_the_same_target
+FAILED tests/test_health_profile_target.py::DiagnosisOnceTests::test_diagnosis_once_is_refused_for_remediation_before_any_io
+FAILED tests/test_health_profile_target.py::DiagnosisOnceTests::test_diagnostic_observer_timeout_keeps_one_accepted_session_without_replay
+FAILED tests/test_health_profile_target.py::DiagnosisOnceTests::test_event_cannot_downgrade_the_protected_repair_profile
+FAILED tests/test_health_profile_target.py::DiagnosisOnceTests::test_explicit_diagnosis_once_returns_visible_result_without_arming_or_claiming_repair
+FAILED tests/test_health_profile_target.py::DiagnosisOnceTests::test_unknown_execution_mode_is_refused_before_any_io
+FAILED tests/test_health_profile_target.py::DiagnosisOnceTests::test_unstructured_diagnostic_output_is_bounded_and_redacted
+8 failed, 2 passed in 1.80s

@@ -116,7 +116,10 @@ def _load_profile(profile_id: str, config_path: Path) -> dict[str, Any]:
 
 
 def _validate_profile(profile: dict[str, Any]) -> dict[str, str]:
-    normalized = {key: str(profile.get(key) or "").strip() for key in ("url", "harness", "name", "cwd", "mode", "instruction", "model", "reasoning", "topic", "callback_file", "diagnosis_timeout_seconds", "remediation_timeout_seconds", "start_plan_failover_seconds", "poll_seconds", "orchestrator_name", "orchestrator_requested_model", "orchestrator_model", "health_launch_token")}
+    normalized = {key: str(profile.get(key) or "").strip() for key in ("url", "harness", "name", "cwd", "mode", "instruction", "model", "reasoning", "topic", "callback_file", "diagnosis_timeout_seconds", "remediation_timeout_seconds", "start_plan_failover_seconds", "poll_seconds", "orchestrator_name", "orchestrator_requested_model", "orchestrator_model", "health_launch_token", "execution_mode")}
+    normalized["execution_mode"] = normalized["execution_mode"] or "repair"
+    if normalized["execution_mode"] not in {"repair", "diagnosis_once"}:
+        raise RuntimeError("agent job profile execution mode is invalid")
     parsed = urllib.parse.urlsplit(normalized["url"])
     if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "::1", "localhost") or parsed.path != "/api/sessions/new-or-resume":
         raise RuntimeError("agent job profile URL must be the loopback Agent Herder new-or-resume endpoint")
@@ -177,6 +180,31 @@ def _telemetry_message(instruction: str, incident: dict[str, Any]) -> str:
         value = " ".join(value.replace("\x00", "").splitlines())[:limits[field]]
         lines.append(f"- {field}: {value}")
     return "\n".join(lines)
+
+
+def _diagnosis_once_fields() -> dict[str, Any]:
+    """The protected diagnostic mode never claims automatic repair capability."""
+    return {
+        "execution_mode": "diagnosis_once", "path": "diagnosis-once",
+        "autopilot_armed": False, "automatic_continuation": False,
+        "observer_only": True, "resolved": False, "notify_user": True,
+        "capability_limitation": "Автоматическое продолжение OpenCode недоступно; разрешён один диагностический проход без исправлений.",
+    }
+
+
+def _diagnosis_once_message(incident: Mapping[str, Any]) -> str:
+    instruction = (
+        "Perform one read-only diagnosis of this incident in this native session. "
+        "Inspect existing logs, files and service state with read-only operations. "
+        "Do not edit files or configuration, restart services, install software, send notifications, "
+        "create other sessions or subagents, or attempt repairs. Automatic continuation is unavailable. "
+        "Do not claim to keep monitoring, to have repaired the service, or to have independently verified recovery. "
+        "Return a concise Russian diagnosis, observed evidence and the next proposed repair. "
+        'Prefer JSON with status="diagnosis_complete", diagnosis and evidence_refs. '
+        "If access is unavailable, state the exact missing read instead of inventing a result. "
+        "Do not disclose credentials or private transcript contents."
+    )
+    return _telemetry_message(instruction, dict(incident))
 
 
 def _repair_first_message(profile: Mapping[str, str], event: Mapping[str, Any], incident: Mapping[str, Any]) -> str:
@@ -623,7 +651,8 @@ _PROJECT_LAUNCH_OUTCOMES = {
 def project_launch(profile: Mapping[str, str], project: str, cwd: str, message: str, runner: Any,
                    operation_id: str = "", harness: str = "", model: str = "", mode: str = "",
                    harness_order: str = "", purpose: str = "", health_launch_token: str = "",
-                   incident_session_policy: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                   incident_session_policy: Mapping[str, Any] | None = None,
+                   execution_mode: str = "") -> dict[str, Any]:
     """One Agent Herder admission call for one project.
 
     Agent Herder owns the harness order, quota, availability, and every retry.
@@ -634,10 +663,16 @@ def project_launch(profile: Mapping[str, str], project: str, cwd: str, message: 
     bearer is sent as an authorization header only; it never appears in the
     request body, the receipt or an error message.
     """
+    if execution_mode and execution_mode != "diagnosis_once":
+        raise RuntimeError("project launch execution mode is invalid")
     require_herder_owner_running(profile, runner)
     parsed = urllib.parse.urlsplit(profile["url"])
     base = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
     payload = {"project": project, "cwd": cwd, "message": message, "mode": mode or "queue"}
+    if execution_mode:
+        # The protected profile explicitly opts into the facade's limited
+        # capability. Never let a repair request silently become diagnosis-only.
+        payload["execution_mode"] = execution_mode
     if operation_id:
         payload["operation_id"] = operation_id
     if harness:
@@ -935,13 +970,15 @@ def _stop_session(profile: Mapping[str, str], session_id: str, runner: Any) -> s
     return "unknown"
 
 
-def _herder_loopback_profile() -> dict[str, str]:
+def _herder_loopback_profile(*, url: str | None = None) -> dict[str, str]:
     """The daemon-side Herder seam: loopback only, no credentials."""
-    url = os.environ.get('NOTIFY_HEALTH_REMEDIATION_URL', 'http://127.0.0.1:18787/api/sessions/new-or-resume')
+    if url is None:
+        url = os.environ.get('NOTIFY_HEALTH_REMEDIATION_URL', 'http://127.0.0.1:18787/api/sessions/new-or-resume')
     cwd = os.environ.get('NOTIFY_HEALTH_REMEDIATION_CWD', '/home/roomhacker/ServersAdministartion')
     parsed = urllib.parse.urlsplit(url)
     if (parsed.scheme != 'http' or parsed.hostname not in {'127.0.0.1', '::1', 'localhost'}
-            or parsed.path != '/api/sessions/new-or-resume' or parsed.query or parsed.fragment):
+            or parsed.path != '/api/sessions/new-or-resume' or parsed.query or parsed.fragment
+            or parsed.username or parsed.password):
         raise ValueError('Herder seam must be the configured loopback endpoint')
     return {'url': url, 'cwd': os.path.normpath(cwd), 'harness': 'opencode'}
 
@@ -1047,7 +1084,7 @@ def read_herder_human_request(request_id: str, runner: Any = urllib.request.urlo
     return dict(record)
 
 
-def arm_session_autopilot(harness: str, session_id: str, cwd: str, runner: Any = urllib.request.urlopen, *, notice_incident: Mapping[str, str] | None = None, notice_attempt: Mapping[str, str] | None = None) -> bool:
+def arm_session_autopilot(harness: str, session_id: str, cwd: str, runner: Any = urllib.request.urlopen, *, notice_incident: Mapping[str, str] | None = None, notice_attempt: Mapping[str, str] | None = None, herder_url: str | None = None) -> bool:
     """Enable the durable Agent Herder autopilot switch for one session.
 
     Best-effort by contract: a failed arming never fails the health job that
@@ -1057,7 +1094,7 @@ def arm_session_autopilot(harness: str, session_id: str, cwd: str, runner: Any =
     safe_session = str(session_id or "").strip()
     if safe_harness not in {"opencode", "codex", "zcode", "claude", "hermes"} or not safe_session or len(safe_session) > 128:
         return False
-    profile = _herder_loopback_profile()
+    profile = _herder_loopback_profile(url=herder_url)
     try:
         require_herder_owner_running(profile, runner)
     except HerderOwnerStateBlocked:
@@ -1613,6 +1650,44 @@ def _post_repair_first(
     }
 
 
+def _run_diagnosis_once(profile: dict[str, str], session_id: str, runner: Any, started_at: float) -> dict[str, Any]:
+    """Observe the accepted diagnostic turn; never arm, repair, resume or replay it."""
+    from .health_workflow import sanitize_bounded_text
+
+    deadline = time.monotonic() + _profile_seconds(profile, "diagnosis_timeout_seconds", 90, 5, 300)
+    poll_seconds = _profile_seconds(profile, "poll_seconds", 1, 0.2, 10)
+    receipt = {**_diagnosis_once_fields(), "status": "completed", "session_id": session_id,
+               "diagnosis_session_id": session_id, "native_status": "unknown"}
+    while True:
+        try:
+            progress = _session_json(profile, session_id, "/progress?limit=5&history=auto", runner)
+            session = progress.get("session") if isinstance(progress.get("session"), Mapping) else {}
+            native_status = str(session.get("status") or "unknown")[:32].lower()
+            receipt["native_status"] = native_status
+            receipt["elapsed_ms"] = max(0, int((time.monotonic() - started_at) * 1000))
+            if native_status in {"failed", "error", "cancelled"}:
+                return {**receipt, "diagnosis": "Диагностическая сессия завершилась с ошибкой или была остановлена. Подробности доступны в исходной сессии.",
+                        "notification_reason": "Диагностика не завершена успешно; автоматическое исправление и повторный запуск не выполнялись."}
+            if native_status in {"idle", "completed", "done"}:
+                details = _session_json(profile, session_id, "/details?limit=1&history=auto", runner)
+                diagnosis = _extract_health_diagnosis(details) or {}
+                texts = _assistant_texts(details)
+                text = diagnosis.get("diagnosis") or (texts[-1] if texts else "Диагностическая сессия завершилась без текстового результата.")
+                return {**receipt, "diagnosis": sanitize_bounded_text(text, 3000),
+                        "evidence_refs": [sanitize_bounded_text(item, 128) for item in diagnosis.get("evidence_refs", [])[:10]],
+                        "trace_refs": [sanitize_bounded_text(item, 128) for item in diagnosis.get("trace_refs", [])[:16]],
+                        "notification_reason": "Диагностика завершена. Автоматическое исправление и продолжение не запускались."}
+        except (RuntimeError, OSError):
+            # Admission has already happened. A lost readback is not permission
+            # to start another diagnostic turn or discard its native identity.
+            return {**receipt, "awaiting_executor": True,
+                    "notification_reason": "Сессия диагностики создана, но результат пока не удалось прочитать. Повторный запуск не выполнялся."}
+        if time.monotonic() >= deadline:
+            return {**receipt, "awaiting_executor": True,
+                    "notification_reason": "Сессия диагностики ещё выполняется; автоматическое продолжение и повторный запуск не выполнялись."}
+        time.sleep(poll_seconds)
+
+
 def _run_health_diagnosis(profile: dict[str, str], event: dict[str, Any], session_id: str, runner: Any, started_at: float, session_callback: Callable[[Mapping[str, Any]], Any] | None = None) -> dict[str, Any]:
     """Await one repair-first outcome in the executor's own session.
 
@@ -1801,6 +1876,11 @@ def run_profile(
         # Keep protected-file/security/routing validation, replace only prose.
         configured = {**configured, "instruction": "Repair the original incident in its native session."}
     profile = _validate_profile(configured)
+    diagnosis_once = profile["execution_mode"] == "diagnosis_once"
+    if diagnosis_once and profile_id != "health-diagnosis":
+        raise RuntimeError("diagnosis_once is permitted only for the health-diagnosis profile")
+    if diagnosis_once and continuation:
+        raise RuntimeError("diagnosis_once does not support source-check continuation")
     incident_project = str(incident.get("project") or "")
     from .incident_model_policy import PROJECT_ROUTE_INTENT
     incident_model = _selected_incident_model(event) if profile_id in _HEALTH_JOB_IDS and not continuation else ""
@@ -1845,7 +1925,9 @@ def run_profile(
         if profile.get("harness_order"):
             request_body["harnessOrder"] = profile["harness_order"]
     if profile_id in _REPAIR_FIRST_JOB_IDS:
-        request_body["message"] = _repair_first_message(profile, event, incident)
+        request_body["message"] = (
+            _diagnosis_once_message(incident) if diagnosis_once else _repair_first_message(profile, event, incident)
+        )
     if profile_id == "health-remediation":
         expected_execution = dict(health_launch_execution(profile["model"]), runtime=profile["harness"]) if profile["model"] else {"runtime": profile["harness"], "provider": "", "model": "", "reasoning": profile["reasoning"], "topic": profile["topic"]}
         plan_id, request_body["message"] = _health_remediation_message(profile, event, incident, expected_execution)
@@ -1877,6 +1959,7 @@ def run_profile(
                     purpose=HEALTH_LAUNCH_PURPOSE,
                     health_launch_token=str(profile.get("health_launch_token") or ""),
                     incident_session_policy=(event.get('health') or {}).get('incident_session_policy'),
+                    execution_mode="diagnosis_once" if diagnosis_once else "",
                 )
         except HerderOwnerStateBlocked as error:
             # This is a terminal, durable hold for this exact operation. It
@@ -1928,38 +2011,43 @@ def run_profile(
                     "cwd": str(receipt.get("cwd") or profile["cwd"])}
         launched["orchestrator_model"] = launched["model"]
         launched["orchestrator_requested_model"] = launched["model"]
-        try:
-            receipt["autopilot_armed"] = arm_session_autopilot(
-                launched["harness"], receipt["session_id"], launched["cwd"], runner,
-                # A related incident joins the executor; its original immutable
-                # autopilot binding remains intact. This job still records and
-                # observes the incoming incident independently below.
-                notice_incident=None if receipt.get("coalesced") else
-                {"incidentId": str(incident.get("id") or ""), "project": incident_project},
-                notice_attempt={"incidentId": str(incident.get("id") or ""),
-                                "attemptId": str(event.get("attempt_id") or receipt["operation_id"])})
-        except Exception:
-            receipt["autopilot_armed"] = False
-        if receipt["autopilot_armed"] is not True:
-            # The admission is already accepted/possibly unknown. Preserve its
-            # stable operation/session identity, do not replay it, do not
-            # publish a repair button, and do not run the bounded repair observer.
-            stop_state = "not_new_session"
-            if receipt.get("created") is True:
-                # The session was admitted by this invocation, but the required
-                # autopilot could not be confirmed. Stop only this exact newly
-                # created session; never terminate a deduplicated prior session.
-                stop_state = _stop_session(launched, receipt["session_id"], runner)
-            receipt.update({
-                "status": "source_blocked",
-                "source": "agent-herder-autopilot",
-                "reason": "Agent Herder did not confirm autopilot; the accepted operation will not be replayed.",
-                "new_session_stop": stop_state,
-                "human_held": True,
-                "retryable": False,
-                "non_retryable": True,
-            })
-            return receipt
+        if diagnosis_once:
+            # This protected opt-in admits one diagnostic turn without claiming
+            # an unsupported autopilot or stopping the accepted diagnostic session.
+            receipt.update(_diagnosis_once_fields())
+        else:
+            try:
+                receipt["autopilot_armed"] = arm_session_autopilot(
+                    launched["harness"], receipt["session_id"], launched["cwd"], runner, herder_url=launched["url"],
+                    # A related incident joins the executor; its original immutable
+                    # autopilot binding remains intact. This job still records and
+                    # observes the incoming incident independently below.
+                    notice_incident=None if receipt.get("coalesced") else
+                    {"incidentId": str(incident.get("id") or ""), "project": incident_project},
+                    notice_attempt={"incidentId": str(incident.get("id") or ""),
+                                    "attemptId": str(event.get("attempt_id") or receipt["operation_id"])})
+            except Exception:
+                receipt["autopilot_armed"] = False
+            if receipt["autopilot_armed"] is not True:
+                # The admission is already accepted/possibly unknown. Preserve its
+                # stable operation/session identity, do not replay it, do not
+                # publish a repair button, and do not run the bounded repair observer.
+                stop_state = "not_new_session"
+                if receipt.get("created") is True:
+                    # The session was admitted by this invocation, but the required
+                    # autopilot could not be confirmed. Stop only this exact newly
+                    # created session; never terminate a deduplicated prior session.
+                    stop_state = _stop_session(launched, receipt["session_id"], runner)
+                receipt.update({
+                    "status": "source_blocked",
+                    "source": "agent-herder-autopilot",
+                    "reason": "Agent Herder did not confirm autopilot; the accepted operation will not be replayed.",
+                    "new_session_stop": stop_state,
+                    "human_held": True,
+                    "retryable": False,
+                    "non_retryable": True,
+                })
+                return receipt
         if session_callback is not None:
             try:
                 session_callback(receipt)
@@ -1968,7 +2056,9 @@ def run_profile(
                 # record_agent_job_result retries the same durable link from
                 # the terminal receipt after a transient callback failure.
                 receipt["session_notice"] = "deferred"
-    if profile_id in _REPAIR_FIRST_JOB_IDS:
+    if diagnosis_once:
+        receipt.update(_run_diagnosis_once(launched, receipt["session_id"], runner, started_at))
+    elif profile_id in _REPAIR_FIRST_JOB_IDS:
         receipt.update(_run_health_diagnosis(launched, event, receipt["session_id"], runner, started_at, session_callback))
     elif profile_id == "health-remediation":
         receipt.update(_run_health_remediation(launched, event, receipt["session_id"], health_result["plan_id"], runner, started_at))

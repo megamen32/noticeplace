@@ -1,0 +1,71 @@
+FF                                                                       [100%]
+=================================== FAILURES ===================================
+_ DiagnosisOnceTests.test_diagnosis_once_cannot_resume_a_previous_repair_session _
+tests/test_health_profile_target.py:87: in runner
+    return opener.open(request, timeout=timeout)
+/usr/lib/python3.10/urllib/request.py:525: in open
+    response = meth(req, response)
+/usr/lib/python3.10/urllib/request.py:634: in http_response
+    response = self.parent.error(
+/usr/lib/python3.10/urllib/request.py:563: in error
+    return self._call_chain(*args)
+/usr/lib/python3.10/urllib/request.py:496: in _call_chain
+    result = func(*args)
+/usr/lib/python3.10/urllib/request.py:643: in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+E   urllib.error.HTTPError: HTTP Error 404: Not Found
+
+The above exception was the direct cause of the following exception:
+notification_center/source_gate.py:64: in source_launch_fields
+    state = read_json(urllib.request.Request(url, headers={'Accept':'application/json'}, method='GET'), timeout=min(5, remaining))
+notification_center/agent_job_helper.py:1936: in <lambda>
+    lambda request, **options: _read_json_request(request, runner, **options),
+notification_center/agent_job_helper.py:474: in _read_json_request
+    raise failure from error
+E   notification_center.agent_job_helper.HealthAgentEndpointError: health agent endpoint returned HTTP 404: unexpected endpoint
+
+The above exception was the direct cause of the following exception:
+Traceback (most recent call last):
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/notification_center/agent_job_helper.py", line 454, in _read_json_request
+    with runner(request, timeout=timeout) as response:
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/tests/test_health_profile_target.py", line 87, in runner
+    return opener.open(request, timeout=timeout)
+  File "/usr/lib/python3.10/urllib/request.py", line 525, in open
+    response = meth(req, response)
+  File "/usr/lib/python3.10/urllib/request.py", line 634, in http_response
+    response = self.parent.error(
+  File "/usr/lib/python3.10/urllib/request.py", line 563, in error
+    return self._call_chain(*args)
+  File "/usr/lib/python3.10/urllib/request.py", line 496, in _call_chain
+    result = func(*args)
+  File "/usr/lib/python3.10/urllib/request.py", line 643, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 404: Not Found
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/notification_center/source_gate.py", line 64, in source_launch_fields
+    state = read_json(urllib.request.Request(url, headers={'Accept':'application/json'}, method='GET'), timeout=min(5, remaining))
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/notification_center/agent_job_helper.py", line 1936, in <lambda>
+    lambda request, **options: _read_json_request(request, runner, **options),
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/notification_center/agent_job_helper.py", line 474, in _read_json_request
+    raise failure from error
+notification_center.agent_job_helper.HealthAgentEndpointError: health agent endpoint returned HTTP 404: unexpected endpoint
+
+The above exception was the direct cause of the following exception:
+
+notification_center.source_gate.HealthSourceGateBlocked: Notice automatic source gate blocked: source_context_unavailable
+
+During handling of the above exception, another exception occurred:
+tests/test_health_profile_target.py:263: in test_diagnosis_once_cannot_resume_a_previous_repair_session
+    with self.assertRaisesRegex(RuntimeError, "diagnosis_once.*continuation"):
+E   AssertionError: "diagnosis_once.*continuation" does not match "Notice automatic source gate blocked: source_context_unavailable"
+_ DiagnosisOnceTests.test_explicit_diagnosis_once_returns_visible_result_without_arming_or_claiming_repair _
+tests/test_health_profile_target.py:175: in test_explicit_diagnosis_once_returns_visible_result_without_arming_or_claiming_repair
+    self.assertEqual("diagnosis_once", launch["execution_mode"])
+E   KeyError: 'execution_mode'
+=========================== short test summary info ============================
+FAILED tests/test_health_profile_target.py::DiagnosisOnceTests::test_diagnosis_once_cannot_resume_a_previous_repair_session
+FAILED tests/test_health_profile_target.py::DiagnosisOnceTests::test_explicit_diagnosis_once_returns_visible_result_without_arming_or_claiming_repair
+2 failed, 11 deselected in 0.57s
