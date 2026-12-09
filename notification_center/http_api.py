@@ -3689,10 +3689,34 @@ def gptadmin_agent_jobs_from_environment() -> dict[str, Any]:
         raise RuntimeError("NOTIFY_GPTADMIN_AGENT_JOBS_JSON must be a JSON object") from error
     if not isinstance(configured, dict):
         raise RuntimeError("NOTIFY_GPTADMIN_AGENT_JOBS_JSON must be a JSON object")
+    # Pin a public service origin independently of its replaceable node ports.
+    # This is an operator setting, never an origin supplied by an incident.
+    expected_origin = os.environ.get("NOTIFY_GPTADMIN_EXPECTED_ORIGIN", "").strip()
+    expected = None
+    if expected_origin:
+        try:
+            origin = urllib.parse.urlsplit(expected_origin)
+            if (origin.scheme != "https" or not origin.hostname
+                    or origin.username is not None or origin.password is not None
+                    or origin.path not in ("", "/") or origin.query or origin.fragment
+                    or any(character.isspace() for character in expected_origin)):
+                raise ValueError("not a public HTTPS origin")
+            expected = (origin.scheme, origin.hostname, origin.port or 443)
+        except ValueError as error:
+            raise RuntimeError("NOTIFY_GPTADMIN_EXPECTED_ORIGIN must be an HTTPS origin without credentials or a path") from error
     result: dict[str, GptAdminAgentJobAdapter] = {}
     for job_id, value in configured.items():
         if not isinstance(job_id, str) or not isinstance(value, dict):
             raise RuntimeError("each GPTAdmin agent job must be a named object")
+        if expected is not None:
+            try:
+                route = urllib.parse.urlsplit(str(value.get("url") or ""))
+                matches = (route.scheme, route.hostname, route.port or 443) == expected
+                matches = matches and route.username is None and route.password is None
+            except ValueError:
+                matches = False
+            if not matches:
+                raise RuntimeError("GPTAdmin agent job must use the expected public origin")
         result[job_id] = GptAdminAgentJobAdapter(
             job_id,
             str(value.get("url") or ""),
