@@ -18,6 +18,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from notification_center import incident_lifecycle as lifecycle
 from notification_center.core import NotificationCenter
@@ -184,6 +185,69 @@ class PagePollWriteLockTests(unittest.TestCase):
         generations = [row[0] for row in self.center._connection.execute(
             "SELECT generation FROM incident_lifecycle ORDER BY incident_id").fetchall()]
         self.assertEqual([2, 2, 2], generations)
+
+    def _other_node(self) -> NotificationCenter:
+        # One center serializes on its own lock, so a second center is the only
+        # way to model another node changing a row between two statements.
+        other = NotificationCenter("mesh:" + self.socket_path, TOKENS, default_quiet_hours=[])
+        self.addCleanup(other._connection.close)
+        self.addCleanup(other._read_connection.close)
+        return other
+
+    def _race(self, change) -> None:
+        """Run another node's change after the page read, before the rearm."""
+        fired = []
+        original = lifecycle.verifier
+
+        def racing(center, token, incident_id):
+            if not fired:
+                fired.append(1)
+                change()
+            return original(center, token, incident_id)
+
+        patcher = patch.object(lifecycle, "verifier", side_effect=racing)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_concurrent_resolve_prevents_a_stale_rearm(self) -> None:
+        self._make_due(deadline_in=-1)
+        other = self._other_node()
+
+        def resolve():
+            # Exactly what resolution writes to the row the page predicate reads.
+            other._connection.execute(
+                "UPDATE incidents SET state='resolved' WHERE id=?", (self.incidents[0],))
+
+        self._race(resolve)
+        lifecycle.due_checks_page(self.center, "source", "test", "src", limit=20)
+
+        row = self.center._connection.execute(
+            "SELECT generation, verification_state FROM incident_lifecycle WHERE incident_id=?",
+            (self.incidents[0],)).fetchone()
+        self.assertEqual("resolved", self.center._connection.execute(
+            "SELECT state FROM incidents WHERE id=?", (self.incidents[0],)).fetchone()[0])
+        self.assertEqual(1, row[0], "a resolved incident was rearmed")
+        self.assertNotEqual("unknown", row[1])
+
+    def test_a_concurrent_terminal_check_prevents_a_stale_rearm(self) -> None:
+        self._make_due(deadline_in=-1)
+        other = self._other_node()
+
+        def accept():
+            # Exactly what _accept_check writes for a terminal observation: the
+            # state leaves the rearmable set while the deadline is unchanged.
+            other._connection.execute(
+                "UPDATE incident_lifecycle SET verification_state='healthy' WHERE incident_id=?",
+                (self.incidents[0],))
+
+        self._race(accept)
+        lifecycle.due_checks_page(self.center, "source", "test", "src", limit=20)
+
+        row = self.center._connection.execute(
+            "SELECT generation, verification_state FROM incident_lifecycle WHERE incident_id=?",
+            (self.incidents[0],)).fetchone()
+        self.assertEqual(1, row[0], "an accepted terminal result was rearmed")
+        self.assertEqual("healthy", row[1])
 
     def test_page_pollers_do_not_starve_a_writer_on_another_node(self) -> None:
         # One center serializes on its own lock, so the store's write lock is

@@ -728,14 +728,20 @@ def due_checks_page(center, token, project, source_id, limit=20, cursor=None, wa
                     if request_expired(row, time.time()):
                         expired.append(str(row['incident_id']))
                     matched.append(str(row['incident_id']))
-        # Expiry is re-checked inside the write transaction: another node may
-        # have rearmed the same request since the page was read.
+        # The page was read without the write lock, so eligibility and
+        # authorization are re-established inside this transaction: another node
+        # may have resolved the incident, accepted a terminal result or taken
+        # the executor role since the page was read.
         if expired:
             with center._lock, center._connection:
                 for incident_id in expired:
                     current = center._connection.execute(
-                        'SELECT * FROM incident_lifecycle WHERE incident_id=?', (incident_id,)).fetchone()
-                    if current is not None and request_expired(current, time.time()):
+                        sql + ' AND l.incident_id=? ORDER BY l.verification_due,l.incident_id LIMIT 1',
+                        (*params, incident_id)).fetchone()
+                    if current is None or json.loads(current['metadata_json'])['source_id'] != source_id:
+                        continue
+                    verifier(center, token, incident_id)
+                    if request_expired(current, time.time()):
                         rearm_unknown(center, current, time.time())
         with center._lock:
             result = [view(center, incident_id) for incident_id in matched]
