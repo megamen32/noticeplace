@@ -56,6 +56,12 @@ class PublicAgentJobOriginTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "expected public origin"):
             self.build("https://old-hub.example/webhooks/v1/notify-health-diagnosis")
 
+    def test_explicit_wrong_port_is_not_treated_as_the_default_https_port(self):
+        for port in (0, 9001):
+            with self.subTest(port=port):
+                with self.assertRaisesRegex(RuntimeError, "expected public origin"):
+                    self.build(f"https://mcp.bezrabotnyi.com:{port}/webhooks/v1/notify-health-diagnosis")
+
     def test_expected_origin_is_https_origin_without_credentials_or_path(self):
         for origin in (
             "http://mcp.bezrabotnyi.com",
@@ -63,6 +69,7 @@ class PublicAgentJobOriginTests(unittest.TestCase):
             ORIGIN + "/webhooks/v1",
             ORIGIN + "?token=fixture-secret",
             ORIGIN + "#fragment",
+            ORIGIN + ":0",
         ):
             with self.subTest(origin=origin):
                 with self.assertRaisesRegex(RuntimeError, SETTING):

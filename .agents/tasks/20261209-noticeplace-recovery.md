@@ -56,3 +56,7 @@ Branch: fix/noticeplace-owner-preflight-20261209.
 Installed baseline: a9c662c8729ae65fe5269eb49cb7e158f49ff514, version 0.1.25.
 
 The proposed nginx loopback compatibility change was abandoned after the user's explicit public-URL instruction. No nginx payload or live configuration was changed.
+
+### Public-origin port review
+
+Two additional RED assertions caught an explicit port zero being treated as the HTTPS default. Explicit ports now retain their identity and invalid port zero is rejected. All six origin tests pass.
