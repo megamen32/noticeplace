@@ -34,4 +34,13 @@ For a new integration, call MCP tool `noticeplace_instructions` or
 `GET /v1/instructions`; both return the same short, secret-free producer
 contract. See the [complete feature list](docs/features.md), [production deployment](deploy/README.md), [producer API](docs/producer.md), and [agent jobs](docs/gptadmin-agent-jobs.md).
 
+For example, ask an MCP client to call `noticeplace_instructions` with `{}`
+before connecting a monitoring service. It returns the producer contract;
+this read-only call does not send an alert.
+
+## Related projects
+
+- [Agent Herder](https://github.com/megamen32/agent-herder) coordinates coding-agent sessions.
+- [UserIO](https://github.com/megamen32/universal-userio) provides communication transports used by NoticePlace.
+
 MIT
