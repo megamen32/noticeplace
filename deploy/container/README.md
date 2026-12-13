@@ -6,12 +6,40 @@ executor; its HTTP MCP dispatcher is disabled. Existing mesh workers retain exte
 the shared Rust mesh core, ingress and phone gateway remain outside the
 container. This is an API pilot, not a complete containerized deployment.
 
-Build from a published source archive with the pinned Python base:
+## Server license and source
+
+As of 2026-12-13 the modified `bin/noticeplace-api` and the API application
+as a combined program are offered under **AGPL-3.0-only** (see `server/COPYING.API`),
+without warranty. The original code and unchanged modules retain the MIT
+notice and permissions in `LICENSE`. No prior grants are withdrawn. This
+does not change the license of the separate Python and JavaScript clients,
+the npm package, or the independent services reached over sockets.
+Python and Debian packages in the base image keep their own terms; review
+their notices and redistribution obligations separately when shipping images.
+
+`GET /v1/instructions` advertises `GET /source.tar.gz` without authentication.
+Keep this path and the Link header accessible to every remote user, including
+through proxies. The archive is built from the installed application, both
+license texts and the build and startup files, not from a revision URL.
+Use only reviewed public inputs. When modifying the server, update the explicit
+COPY list for new modules or build inputs, rebuild, and serve that version's
+source. Do not mount replacement code or put credentials in source files.
+Runtime state and environment files belong outside the build context.
+
+Build from an extracted published source archive with the pinned Python base
+(set `noticeplace_source_revision` to the release identifier or archive digest):
 
 ```sh
 docker build -f deploy/container/Dockerfile \
   --build-arg SOURCE_REVISION="$noticeplace_source_revision" \
   -t "noticeplace-api:$noticeplace_source_revision" .
+```
+
+From a repository checkout, test the packaged handler without external services:
+
+```sh
+docker run --rm --network none -i --entrypoint python \
+  "noticeplace-api:$noticeplace_source_revision" - < tests/container_source.py
 ```
 
 Use a reviewed immutable image identity in `NOTICEPLACE_API_IMAGE`, set

@@ -34,4 +34,6 @@ For a new integration, call MCP tool `noticeplace_instructions` or
 `GET /v1/instructions`; both return the same short, secret-free producer
 contract. See the [complete feature list](docs/features.md), [production deployment](deploy/README.md), [producer API](docs/producer.md), and [agent jobs](docs/gptadmin-agent-jobs.md).
 
-MIT
+MIT, except for the modified `bin/noticeplace-api` and the combined
+[API container application](deploy/container/README.md) (AGPL-3.0-only).
+The npm package and standalone clients remain MIT.

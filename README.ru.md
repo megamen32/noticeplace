@@ -32,4 +32,6 @@ codex mcp add notify -- npx -y github:megamen32/noticeplace
 
 [Все функции](docs/features.md) · [Production deploy](deploy/README.md) · [API](docs/producer.md) · [Agent jobs](docs/gptadmin-agent-jobs.md)
 
-MIT
+MIT, кроме изменённого `bin/noticeplace-api` и [серверного приложения
+в контейнере](deploy/container/README.md) в целом (AGPL-3.0-only).
+Пакет npm и отдельные клиенты сохраняют MIT.
