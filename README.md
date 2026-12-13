@@ -22,3 +22,7 @@ codex mcp add notify -- python3 "$PWD/mcp/notify_mcp.py"
 With Git, Python 3 and Codex CLI installed, register the local server above. In a new Codex session call `noticeplace_instructions` with `{}`. You should see the producer API and recovery instructions. This sends no alert.
 
 [Features](docs/features.md) · [Connect a monitor](docs/producer.md) · [Deployment](deploy/README.md) · [Agent jobs](docs/gptadmin-agent-jobs.md)
+
+MIT, except for the modified `bin/noticeplace-api` and the combined
+[API container application](deploy/container/README.md) (AGPL-3.0-only).
+The npm package and standalone clients remain MIT.

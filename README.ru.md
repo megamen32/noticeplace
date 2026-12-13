@@ -22,3 +22,7 @@ codex mcp add notify -- python3 "$PWD/mcp/notify_mcp.py"
 Команды выше требуют Git, Python 3 и Codex CLI. В новой сессии Codex вызовите `noticeplace_instructions` с `{}`. В ответ придут правила отправки событий и восстановления. Уведомление не отправляется.
 
 [Возможности](docs/features.md) · [Подключение мониторинга](docs/producer.md) · [Развёртывание](deploy/README.md) · [Задачи агентов](docs/gptadmin-agent-jobs.md)
+
+MIT, кроме изменённого `bin/noticeplace-api` и [серверного приложения
+в контейнере](deploy/container/README.md) в целом (AGPL-3.0-only).
+Пакет npm и отдельные клиенты сохраняют MIT.
