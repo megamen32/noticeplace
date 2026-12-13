@@ -47,6 +47,7 @@
     "npm/notification-center-client.js",
     "npm/install-notify.js",
     "docs/",
+    "!docs/assets/agent-herder-live.png",
     "deploy/",
     "assets/hero.svg",
     "assets/hero-universal-outbox.png",

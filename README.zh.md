@@ -1,30 +1,24 @@
 # NoticePlace
 
-[English](README.md) · [Русский](README.ru.md) · **中文** · [文档](docs/)
+[English](README.md) · [Русский](README.ru.md)
 
-![NoticePlace 是 AI 与人类之间的 Universal Outbox](assets/hero-universal-outbox.png)
+NoticePlace 将重复的监控告警合并为一个事件。你可以通过配置的渠道查看诊断、选择修复方案并接收验证结果。
 
-> 面向 AI-to-human attention 的 Universal Outbox。
-
-AI 不会因为等待你的回答而停止工作。NoticePlace 会通过电话、聊天、消息、
-email 或其他已配置渠道发送重要提醒。独立的 [Universal Inbox](https://github.com/megamen32/universal-inbox)
-负责接收和整理返回的人类消息。
+```mermaid
+flowchart LR
+  A["监控"] --> B["事件"] --> C["人工选择"] --> D["验证结果"]
+```
 
 ## 安装
 
-```bash
-codex mcp add notify -- npx -y github:megamen32/noticeplace
+```sh
+git clone https://github.com/megamen32/noticeplace.git
+cd noticeplace
+codex mcp add notify -- python3 "$PWD/mcp/notify_mcp.py"
 ```
 
-如果只需要小型 SSH/process watcher，请使用独立的公开项目
-[Notify](https://github.com/megamen32/notify) — 小型 CLI 和 AI skill。
+## 首次使用
 
-## 快速开始
+上述命令需要 Git、Python 3 和 Codex CLI。在新的 Codex 会话中用 `{}` 调用 `noticeplace_instructions`。返回内容包含事件上报接口和恢复说明，不会发送告警。
 
-1. 在受保护的 admin 中创建 project-scoped token。
-2. 向 `POST /v1/events` 发送事件。
-3. 在 `/admin/` 配置 topics、adapters 和 live escalation。
-
-更多内容：[API](docs/notification-center-mvp.md)、[admin](docs/admin.md)、
-[完整链路强制测试](docs/mandatory-e2e-supertest.md)、
-[SDK](docs/producer-sdk.md)、[MCP](docs/mcp.zh.md)。
+[功能](docs/features.md) · [接入监控](docs/producer.md) · [部署](deploy/README.md) · [代理任务](docs/gptadmin-agent-jobs.md)

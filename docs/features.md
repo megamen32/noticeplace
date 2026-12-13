@@ -41,6 +41,5 @@
 
 The current production canary detected a degraded host log signal, sent three Russian plans to the Telegram `Health` topic, recorded the operator's choice, launched Codex through Agent Herder, verified nginx/Xray endpoints independently and sent the degraded outcome back to Telegram. The incident remained open because the original source signal was still degraded.
 
-![Real Agent Herder session view](assets/agent-herder-live.png)
 
 Detailed guides: [producer API](producer.md), [SDK](producer-sdk.md), [AskHuman](human-request.md), [agent jobs](gptadmin-agent-jobs.md), [admin](admin.md), and [deployment](../deploy/README.md).
