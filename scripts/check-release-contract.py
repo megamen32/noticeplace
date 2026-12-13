@@ -105,7 +105,7 @@ def build(revision, artifacts, scratch, env):
 
     package = scratch / "installed-clients"
     package.mkdir()
-    run("npm", "install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock",
+    run("npm", "install", "--prefix", str(package), "--offline", "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock",
         str(npm_tarball), cwd=package, env=env)
     run("python3", "-m", "pip", "wheel", "--no-index", "--no-deps", "--no-build-isolation",
         "--wheel-dir", str(artifacts), "./python", cwd=source, env=env, timeout=120)
