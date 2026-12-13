@@ -24,6 +24,23 @@ SCOPED_CALL_REQUEST_ID = "noticeplace:c87a232d36f21e74250440fccc64bc159ccf2c25a7
 class HttpApiTests(unittest.TestCase):
     """Run real loopback requests without a reverse proxy or Telegram credentials."""
 
+    def test_native_source_offer_matches_supplied_archive(self) -> None:
+        source = b'test exact archive bytes'
+        handler = build_handler(self.center, 'health-token', 'mcp-token', source_archive=source)
+        with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                base = f'http://127.0.0.1:{server.server_port}'
+                with urllib.request.urlopen(base + '/v1/instructions') as response:
+                    self.assertIn('/source.tar.gz', response.headers['Link'])
+                    self.assertEqual(json.load(response)['source'], '/source.tar.gz')
+                with urllib.request.urlopen(base + '/source.tar.gz') as response:
+                    self.assertEqual(response.read(), source)
+            finally:
+                server.shutdown()
+                thread.join()
+
     def setUp(self) -> None:
         """Start an isolated API server with separate producer and probe tokens."""
         self.tempdir = tempfile.TemporaryDirectory()

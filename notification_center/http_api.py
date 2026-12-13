@@ -2828,7 +2828,7 @@ def refresh_human_request_progress(
         return _human_request_http_result(request)
 
 
-def build_handler(center: NotificationCenter, health_token: str, mcp_token: str | None = None, *, producer_only: bool = False) -> type[BaseHTTPRequestHandler]:
+def build_handler(center: NotificationCenter, health_token: str, mcp_token: str | None = None, *, producer_only: bool = False, source_archive: bytes | None = None) -> type[BaseHTTPRequestHandler]:
     """Build an HTTP handler bound to one center and two dedicated bearer tokens."""
     if not health_token:
         raise RuntimeError("NOTIFY_CENTER_HEALTH_TOKEN must be configured")
@@ -2839,6 +2839,11 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
 
     class ApiHandler(BaseHTTPRequestHandler):
         """Expose the v1 event and incident state-transition endpoints."""
+
+        def end_headers(self) -> None:
+            if source_archive is not None:
+                self.send_header('Link', '</source.tar.gz>; rel="describedby"; title="Source code"')
+            super().end_headers()
 
         def _reply(self, status: HTTPStatus, value: dict[str, Any]) -> None:
             """Write a JSON response with no cacheable credentials or state."""
@@ -2901,6 +2906,13 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
         def do_GET(self) -> None:
             """Serve authenticated health and incident reads."""
             parsed_path = urllib.parse.urlparse(self.path)
+            if self.path == '/source.tar.gz' and source_archive is not None:
+                self.send_response(HTTPStatus.OK)
+                self.send_header('Content-Type', 'application/gzip')
+                self.send_header('Content-Length', str(len(source_archive)))
+                self.end_headers()
+                self.wfile.write(source_archive)
+                return
             if self.path == "/":
                 self.send_response(HTTPStatus.SEE_OTHER)
                 self.send_header("Location", "/admin/")
@@ -2908,7 +2920,8 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                 self.end_headers()
                 return
             if self.path == "/v1/instructions":
-                self._reply(HTTPStatus.OK, noticeplace_instructions())
+                info = noticeplace_instructions()
+                self._reply(HTTPStatus.OK, {**info, 'source': '/source.tar.gz'} if source_archive is not None else info)
                 return
             if self.path == "/health":
                 try:
@@ -3438,11 +3451,11 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
     return ApiHandler
 
 
-def run_http(center: NotificationCenter, host: str, port: int, health_token: str | None = None, mcp_token: str | None = None, *, producer_only: bool = False, shutdown_event: Any = None) -> None:
+def run_http(center: NotificationCenter, host: str, port: int, health_token: str | None = None, mcp_token: str | None = None, *, producer_only: bool = False, shutdown_event: Any = None, source_archive: bytes | None = None) -> None:
     """Run the blocking HTTP server with a mandatory dedicated health token."""
     configured_health_token = health_token if health_token is not None else os.environ.get("NOTIFY_CENTER_HEALTH_TOKEN", "")
     configured_mcp_token = mcp_token if mcp_token is not None else os.environ.get("NOTIFY_MCP_TOKEN", "")
-    server = ThreadingHTTPServer((host, port), build_handler(center, configured_health_token, configured_mcp_token, producer_only=producer_only))
+    server = ThreadingHTTPServer((host, port), build_handler(center, configured_health_token, configured_mcp_token, producer_only=producer_only, source_archive=source_archive))
     # Close the listener and let already-accepted request handlers finish before
     # main joins the delivery pools and exits.
     server.daemon_threads = False
