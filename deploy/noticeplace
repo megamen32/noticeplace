@@ -90,7 +90,8 @@ stage_release() {
             --exclude='*.pyc' \
             -cf - . | tar -C "$release" -xf -
     fi
-    if [[ -f "$release/notification_center/http_api.py" ]]; then
+    if [[ -e "$release/server/native.sha256" || -e "$release/server/native_source.py" ]] ||
+        grep -q 'from server.native_source import' "$release/bin/notify-center"; then
         /usr/bin/python3 -IB "$release/server/native_source.py" || die 'native source verification failed before activation'
     fi
     cat >"$release/.noticeplace-release" <<EOF

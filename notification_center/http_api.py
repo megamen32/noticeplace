@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import time
+from threading import BoundedSemaphore
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -2828,7 +2829,7 @@ def refresh_human_request_progress(
         return _human_request_http_result(request)
 
 
-def build_handler(center: NotificationCenter, health_token: str, mcp_token: str | None = None, *, producer_only: bool = False, source_archive: bytes | None = None) -> type[BaseHTTPRequestHandler]:
+def build_handler(center: NotificationCenter, health_token: str, mcp_token: str | None = None, *, producer_only: bool = False, source_archive: bytes | None = None, source_slots: int = 4, source_timeout: float = 10) -> type[BaseHTTPRequestHandler]:
     """Build an HTTP handler bound to one center and two dedicated bearer tokens."""
     if not health_token:
         raise RuntimeError("NOTIFY_CENTER_HEALTH_TOKEN must be configured")
@@ -2836,6 +2837,8 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
     if not producer_only and not configured_mcp_token:
         raise RuntimeError("NOTIFY_MCP_TOKEN must be configured")
     health_workflow = HealthWorkflow(center, os.environ.get("TELEGRAM_CALLBACK_SECRET", "").strip() or None)
+
+    downloads = BoundedSemaphore(source_slots)
 
     class ApiHandler(BaseHTTPRequestHandler):
         """Expose the v1 event and incident state-transition endpoints."""
@@ -2907,12 +2910,21 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
             """Serve authenticated health and incident reads."""
             parsed_path = urllib.parse.urlparse(self.path)
             if self.path == '/source.tar.gz' and source_archive is not None:
-                self.send_response(HTTPStatus.OK)
-                self.send_header('Cache-Control', 'no-store')
-                self.send_header('Content-Type', 'application/gzip')
-                self.send_header('Content-Length', str(len(source_archive)))
-                self.end_headers()
-                self.wfile.write(source_archive)
+                self.connection.settimeout(source_timeout)
+                if not downloads.acquire(blocking=False):
+                    self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {'error': 'source_busy'})
+                    return
+                try:
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Content-Type', 'application/gzip')
+                    self.send_header('Content-Length', str(len(source_archive)))
+                    self.end_headers()
+                    self.wfile.write(source_archive)
+                except (TimeoutError, ConnectionError):
+                    self.close_connection = True
+                finally:
+                    downloads.release()
                 return
             if self.path == "/":
                 self.send_response(HTTPStatus.SEE_OTHER)

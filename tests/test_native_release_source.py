@@ -57,6 +57,11 @@ def test_native_offer(tmp_path, mode):
         print(mode, version, len(expected) + 1, gate.hashlib.sha256(data).hexdigest())
     if mode == 'tree':
         before = active.resolve()
+        module = source / 'notification_center/http_api.py'
+        module.unlink()
+        assert subprocess.run(command, cwd=source, env=env).returncode != 0
+        assert active.resolve() == before
+        module.write_bytes((ROOT / 'notification_center/http_api.py').read_bytes())
         (source / 'notification_center/core.py').write_text('private-sentinel')
         assert subprocess.run(command, cwd=source, env=env).returncode != 0
         assert active.resolve() == before
