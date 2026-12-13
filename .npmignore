@@ -1,4 +1,5 @@
 # Never ship interpreter caches or repository analysis artifacts.
+docs/assets/agent-herder-live.png
 __pycache__/
 **/__pycache__/
 *.pyc
