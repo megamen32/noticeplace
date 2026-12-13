@@ -1,5 +1,22 @@
 # NoticePlace deployment
 
+## Native source
+
+The combined native API and its new source module (modified 2026-12-13)
+are distributed under AGPL-3.0-only, without warranty; see `server/COPYING.API`.
+The original MIT permissions and notice in `LICENSE` remain in force for the
+reusable modules and clients. The npm and Python client packages remain MIT.
+System Python, the OS and independent mesh services are not bundled here.
+
+Every managed installation checks the same `server/native.sha256` before
+activation. `GET /v1/instructions` and the Link header advertise anonymous
+`GET /source.tar.gz`. Keep this URL reachable through every public ingress.
+Extract the archive into an empty directory and follow the install command
+below; configure credentials separately. Never archive a running directory.
+For modifications, review the explicit input list in `server/native_source.py`,
+run `python3 -IB server/native_source.py --refresh` in the clean source checkout,
+review the manifest change, and commit both together before packaging.
+
 `deploy/noticeplace` is the canonical lifecycle owner for the two persistent
 NoticePlace services. Run it from a downloaded checkout or from the current
 managed release.

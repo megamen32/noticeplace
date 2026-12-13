@@ -2842,7 +2842,7 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
 
         def end_headers(self) -> None:
             if source_archive is not None:
-                self.send_header('Link', '</source.tar.gz>; rel="describedby"; title="Source code"')
+                self.send_header('Link', '</source.tar.gz>; rel="describedby"; title="AGPL-3.0-only source code"')
             super().end_headers()
 
         def _reply(self, status: HTTPStatus, value: dict[str, Any]) -> None:
@@ -2908,6 +2908,7 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
             parsed_path = urllib.parse.urlparse(self.path)
             if self.path == '/source.tar.gz' and source_archive is not None:
                 self.send_response(HTTPStatus.OK)
+                self.send_header('Cache-Control', 'no-store')
                 self.send_header('Content-Type', 'application/gzip')
                 self.send_header('Content-Length', str(len(source_archive)))
                 self.end_headers()
@@ -2921,7 +2922,9 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                 return
             if self.path == "/v1/instructions":
                 info = noticeplace_instructions()
-                self._reply(HTTPStatus.OK, {**info, 'source': '/source.tar.gz'} if source_archive is not None else info)
+                if source_archive is not None:
+                    info = {**info, 'source': '/source.tar.gz', 'license': 'AGPL-3.0-only'}
+                self._reply(HTTPStatus.OK, info)
                 return
             if self.path == "/health":
                 try:

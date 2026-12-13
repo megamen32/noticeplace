@@ -115,8 +115,9 @@ def build(revision, artifacts, scratch, env):
 
     zip_mcp = tar_mcp = False
     with zipfile.ZipFile(legacy_zip) as legacy_zip_file:
-        require(any(name.endswith('/server/COPYING.API') for name in legacy_zip_file.namelist()),
-                'standalone ZIP is missing the API license')
+        if (source / 'server/COPYING.API').is_file():
+            require(any(name.endswith('/server/COPYING.API') for name in legacy_zip_file.namelist()),
+                    'standalone ZIP is missing the API license')
         zip_core = any(name.endswith("/notification_center/core.py") for name in legacy_zip_file.namelist())
         if zip_core:
             extracted = scratch / "legacy-zip"
@@ -124,9 +125,10 @@ def build(revision, artifacts, scratch, env):
             zip_mcp = check_legacy_mcp(extracted, env)
     tar_core = any(name.endswith("/notification_center/core.py") for name in
                    run("tar", "-tzf", str(legacy_tar), cwd=source, env=env).splitlines())
-    require(any(name.endswith('/server/COPYING.API') for name in
-                run('tar', '-tzf', str(legacy_tar), cwd=source, env=env).splitlines()),
-            'standalone TAR is missing the API license')
+    if (source / 'server/COPYING.API').is_file():
+        require(any(name.endswith('/server/COPYING.API') for name in
+                    run('tar', '-tzf', str(legacy_tar), cwd=source, env=env).splitlines()),
+                'standalone TAR is missing the API license')
     if tar_core:
         extracted = scratch / "legacy-tar"
         extracted.mkdir()
