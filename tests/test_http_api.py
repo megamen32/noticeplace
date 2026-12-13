@@ -24,6 +24,48 @@ SCOPED_CALL_REQUEST_ID = "noticeplace:c87a232d36f21e74250440fccc64bc159ccf2c25a7
 class HttpApiTests(unittest.TestCase):
     """Run real loopback requests without a reverse proxy or Telegram credentials."""
 
+    def test_native_source_offer_matches_supplied_archive(self) -> None:
+        source = b'test exact archive bytes'
+        handler = build_handler(self.center, 'health-token', 'mcp-token', source_archive=source)
+        with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                base = f'http://127.0.0.1:{server.server_port}'
+                with urllib.request.urlopen(base + '/v1/instructions') as response:
+                    self.assertIn('/source.tar.gz', response.headers['Link'])
+                    self.assertEqual(json.load(response)['source'], '/source.tar.gz')
+                with urllib.request.urlopen(base + '/source.tar.gz') as response:
+                    self.assertEqual(response.read(), source)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_slow_download_does_not_block_api_or_hold_slot(self):
+        import socket
+        handler = build_handler(self.center, 'health-token', 'mcp-token',
+                                source_archive=b'a' * (8 << 20), source_slots=1, source_timeout=0.5)
+        with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                base = f'http://127.0.0.1:{server.server_port}'
+                with socket.create_connection(server.server_address, timeout=3) as slow:
+                    slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                    slow.sendall(b'GET /source.tar.gz HTTP/1.0\r\n\r\n')
+                    self.assertIn(b'200', slow.recv(100))
+                    with self.assertRaises(urllib.error.HTTPError) as error:
+                        urllib.request.urlopen(base + '/source.tar.gz', timeout=2)
+                    self.assertEqual(error.exception.code, 503)
+                    with urllib.request.urlopen(base + '/v1/instructions', timeout=2) as reply:
+                        self.assertEqual(reply.status, 200)
+                    thread.join(timeout=0.7)
+                    with urllib.request.urlopen(base + '/source.tar.gz', timeout=2) as reply:
+                        self.assertEqual(len(reply.read()), 8 << 20)
+            finally:
+                server.shutdown()
+                thread.join()
+
     def setUp(self) -> None:
         """Start an isolated API server with separate producer and probe tokens."""
         self.tempdir = tempfile.TemporaryDirectory()

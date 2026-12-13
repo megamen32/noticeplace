@@ -23,6 +23,7 @@ codex mcp add notify -- python3 "$PWD/mcp/notify_mcp.py"
 
 [Возможности](docs/features.md) · [Подключение мониторинга](docs/producer.md) · [Развёртывание](deploy/README.md) · [Задачи агентов](docs/gptadmin-agent-jobs.md)
 
-MIT, кроме изменённого `bin/noticeplace-api` и [серверного приложения
+MIT, кроме [нативного сервера](deploy/README.md#native-source), его модуля
+`server/native_source.py`, изменённого `bin/noticeplace-api` и [серверного приложения
 в контейнере](deploy/container/README.md) в целом (AGPL-3.0-only).
 Пакет npm и отдельные клиенты сохраняют MIT.

@@ -124,6 +124,12 @@ def telegram_interaction_loop(poller: object, shutdown_event: threading.Event | 
 
 def main() -> None:
     """Create durable dependencies and run worker plus API in one small process."""
+    root = Path(__file__).resolve().parents[1]
+    source_archive = None
+    # The MIT npm client distribution has no native deployment or server module.
+    if (root / '.noticeplace-release').exists() or (root / 'server').is_dir():
+        from server.native_source import verified_source
+        source_archive = verified_source(root)
     shutdown_event = threading.Event()
     admission_lock = threading.Lock()
 
@@ -217,6 +223,7 @@ def main() -> None:
             os.environ.get("NOTIFY_CENTER_HOST", "127.0.0.1"),
             int(os.environ.get("NOTIFY_CENTER_PORT", "8091")),
             mcp_token=os.environ.get("NOTIFY_MCP_TOKEN", ""),
+            source_archive=source_archive,
             shutdown_event=shutdown_event,
         )
     finally:

@@ -23,6 +23,7 @@ With Git, Python 3 and Codex CLI installed, register the local server above. In 
 
 [Features](docs/features.md) · [Connect a monitor](docs/producer.md) · [Deployment](deploy/README.md) · [Agent jobs](docs/gptadmin-agent-jobs.md)
 
-MIT, except for the modified `bin/noticeplace-api` and the combined
+MIT, except for the [native server](deploy/README.md#native-source), its
+`server/native_source.py`, the modified `bin/noticeplace-api` and the combined
 [API container application](deploy/container/README.md) (AGPL-3.0-only).
 The npm package and standalone clients remain MIT.
