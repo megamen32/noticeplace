@@ -28,6 +28,7 @@ Usage: sudo ./deploy/noticeplace COMMAND [OPTIONS]
 Commands:
   install       Install a versioned release; start when configuration is ready
   upgrade       Install a new release while preserving configuration and data
+  stage         Verify and stage a release without switching or restarting
   enable-api-rollout  Install and enable the quorum-coordinated API updater
   rollback      Switch to the previous managed release
   start         Enable and start the two persistent NoticePlace services
@@ -312,6 +313,20 @@ install_release() {
     fi
 }
 
+stage_candidate() {
+    need_root
+    if [[ -z "$DESTDIR" && ${NOTICEPLACE_SOURCE_MODE:-git} != git ]]; then
+        die "production staging requires the published Git archive"
+    fi
+    if [[ -z "$DESTDIR" || ${NOTICEPLACE_REQUIRE_PUBLISHED:-0} == 1 ]]; then
+        verify_publication
+    fi
+    local id release
+    id=$(release_id)
+    release=$(stage_release "$id")
+    printf 'Staged candidate: %s (not activated).\n' "$release"
+}
+
 lock_local_deploy() {
     [[ -z "$DESTDIR" ]] || return 0
     exec {DEPLOY_LOCK}>/run/lock/noticeplace-deploy.lock
@@ -436,6 +451,7 @@ done
 
 case "$COMMAND" in
     install|upgrade) install_release ;;
+    stage) stage_candidate ;;
     enable-api-rollout) enable_api_rollout ;;
     rollback) rollback_release ;;
     start) need_root; daemon_reload; start_services ;;
