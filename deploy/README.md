@@ -65,6 +65,13 @@ An interrupted or blocked step holds the queue until that node reports the
 exact target serving HTTP again. Stop the rollout timers on all nodes before
 a manual change to the planned version or an API rollback.
 
+`NOTICEPLACE_ROLLOUT_ROLE=passive` makes a timer tick explicitly report
+`deferred` with `updated: false` and avoids contacting the database or changing
+releases. The default `mesh` role retains the three-voter checks above; unknown
+roles fail closed. Passive mode does not prove a primary, fence delivery workers,
+or provide a standalone updater. Do not enable it as a substitute for a safe
+activation or claim that an update occurred.
+
 `install` and `upgrade` create an immutable release below
 `/opt/noticeplace-releases/`, atomically point `/opt/noticeplace` at it, install
 the systemd units, and preserve existing `/etc/notification-center*.env` files
