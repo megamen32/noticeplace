@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import io
 import tempfile
 import threading
 import unittest
@@ -20,6 +21,8 @@ from notification_center.http_api import (
     TelegramSender,
     TelegramMessageSender,
     WebhookMessageSender,
+    WebhookNotAdmitted,
+    WebhookOutcomeUnknown,
     WebhookCallSender,
     call_adapters_from_environment,
     message_adapters_from_environment,
@@ -28,6 +31,24 @@ from notification_center.http_api import (
 
 
 class DeliveryWorkerTests(unittest.TestCase):
+    def test_webhook_nonadmission_requires_authenticated_endpoint(self) -> None:
+        import urllib.error
+        payload = {"incident": {"title": "test"}, "target": {}}
+        def make_runner(response_url):
+            def runner(_request, *, timeout):
+                raise urllib.error.HTTPError(response_url, 503, "unavailable", {}, io.BytesIO(b'{"admitted":false}'))
+            return runner
+        for configured, response, expected in [
+            ("http://192.0.2.1/sink", "http://192.0.2.1/sink", WebhookOutcomeUnknown),
+            ("https://trusted.example/sink", "https://other.example/sink", WebhookOutcomeUnknown),
+            ("https://trusted.example/sink", "https://trusted.example/sink", WebhookNotAdmitted),
+            ("http://127.0.0.1/sink", "http://127.0.0.1/sink", WebhookNotAdmitted),
+        ]:
+            with self.subTest(configured=configured, response=response):
+                sender = WebhookMessageSender("whatsapp.message", configured, "token", runner=make_runner(response))
+                with self.assertRaises(expected):
+                    sender.send(payload, "delivery")
+
     def setUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
         self.center = NotificationCenter(Path(self.tempdir.name) / "notify.sqlite3", {"producer": {"project": "hermes", "max_severity": "emergency"}}, default_quiet_hours=[])

@@ -124,7 +124,8 @@ therefore at-least-once, not exactly-once.
 Matrix, Android Telegram, and Android phone calls are optional real adapter
 paths. An unconfigured adapter is a retryable delivery failure. A generic
 message webhook may retry HTTP 503 only when its JSON response explicitly says
-`{"admitted":false}`: the bridge must guarantee that no operation was admitted.
+`{"admitted":false}` from the exact configured HTTPS endpoint (or a literal
+loopback HTTP endpoint): the bridge must guarantee that no operation was admitted.
 The policy's attempt ceiling still applies. A bare 503, timeout, invalid reply,
 or missing receipt is an unknown outcome and is held for reconciliation, not
 automatically replayed. The current generic webhook has no receipt-query adapter,

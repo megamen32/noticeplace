@@ -1021,6 +1021,18 @@ class WebhookOutcomeUnknown(Exception):
     """The bridge may have accepted the operation; do not replay it."""
 
 
+def _trusted_webhook_response(configured_url: str, response_url: str) -> bool:
+    if response_url != configured_url:
+        return False
+    parsed = urllib.parse.urlsplit(configured_url)
+    if parsed.scheme == "https":
+        return True
+    try:
+        return parsed.scheme == "http" and ipaddress.ip_address(parsed.hostname or "").is_loopback
+    except ValueError:
+        return False
+
+
 class WebhookMessageSender:
     """Send a provider-neutral message to one fixed operator-owned bridge."""
 
@@ -1075,7 +1087,8 @@ class WebhookMessageSender:
                 rejected = json.loads(error.read(65536))
             except (ValueError, OSError):
                 rejected = None
-            if error.code == 503 and isinstance(rejected, dict) and rejected.get("admitted") is False:
+            if (error.code == 503 and isinstance(rejected, dict) and rejected.get("admitted") is False
+                    and _trusted_webhook_response(self._url, error.geturl())):
                 raise WebhookNotAdmitted("bridge explicitly rejected admission") from error
             raise WebhookOutcomeUnknown("bridge outcome requires reconciliation") from error
         except Exception as error:
