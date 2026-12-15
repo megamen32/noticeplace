@@ -134,6 +134,11 @@ class PublicUserIOOutage(unittest.TestCase):
                     time.sleep(.1)
                 self.assertEqual(2, sum(name == "userio.messages.send" for name, _ in calls))
                 self.assertTrue(any(name == "userio.draft.reconcile_delivery" for name, _ in calls))
+                process.terminate()
+                process.wait(timeout=10)
+                process.stderr.close()
+                process = subprocess.Popen([sys.executable, str(ROOT / "bin/notify-center")], cwd=ROOT, env=env,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 deadline = time.monotonic() + 15
                 with sqlite3.connect(db) as connection:
                     while time.monotonic() < deadline:
