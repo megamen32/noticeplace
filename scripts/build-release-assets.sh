@@ -9,7 +9,8 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 rm -rf "$DIST"
 mkdir -p "$DIST" "$TMP/$NAME"
-cp -a README*.md LICENSE package.json bin mcp npm docs deploy assets skill notification_center "$TMP/$NAME/"
+cp -a README*.md LICENSE VERSION package.json bin mcp npm docs deploy assets server skill notification_center "$TMP/$NAME/"
+install -D -m 755 scripts/sync-health-callback-tokens.py "$TMP/$NAME/scripts/sync-health-callback-tokens.py"
 find "$TMP/$NAME" -name '__pycache__' -type d -prune -exec rm -rf {} +
 find "$TMP/$NAME" -name '*.pyc' -delete
 cat > "$TMP/$NAME/install.sh" <<'INSTALL'

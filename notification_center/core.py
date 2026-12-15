@@ -13,7 +13,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Collection, Mapping, Sequence
@@ -234,10 +234,15 @@ class NotificationCenter:
         if str(database_path).startswith("mesh:"):
             from .mesh_store import connect
             self._connection = connect(str(database_path))
+            # A writer that cannot obtain the store's write lock spins inside
+            # _enter_locked while holding this connection's I/O lock and the
+            # center lock, so a reader sharing the connection waits behind it.
+            self._read_connection = connect(str(database_path), readonly=True)
         else:
             path = Path(database_path)
             path.parent.mkdir(parents=True, exist_ok=True)
             self._connection = sqlite3.connect(path, check_same_thread=False)
+            self._read_connection = self._connection
         self._connection.row_factory = sqlite3.Row
         # Test runs create many disposable SQLite databases.  WAL with NORMAL
         # synchronous mode keeps those fixtures durable enough for a process
@@ -915,12 +920,12 @@ class NotificationCenter:
             result.append({**grant, 'verification_sources': list(sources)})
         return result
 
-    def _token_scope(self, token: str) -> Mapping[str, Any]:
+    def _token_scope(self, token: str, *, readonly: bool = False) -> Mapping[str, Any]:
         """Resolve one token's stored scope without a project comparison."""
         scope = self._tokens.get(token)
         if scope is None:
             token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-            row = self._connection.execute(
+            row = (self._read_connection if readonly else self._connection).execute(
                 "SELECT id, project, max_severity FROM consumers WHERE token_hash=? "
                 "UNION ALL SELECT c.id, c.project, c.max_severity FROM consumer_token_replacements r "
                 "JOIN consumers c ON c.id=r.consumer_id AND c.token_fingerprint=r.base_fingerprint "
@@ -962,9 +967,9 @@ class NotificationCenter:
                     scope['suppress_owner_delivery'] = True
         return scope
 
-    def _scope(self, token: str, project: str) -> Mapping[str, Any]:
+    def _scope(self, token: str, project: str, *, readonly: bool = False) -> Mapping[str, Any]:
         """Validate a token's project boundary without requiring an event severity."""
-        scope = self._token_scope(token)
+        scope = self._token_scope(token, readonly=readonly)
         if scope.get("project") not in ("*", project):
             raise AuthorizationError("token is not allowed for this project")
         return scope
@@ -994,7 +999,9 @@ class NotificationCenter:
 
     def authorize_project(self, token: str, project: str) -> None:
         """Authorize a project-scoped operator read without exposing token data."""
-        self._scope(token, project)
+        # Every caller of this method reads before opening a transaction, so the
+        # authorization read never has to observe uncommitted rows.
+        self._scope(token, project, readonly=True)
 
     @staticmethod
     def _validate_execution_identity(value: Any) -> None:
@@ -5832,10 +5839,14 @@ class NotificationCenter:
             where += " AND (lower(COALESCE(title,'')) LIKE ? OR lower(COALESCE(body,'')) LIKE ? OR lower(project) LIKE ?)"
             pattern = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             params.extend([pattern, pattern, pattern])
-        with self._lock:
-            total = self._connection.execute(
+        # This view must answer while a writer waits for the store's write lock.
+        # The separate mesh read connection serializes itself; a shared SQLite
+        # connection still needs the center lock. The two statements may then
+        # observe different instants, which a bounded context view tolerates.
+        with (self._lock if self._read_connection is self._connection else nullcontext()):
+            total = self._read_connection.execute(
                 "SELECT count(*) FROM incidents WHERE " + where, params).fetchone()[0]
-            rows = self._connection.execute(
+            rows = self._read_connection.execute(
                 "SELECT id, project, state, severity, title, body, updated_at, resolved_at FROM incidents WHERE "
                 + where + " ORDER BY CASE severity WHEN 'emergency' THEN 6 WHEN 'critical' THEN 5 "
                 "WHEN 'important' THEN 4 WHEN 'notice' THEN 3 WHEN 'info' THEN 2 ELSE 1 END DESC, updated_at DESC LIMIT ?",

@@ -80,6 +80,7 @@ stage_release() {
         git -c safe.directory="$SOURCE_ROOT" -C "$SOURCE_ROOT" archive --format=tar "${DEPLOY_REVISION:-HEAD}" | tar -C "$release" -xf -
     else
         tar -C "$SOURCE_ROOT" \
+            --exclude='./source.tar.gz' \
             --exclude='./.git' \
             --exclude='./.agents' \
             --exclude='./graphify-out' \
@@ -88,6 +89,10 @@ stage_release() {
             --exclude='*/__pycache__' \
             --exclude='*.pyc' \
             -cf - . | tar -C "$release" -xf -
+    fi
+    if [[ -e "$release/server/native.sha256" || -e "$release/server/native_source.py" ]] ||
+        grep -q 'from server.native_source import' "$release/bin/notify-center"; then
+        /usr/bin/python3 -IB "$release/server/native_source.py" || die 'native source verification failed before activation'
     fi
     cat >"$release/.noticeplace-release" <<EOF
 release=$id
