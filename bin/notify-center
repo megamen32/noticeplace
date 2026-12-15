@@ -130,8 +130,12 @@ def telegram_interaction_loop(poller: object, shutdown_event: threading.Event | 
 def main() -> None:
     """Create durable dependencies and run worker plus API in one small process."""
     role = os.environ.get("NOTIFY_CENTER_ROLE", "combined")
-    if role not in {"combined", "api"}:
-        raise SystemExit("NOTIFY_CENTER_ROLE must be combined or api")
+    if role not in {"combined", "api", "passive"}:
+        raise SystemExit("NOTIFY_CENTER_ROLE must be combined or api or passive")
+    if role == "passive" and os.environ.get("NOTIFY_CENTER_HOST", "127.0.0.1") != "127.0.0.1":
+        raise SystemExit("passive API requires loopback 127.0.0.1")
+    if role == "passive" and not Path(os.environ.get("NOTIFY_CENTER_DB", "")).is_absolute():
+        raise SystemExit("passive API requires an explicit absolute local SQLite path")
     root = Path(__file__).resolve().parents[1]
     source_archive = None
     # The MIT npm client distribution has no native deployment or server module.
@@ -204,7 +208,7 @@ def main() -> None:
         "agent": max(0, int(os.environ.get("NOTIFY_CENTER_AGENT_WORKERS", "2"))),
         "call": max(0, int(os.environ.get("NOTIFY_CENTER_CALL_WORKERS", "2"))),
     }
-    if role == "api":
+    if role in {"api", "passive"}:
         pool_sizes = {name: 0 for name in pool_sizes}
     worker_threads = []
     for channel_group, max_workers in pool_sizes.items():
@@ -235,6 +239,7 @@ def main() -> None:
             mcp_token=os.environ.get("NOTIFY_MCP_TOKEN", ""),
             source_archive=source_archive,
             shutdown_event=shutdown_event,
+            passive=role == "passive",
         )
     finally:
         shutdown_event.set()

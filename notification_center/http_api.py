@@ -2874,7 +2874,7 @@ def refresh_human_request_progress(
         return _human_request_http_result(request)
 
 
-def build_handler(center: NotificationCenter, health_token: str, mcp_token: str | None = None, *, producer_only: bool = False, source_archive: bytes | None = None, source_slots: int = 4, source_timeout: float = 10) -> type[BaseHTTPRequestHandler]:
+def build_handler(center: NotificationCenter, health_token: str, mcp_token: str | None = None, *, producer_only: bool = False, source_archive: bytes | None = None, source_slots: int = 4, source_timeout: float = 10, passive: bool = False) -> type[BaseHTTPRequestHandler]:
     """Build an HTTP handler bound to one center and two dedicated bearer tokens."""
     if not health_token:
         raise RuntimeError("NOTIFY_CENTER_HEALTH_TOKEN must be configured")
@@ -2954,6 +2954,9 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
         def do_GET(self) -> None:
             """Serve authenticated health and incident reads."""
             parsed_path = urllib.parse.urlparse(self.path)
+            if passive and self.path not in {'/health', '/v1/instructions', '/source.tar.gz'}:
+                self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {'error': 'passive_not_authoritative'})
+                return
             if self.path == '/source.tar.gz' and source_archive is not None:
                 self.connection.settimeout(source_timeout)
                 if not downloads.acquire(blocking=False):
@@ -2979,6 +2982,8 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                 return
             if self.path == "/v1/instructions":
                 info = noticeplace_instructions()
+                if passive:
+                    info = {**info, 'primary_status': 'passive', 'authoritative': False}
                 if source_archive is not None:
                     info = {**info, 'source': '/source.tar.gz', 'license': 'AGPL-3.0-only'}
                 self._reply(HTTPStatus.OK, info)
@@ -2991,6 +2996,9 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                     return
                 if not secrets.compare_digest(token, health_token):
                     self._reply(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                    return
+                if passive:
+                    self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {'schema': 'notify.health.v1', 'service': 'notification-center', 'status': 'passive', 'primary_status': 'passive', 'authoritative': False})
                     return
                 try:
                     health = center.service_health()
@@ -3139,6 +3147,10 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
             self._reply(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
         def do_POST(self) -> None:
+            if passive:
+                self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {'error': 'passive_not_authoritative'})
+                self.close_connection = True
+                return
             """Accept events and explicit incident actions, returning JSON errors safely."""
             # A producer replica persists events; native workers retain card,
             # completion, MCP job and session delivery ownership.
@@ -3511,11 +3523,11 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
     return ApiHandler
 
 
-def run_http(center: NotificationCenter, host: str, port: int, health_token: str | None = None, mcp_token: str | None = None, *, producer_only: bool = False, shutdown_event: Any = None, source_archive: bytes | None = None) -> None:
+def run_http(center: NotificationCenter, host: str, port: int, health_token: str | None = None, mcp_token: str | None = None, *, producer_only: bool = False, shutdown_event: Any = None, source_archive: bytes | None = None, passive: bool = False) -> None:
     """Run the blocking HTTP server with a mandatory dedicated health token."""
     configured_health_token = health_token if health_token is not None else os.environ.get("NOTIFY_CENTER_HEALTH_TOKEN", "")
     configured_mcp_token = mcp_token if mcp_token is not None else os.environ.get("NOTIFY_MCP_TOKEN", "")
-    server = ThreadingHTTPServer((host, port), build_handler(center, configured_health_token, configured_mcp_token, producer_only=producer_only, source_archive=source_archive))
+    server = ThreadingHTTPServer((host, port), build_handler(center, configured_health_token, configured_mcp_token, producer_only=producer_only, source_archive=source_archive, passive=passive))
     # Close the listener and let already-accepted request handlers finish before
     # main joins the delivery pools and exits.
     server.daemon_threads = False
