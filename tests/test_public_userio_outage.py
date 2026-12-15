@@ -2,6 +2,7 @@
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,6 @@ class PublicUserIOOutage(unittest.TestCase):
     def test_outage_before_prepare_recovers_without_duplicate_send(self):
         self.run_outage(False)
 
-    @unittest.expectedFailure
     def test_lost_send_reply_is_reconciled_without_resubmission(self):
         self.run_outage(True)
 
@@ -27,6 +27,7 @@ class PublicUserIOOutage(unittest.TestCase):
         calls = []
         available = threading.Event()
         lose_send_reply = threading.Event()
+        reconciliations = []
 
         class UserIO(BaseHTTPRequestHandler):
             def do_POST(self):
@@ -49,7 +50,8 @@ class PublicUserIOOutage(unittest.TestCase):
                         return
                     data = {"ok": True, "delivery_confirmed": True, "receipt": "matrix:$synthetic"}
                 elif name == "userio.draft.reconcile_delivery":
-                    data = {"ok": True, "resolution": "delivered", "receipt": "matrix:$synthetic"}
+                    reconciliations.append(args["draft_id"])
+                    data = {"ok": True, "resolution": "unknown" if len(reconciliations) == 1 else "delivered", "receipt": "matrix:$synthetic"}
                 else:
                     self.send_error(400)
                     return
@@ -132,6 +134,15 @@ class PublicUserIOOutage(unittest.TestCase):
                     time.sleep(.1)
                 self.assertEqual(2, sum(name == "userio.messages.send" for name, _ in calls))
                 self.assertTrue(any(name == "userio.draft.reconcile_delivery" for name, _ in calls))
+                deadline = time.monotonic() + 15
+                with sqlite3.connect(db) as connection:
+                    while time.monotonic() < deadline:
+                        status = connection.execute("SELECT status FROM deliveries WHERE incident_id = ? AND repeat_number = 1", (second,)).fetchone()
+                        if status and status[0] == "sent":
+                            break
+                        time.sleep(.1)
+                    self.assertEqual(("sent",), status, "readback must settle the original delivery")
+                self.assertEqual(["synthetic-draft", "synthetic-draft"], reconciliations)
                 with urlopen(request, timeout=2) as response:
                     self.assertEqual(second, json.load(response)["incident_id"])
                 time.sleep(2)

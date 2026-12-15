@@ -3563,14 +3563,17 @@ class NotificationCenter:
                 result.append(dict(claimed))
             return result
 
-    def reconciliation_pending_deliveries(self, limit: int = 20) -> list[dict[str, Any]]:
+    def reconciliation_pending_deliveries(self, limit: int = 20, channels: list[str] | None = None) -> list[dict[str, Any]]:
         """Return bounded readback work without reopening an external send."""
         with self._lock:
+            if channels is not None and not channels:
+                return []
+            channel_filter = " AND d.channel IN (" + ",".join("?" for _ in channels) + ")" if channels is not None else ""
             rows = self._connection.execute(
                 "SELECT d.*, i.consumer_id FROM deliveries d JOIN incidents i ON i.id=d.incident_id "
-                "WHERE d.status = ? AND i.state != 'discarded' "
-                "ORDER BY d.updated_at, d.rowid LIMIT ?",
-                (RECONCILIATION_PENDING, max(1, min(int(limit), 100))),
+                "WHERE d.status = ? AND i.state != 'discarded' " + channel_filter +
+                " ORDER BY d.updated_at, d.rowid LIMIT ?",
+                (RECONCILIATION_PENDING, *(channels or []), max(1, min(int(limit), 100))),
             ).fetchall()
             return [dict(row) for row in rows]
 

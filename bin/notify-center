@@ -59,6 +59,9 @@ def worker_iteration(worker: DeliveryWorker, channel_group: str, max_workers: in
         if capacity > 0:
             for delivery in worker.claim_due(limit=capacity, channel_group=channel_group):
                 inflight.add(executor.submit(worker.deliver, delivery))
+        if channel_group == "message" and not inflight and time.monotonic() >= progress_due:
+            inflight.add(executor.submit(worker.reconcile_pending, 20))
+            progress_due = time.monotonic() + 5
         if progress is not None and len(inflight) < max_workers and time.monotonic() >= progress_due:
             inflight.add(executor.submit(progress.run_once, 2))
             progress_due = time.monotonic() + 15
@@ -80,7 +83,7 @@ def worker_loop(worker: DeliveryWorker, channel_group: str, max_workers: int,
         archive_due = time.monotonic() + 60
         completion_future = None
         progress = IncidentProgressReader(worker._center) if channel_group == 'agent' else None
-        progress_due = time.monotonic() + 15
+        progress_due = time.monotonic() + (0 if channel_group == "message" else 15)
         while not shutdown_event.is_set():
             try:
                 # The lock makes the stop boundary precise across all channel
@@ -124,6 +127,9 @@ def telegram_interaction_loop(poller: object, shutdown_event: threading.Event | 
 
 def main() -> None:
     """Create durable dependencies and run worker plus API in one small process."""
+    role = os.environ.get("NOTIFY_CENTER_ROLE", "combined")
+    if role not in {"combined", "api"}:
+        raise SystemExit("NOTIFY_CENTER_ROLE must be combined or api")
     root = Path(__file__).resolve().parents[1]
     source_archive = None
     # The MIT npm client distribution has no native deployment or server module.
@@ -168,7 +174,7 @@ def main() -> None:
         timeout = float(os.environ.get('INCIDENT_CALL_TIMEOUT_SECONDS','450'))
         if not 440 <= timeout <= 600: raise RuntimeError('invalid incident call timeout')
         matrix_call, telegram_call = [IncidentCallSender(url,token,timeout) for url,token in zip(urls,tokens)]
-    if isinstance(android_phone, AgentCallPhoneAdapter):
+    if role == "combined" and isinstance(android_phone, AgentCallPhoneAdapter):
         threading.Thread(target=android_phone.watch_voice_acknowledgements,
                          args=(center,), name="voice-ack", daemon=True).start()
     worker = DeliveryWorker(
@@ -196,6 +202,8 @@ def main() -> None:
         "agent": max(0, int(os.environ.get("NOTIFY_CENTER_AGENT_WORKERS", "2"))),
         "call": max(0, int(os.environ.get("NOTIFY_CENTER_CALL_WORKERS", "2"))),
     }
+    if role == "api":
+        pool_sizes = {name: 0 for name in pool_sizes}
     worker_threads = []
     for channel_group, max_workers in pool_sizes.items():
         if max_workers == 0:
@@ -209,7 +217,7 @@ def main() -> None:
         thread.start()
         worker_threads.append(thread)
     poller_thread = None
-    if poller is not None:
+    if role == "combined" and poller is not None:
         poller_thread = threading.Thread(
             target=telegram_interaction_loop,
             args=(poller, shutdown_event),

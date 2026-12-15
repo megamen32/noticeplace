@@ -1,5 +1,11 @@
 # NoticePlace operator console
 
+`NOTIFY_CENTER_ROLE=api` starts the producer HTTP API without delivery workers,
+interaction poller or voice acknowledgement watcher. The default `combined`
+retains the existing API and worker behavior; other values fail startup. API-only
+does not provide distributed fencing, drain running workers or switch traffic.
+Use it only with the existing durable store and an independently managed worker.
+
 ## Managed operator console
 
 Open [Notice Place](https://notify.bezrabotnyi.com/admin/). After SSO,

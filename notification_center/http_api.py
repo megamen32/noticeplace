@@ -1812,7 +1812,11 @@ class DeliveryWorker:
     def reconcile_pending(self, limit: int = 20) -> int:
         """Resolve persisted provider attempts through query-only adapters."""
         resolved = 0
-        for delivery in self._center.reconciliation_pending_deliveries(limit):
+        adapters = {**self._call_adapters, **self._message_adapters}
+        if self._matrix_call is not None:
+            adapters.setdefault("matrix.call", self._matrix_call)
+        channels = [channel for channel, adapter in adapters.items() if callable(getattr(adapter, "reconcile", None))]
+        for delivery in self._center.reconciliation_pending_deliveries(limit, channels):
             channel = str(delivery["channel"])
             adapter = self._message_adapters.get(channel) or self._call_adapters.get(channel)
             if adapter is None and channel.startswith("matrix."):
@@ -1832,6 +1836,8 @@ class DeliveryWorker:
             outcome = str(result.get("outcome") or RECONCILIATION_PENDING)
             if outcome not in {"sent", "failed", "cancelled", RECONCILIATION_PENDING}:
                 continue
+            if outcome == RECONCILIATION_PENDING:
+                result = {**previous, **result}
             self._center.complete_delivery(
                 str(delivery["id"]), outcome,
                 str(result.get("reason") or "provider readback"),
