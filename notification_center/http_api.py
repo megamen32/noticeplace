@@ -1843,6 +1843,7 @@ class DeliveryWorker:
                 str(result.get("reason") or "provider readback"),
                 result=result,
                 schedule_failure_neighbours=False,
+                reconciliation=True,
             )
             if outcome != RECONCILIATION_PENDING:
                 resolved += 1

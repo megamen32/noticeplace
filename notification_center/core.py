@@ -3840,7 +3840,7 @@ class NotificationCenter:
             "AND incident_id IN (SELECT id FROM incidents WHERE id=? OR telegram_card_owner_id=?)",
             (now, now, CARD_RECEIPT_PENDING, owner_id, owner_id))
 
-    def complete_delivery(self, delivery_id: str, outcome: str, error: str | None = None, retry_after_seconds: float = 30, claimed_at: float | None = None, attempt: int | None = None, result: Mapping[str, Any] | None = None, schedule_failure_neighbours: bool = True) -> None:
+    def complete_delivery(self, delivery_id: str, outcome: str, error: str | None = None, retry_after_seconds: float = 30, claimed_at: float | None = None, attempt: int | None = None, result: Mapping[str, Any] | None = None, schedule_failure_neighbours: bool = True, reconciliation: bool = False) -> None:
         """Mark one claim sent, cancelled, or safely queued for a future retry."""
         if outcome not in ("sent", "failed", "cancelled", "retry", "uncertain", RECONCILIATION_PENDING, "superseded"):
             raise ValidationError("delivery outcome must be sent, failed, cancelled, retry, reconciliation_pending, or superseded")
@@ -3857,6 +3857,8 @@ class NotificationCenter:
             ).fetchone()
             if row is None:
                 raise ValidationError("delivery not found")
+            if reconciliation and str(row["status"]) != RECONCILIATION_PENDING:
+                return
             from .incident_call_chain import metadata, receipt_projection, advance
             chain = metadata(row)
             if chain is not None and str(row['status']) not in {'claimed','sending',RECONCILIATION_PENDING}:

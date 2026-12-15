@@ -17,6 +17,13 @@ ROOT = Path(os.environ.get("NOTICEPLACE_TEST_ROOT", Path(__file__).resolve().par
 
 
 class ApiOnlyHandoff(unittest.TestCase):
+    def test_unknown_role_fails_closed(self):
+        env = {"PATH": os.environ["PATH"], "NOTIFY_CENTER_ROLE": "typo"}
+        result = subprocess.run([sys.executable, str(ROOT / "bin/notify-center")], cwd=ROOT,
+                                env=env, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("NOTIFY_CENTER_ROLE must be combined or api", result.stderr)
+
     def test_intake_continues_while_ambiguous_send_drains(self):
         entered = threading.Event()
         release = threading.Event()

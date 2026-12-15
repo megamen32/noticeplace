@@ -59,8 +59,10 @@ def worker_iteration(worker: DeliveryWorker, channel_group: str, max_workers: in
         if capacity > 0:
             for delivery in worker.claim_due(limit=capacity, channel_group=channel_group):
                 inflight.add(executor.submit(worker.deliver, delivery))
-        if channel_group == "message" and not inflight and time.monotonic() >= progress_due:
-            inflight.add(executor.submit(worker.reconcile_pending, 20))
+        if (channel_group == "message" and len(inflight) < max_workers
+                and (completion_future is None or completion_future.done()) and time.monotonic() >= progress_due):
+            completion_future = executor.submit(worker.reconcile_pending, 20)
+            inflight.add(completion_future)
             progress_due = time.monotonic() + 5
         if progress is not None and len(inflight) < max_workers and time.monotonic() >= progress_due:
             inflight.add(executor.submit(progress.run_once, 2))

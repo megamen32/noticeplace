@@ -31,6 +31,15 @@ from notification_center.http_api import (
 
 
 class DeliveryWorkerTests(unittest.TestCase):
+    def test_stale_reconciliation_cannot_replace_terminal_receipt(self) -> None:
+        created = self.center.create_event("producer", "receipt-fence", self.event)
+        delivery = created["initial_delivery_id"]
+        self.center.complete_delivery(delivery, "sent", result={"receipt": "synthetic"})
+        self.center.complete_delivery(delivery, "reconciliation_pending", result={"reason": "unknown"}, reconciliation=True)
+        row = self.center._connection.execute("SELECT status, result_json FROM deliveries WHERE id=?", (delivery,)).fetchone()
+        self.assertEqual("sent", row["status"])
+        self.assertEqual("synthetic", json.loads(row["result_json"])["receipt"])
+
     def test_webhook_nonadmission_requires_authenticated_endpoint(self) -> None:
         import urllib.error
         payload = {"incident": {"title": "test"}, "target": {}}

@@ -41,6 +41,9 @@ class NotifyCenterWorkerTests(unittest.TestCase):
                 self.claim_calls += 1
                 return [{"id": "already-claimed"}]
 
+            def reconcile_pending(self, limit):
+                return 0
+
             def deliver(self, delivery):
                 self.assert_claimed = delivery["id"] == "already-claimed"
                 delivery_started.set()
