@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Aggregate a user-authorized local SQLite queue without changing it."""
+import argparse
+import hashlib
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+STATUSES = ('queued', 'claimed', 'sending', 'uncertain', 'reconciliation_pending')
+TERMINAL = {'sent', 'failed', 'cancelled', 'superseded'}
+
+
+def report(path, counts):
+    known = set(STATUSES) | TERMINAL
+    unknown = sum(count for status, count in counts.items() if status not in known)
+    pending = {status + '_deliveries': counts.get(status, 0) for status in STATUSES}
+    return {'schema': 'noticeplace.queue-preflight.v1',
+            'active_store': {'kind': 'sqlite', 'path_sha256': hashlib.sha256(path.encode()).hexdigest()},
+            'primary_status': 'unknown', **pending, 'legacy_unknown_deliveries': unknown,
+            'decision': 'blocked' if unknown or any(pending.values()) else 'clear',
+            'scope': 'queue-only; no primary, writer exclusion or cutover proof'}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--database', required=True, help='explicit absolute local SQLite path')
+    args = parser.parse_args()
+    path = Path(args.database)
+    if not path.is_absolute() or args.database.startswith('mesh:') or not path.is_file() or path.is_symlink():
+        raise ValueError('an existing, non-symlink local SQLite database is required')
+    path = path.resolve(strict=True)
+    with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2) as connection:
+        connection.execute('PRAGMA query_only=ON')
+        counts = {row[0]: row[1] for row in connection.execute('SELECT status, COUNT(*) FROM deliveries GROUP BY status')}
+    print(json.dumps(report(str(path), counts), sort_keys=True))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, sqlite3.Error, ValueError):
+        print('preflight unavailable: expected readable local SQLite delivery schema', file=sys.stderr)
+        sys.exit(2)

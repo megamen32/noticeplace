@@ -20,7 +20,7 @@ selected_card source_context source_gate task_decision_service task_decision_vie
 telegram_cleanup telegram_format telegram_interactions voice_recipient watchdog'''.split()
 INPUTS = (
     'VERSION', 'LICENSE', 'server/COPYING.API', 'server/native_source.py',
-    'bin/notify-center', 'bin/notify-center-admin', 'bin/notify-center-admin-apply',
+    'bin/notify-center', 'bin/notify-center-admin', 'bin/notify-center-admin-apply', 'bin/noticeplace-queue-preflight',
     'bin/noticeplace-api-rollout', 'scripts/sync-health-callback-tokens.py',
     'deploy/noticeplace', 'deploy/README.md', 'deploy/notification-center.service',
     'deploy/notification-center-admin.service', 'deploy/notification-center-admin-apply@.service',
