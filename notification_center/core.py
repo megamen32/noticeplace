@@ -34,6 +34,12 @@ _SESSION_NOTICE_SQL = "(channel = 'telegram.main' AND (COALESCE(json_type(COALES
 RECONCILIATION_PENDING = "reconciliation_pending"
 
 
+def _store_observation(mesh: bool, sqlite_path: str | None) -> dict[str, str]:
+    if mesh:
+        return {"kind": "mesh", "identity": "unknown"}
+    return {"kind": "sqlite", "path_sha256": hashlib.sha256((sqlite_path or "").encode()).hexdigest()}
+
+
 def _is_session_notice(delivery: Mapping[str, Any]) -> bool:
     if delivery["channel"] != "telegram.main":
         return False
@@ -231,6 +237,7 @@ class NotificationCenter:
         self._STORE_TOKEN = "\x00store-internal\x00"
         """Open and initialize durable state; raises sqlite errors on storage failures."""
         self._consumer_verifier_grants = self._load_consumer_verifier_grants(consumer_verifier_grants)
+        self._store_transport = str(database_path) if str(database_path).startswith("mesh:") else None
         if str(database_path).startswith("mesh:"):
             from .mesh_store import connect
             self._connection = connect(str(database_path))
@@ -6740,14 +6747,20 @@ class NotificationCenter:
         Full reconciliation evidence is available from health(), not guessed here.
         """
         storage_ready = False
+        active_store = None
         counts = {}
         acquired = self._lock.acquire(timeout=0.25)
         try:
             if acquired:
                 counts = {row['status']: int(row['n']) for row in self._connection.execute(
-                    "SELECT status,COUNT(*) AS n FROM deliveries WHERE status IN ('queued','sending',?,'uncertain') GROUP BY status",
+                    "SELECT status,COUNT(*) AS n FROM deliveries WHERE status IN ('queued','claimed','sending',?,'uncertain') GROUP BY status",
                     (RECONCILIATION_PENDING,)
                 ).fetchall()}
+                if self._store_transport is not None:
+                    active_store = _store_observation(True, None)
+                else:
+                    row = self._connection.execute("PRAGMA database_list").fetchone()
+                    active_store = _store_observation(False, str(row[2]))
                 storage_ready = True
         except sqlite3.Error:
             pass
@@ -6763,7 +6776,9 @@ class NotificationCenter:
             'service_ready': service_ready, 'storage_ready': storage_ready,
             'dispatcher_ready': dispatcher_ready,
             'queued_deliveries': counts.get('queued', 0) if storage_ready else None,
+            'claimed_deliveries': counts.get('claimed', 0) if storage_ready else None,
             'sending_deliveries': counts.get('sending', 0) if storage_ready else None,
+            'active_store': active_store, 'primary_status': 'unknown',
             'uncertain_deliveries': 0 if storage_ready else None,
             'reconciliation_pending_deliveries': (counts.get(RECONCILIATION_PENDING, 0) + counts.get('uncertain', 0)) if storage_ready else None,
             'reconciliation_required': None, 'reconciliation_status': 'not_evaluated',

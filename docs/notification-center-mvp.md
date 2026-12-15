@@ -79,6 +79,21 @@ same safe `401` response. Dependency failures receive `503` with
 `status: "degraded"` and boolean readiness fields; exception messages, paths,
 tokens, and configuration are never returned.
 
+The dedicated health token additionally permits bounded operator readback:
+`active_store.kind` is `sqlite` or `mesh`. SQLite reports `path_sha256` of the
+actual connection's `PRAGMA database_list` path, not the path itself. A mesh
+socket does not establish the backing store's identity, so it reports
+`identity: "unknown"`. A path hash identifies neither the file's contents nor
+its ownership, and matching paths on different hosts do not imply shared state.
+`primary_status` is `unknown`: this endpoint cannot prove leadership or fence
+another node. `queued_deliveries`, `claimed_deliveries`, `sending_deliveries`,
+and `reconciliation_pending_deliveries` are aggregate observations, not proof
+that a cutover is safe. A failed storage read reports no store and null counts.
+This contract starts with the release that includes it; older installations omit
+these fields and must be treated as unknown, never inferred from a healthy HTTP
+response. Use an operator-provisioned health-probe credential through the
+existing secret handoff; do not read process environments or expose credentials.
+
 ## vpn2 boundary
 
 Install the primary service on the primary host and only the independent
