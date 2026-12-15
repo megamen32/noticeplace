@@ -122,7 +122,13 @@ success can cause lease reclaim and a duplicate external send. Delivery is
 therefore at-least-once, not exactly-once.
 
 Matrix, Android Telegram, and Android phone calls are optional real adapter
-paths. An unconfigured or failed adapter is a retryable delivery failure. A
+paths. An unconfigured adapter is a retryable delivery failure. A generic
+message webhook may retry HTTP 503 only when its JSON response explicitly says
+`{"admitted":false}`: the bridge must guarantee that no operation was admitted.
+The policy's attempt ceiling still applies. A bare 503, timeout, invalid reply,
+or missing receipt is an unknown outcome and is held for reconciliation, not
+automatically replayed. The current generic webhook has no receipt-query adapter,
+so an operator must reconcile such outcomes. A
 successful HTTP/GPTAdmin response proves adapter acceptance only, not that a
 phone carrier connected or a person answered.
 

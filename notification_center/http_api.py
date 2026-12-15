@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -1011,6 +1012,14 @@ class TelegramMessageSender:
         return receipt
 
 
+class WebhookNotAdmitted(Exception):
+    """The bridge explicitly refused admission before doing any work."""
+
+
+class WebhookOutcomeUnknown(Exception):
+    """The bridge may have accepted the operation; do not replay it."""
+
+
 class WebhookMessageSender:
     """Send a provider-neutral message to one fixed operator-owned bridge."""
 
@@ -1060,11 +1069,19 @@ class WebhookMessageSender:
                 if not 200 <= int(response.status) < 300:
                     raise RuntimeError(f"{self._channel} bridge returned HTTP {response.status}")
                 result = json.loads(response.read())
-        except json.JSONDecodeError as error:
-            raise RuntimeError(f"{self._channel} bridge returned invalid JSON") from error
+        except urllib.error.HTTPError as error:
+            try:
+                rejected = json.loads(error.read(65536))
+            except (ValueError, OSError):
+                rejected = None
+            if error.code == 503 and isinstance(rejected, dict) and rejected.get("admitted") is False:
+                raise WebhookNotAdmitted("bridge explicitly rejected admission") from error
+            raise WebhookOutcomeUnknown("bridge outcome requires reconciliation") from error
+        except Exception as error:
+            raise WebhookOutcomeUnknown("bridge outcome requires reconciliation") from error
         receipt_id = result.get("receipt_id") if isinstance(result, dict) else None
         if not isinstance(result, dict) or result.get("ok") is not True or not isinstance(receipt_id, str) or not receipt_id:
-            raise RuntimeError(f"{self._channel} bridge returned no receipt")
+            raise WebhookOutcomeUnknown("bridge outcome requires reconciliation")
         return {"receipt_id": receipt_id, "channel": self._channel}
 
 
@@ -1502,7 +1519,15 @@ class DeliveryWorker:
                 ):
                     return
                 message_reserved = True
-                result = adapter.send(payload, str(delivery["delivery_key"]))
+                try:
+                    result = adapter.send(payload, str(delivery["delivery_key"]))
+                except WebhookOutcomeUnknown as error:
+                    self._center.complete_delivery(
+                        delivery["id"], RECONCILIATION_PENDING, str(error),
+                        claimed_at=delivery.get("claimed_at"), attempt=delivery.get("attempt"),
+                        schedule_failure_neighbours=False,
+                    )
+                    return
                 if isinstance(result, Mapping) and str(result.get("outcome") or "") == RECONCILIATION_PENDING:
                     self._center.complete_delivery(
                         delivery["id"], RECONCILIATION_PENDING,
