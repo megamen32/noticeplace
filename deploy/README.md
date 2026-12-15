@@ -28,6 +28,25 @@ sudo /opt/noticeplace/deploy/noticeplace status
 sudo /opt/noticeplace/deploy/noticeplace rollback
 ```
 
+To prepare a published candidate without changing the active release, service
+units, configuration, database or running processes, run from its Git checkout:
+
+```bash
+sudo NOTICEPLACE_PUBLISHED_SHA=<published-commit> ./deploy/noticeplace stage
+```
+
+The printed candidate path is not active. Staging verifies publication and the
+native source manifest, and writes a new immutable release directory; it does
+not activate or restart anything. Existing mesh installations additionally
+require `NOTICEPLACE_EXPECTED_RELEASE` and the published version tag, just as
+for upgrade. `upgrade --no-start` is different: it switches the active release
+and changes unit wiring. Staging does not establish primary ownership, fence a
+previous writer, reconcile delivery outcomes, or make the old automatic
+three-voter updater safe on one node. Keep that updater paused until the owner
+has verified those conditions and a safe activation and rollback path. The
+existing three-node updater's first configured host remains last in its order;
+staging does not change that agreement.
+
 On a three-node mesh, run `sudo ./deploy/noticeplace enable-api-rollout` from
 the published checkout on each node. The timer discovers a stable GitHub
 Release once per discovery lease and writes one plan into Dqlite. The first
