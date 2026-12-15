@@ -130,9 +130,9 @@ def telegram_interaction_loop(poller: object, shutdown_event: threading.Event | 
 def main() -> None:
     """Create durable dependencies and run worker plus API in one small process."""
     role = os.environ.get("NOTIFY_CENTER_ROLE", "combined")
-    if role not in {"combined", "api", "passive"}:
-        raise SystemExit("NOTIFY_CENTER_ROLE must be combined or api or passive")
-    if role == "passive" and os.environ.get("NOTIFY_CENTER_HOST", "127.0.0.1") != "127.0.0.1":
+    if role not in {"combined", "api", "passive", "observer"}:
+        raise SystemExit("NOTIFY_CENTER_ROLE must be combined or api or passive or observer")
+    if role in {"passive", "observer"} and os.environ.get("NOTIFY_CENTER_HOST", "127.0.0.1") != "127.0.0.1":
         raise SystemExit("passive API requires loopback 127.0.0.1")
     if role == "passive" and not Path(os.environ.get("NOTIFY_CENTER_DB", "")).is_absolute():
         raise SystemExit("passive API requires an explicit absolute local SQLite path")
@@ -151,6 +151,10 @@ def main() -> None:
     import signal
     signal.signal(signal.SIGTERM, request_shutdown)
     signal.signal(signal.SIGINT, request_shutdown)
+    if role == "observer":
+        run_http(None, "127.0.0.1", int(os.environ.get("NOTIFY_CENTER_PORT", "8091")),
+                 source_archive=source_archive, shutdown_event=shutdown_event, observer=True)
+        return
     if str(os.environ.get("NOTIFY_CENTER_DB", "")).startswith("mesh:"):
         from notification_center.mesh_core import normalize
         hosts = json.loads(os.environ["NOTICEPLACE_MESH_HOSTS_JSON"])

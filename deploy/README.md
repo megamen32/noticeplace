@@ -71,6 +71,10 @@ releases. The default `mesh` role retains the three-voter checks above; unknown
 roles fail closed. Passive mode does not prove a primary, fence delivery workers,
 or provide a standalone updater. Do not enable it as a substitute for a safe
 activation or claim that an update occurred.
+`NOTIFY_CENTER_ROLE=observer` starts only a loopback HTTP endpoint and never
+opens a database or starts senders or pollers. It rejects business operations
+and reports non-authoritative, not-ready health with `state_current: false`.
+It is not a synchronized replica and must not be automatically promoted.
 
 `install` and `upgrade` create an immutable release below
 `/opt/noticeplace-releases/`, atomically point `/opt/noticeplace` at it, install
