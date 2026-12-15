@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import socket
 import socketserver
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,9 +16,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
-STORE = os.environ.get('NOTICEPLACE_TEST_MESH_STORE', '/opt/noticeplace-mesh/releases/3d29338a88b2d85da603975b4577df2aba372629/noticeplace-mesh-store')
+STORE = os.environ.get('NOTICEPLACE_TEST_MESH_STORE')
+FIXTURE_ROOT = os.environ.get('NOTICEPLACE_TEST_MESH_FIXTURE_ROOT')
 
 
+@unittest.skipUnless(STORE and FIXTURE_ROOT and Path(STORE).is_file() and os.access(STORE, os.X_OK)
+                     and Path(FIXTURE_ROOT).is_dir() and os.access(FIXTURE_ROOT, os.W_OK)
+                     and shutil.which('openssl'),
+                     'set NOTICEPLACE_TEST_MESH_STORE and NOTICEPLACE_TEST_MESH_FIXTURE_ROOT to an executable store and writable fixture directory; openssl required')
 class MeshRecovery(unittest.TestCase):
     def test_store_outage_then_recovery_delivers_once(self):
         received = []
@@ -47,7 +53,7 @@ class MeshRecovery(unittest.TestCase):
 
             def log_message(self, *_): pass
 
-        with tempfile.TemporaryDirectory(dir='/dev/shm', prefix='npmesh-') as directory:
+        with tempfile.TemporaryDirectory(dir=FIXTURE_ROOT, prefix='npmesh-') as directory:
             root = Path(directory)
             cert, key = root / 'cert', root / 'key'
             subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', str(key),
