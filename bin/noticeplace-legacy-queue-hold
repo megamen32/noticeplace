@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Create an isolated SQLite copy with possibly sent deliveries held."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+
+def plan(statuses):
+    allowed = {'queued', 'claimed', 'sending', 'uncertain', 'reconciliation_pending', 'sent', 'failed', 'cancelled', 'superseded', 'legacy_hold'}
+    if not statuses <= allowed:
+        raise ValueError('unknown delivery status')
+    return statuses & {'queued', 'claimed', 'sending', 'uncertain', 'reconciliation_pending'}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--source', required=True)
+    parser.add_argument('--output', required=True)
+    args = parser.parse_args()
+    source = Path(args.source)
+    output = Path(args.output)
+    if not source.is_absolute() or not output.is_absolute() or source.is_symlink() or not source.is_file():
+        raise ValueError('source must be an existing absolute non-symlink file; output must be absolute')
+    fd = os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+    with sqlite3.connect(source.as_uri() + '?mode=ro', uri=True, timeout=2) as src:
+        src.execute('PRAGMA query_only=ON')
+        with sqlite3.connect(output, timeout=2) as dst:
+            src.backup(dst)
+            with dst:
+                statuses = {row[0] for row in dst.execute('SELECT DISTINCT status FROM deliveries')}
+                hold = plan(statuses)
+                dst.execute('CREATE TABLE IF NOT EXISTS legacy_delivery_holds (delivery_id TEXT PRIMARY KEY, original_status TEXT NOT NULL)')
+                held = 0
+                for status in sorted(hold):
+                    dst.execute('INSERT OR IGNORE INTO legacy_delivery_holds SELECT id,status FROM deliveries WHERE status=?', (status,))
+                    held += dst.execute("UPDATE deliveries SET status='legacy_hold' WHERE status=?", (status,)).rowcount
+    print(json.dumps({'schema': 'noticeplace.legacy-hold.v1', 'held': held,
+                      'scope': 'offline copy only; writer exclusion and activation not verified'}))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, sqlite3.Error, ValueError):
+        print('hold failed; do not activate the output', file=sys.stderr)
+        sys.exit(2)
