@@ -267,6 +267,12 @@ def main():
     mode = sys.argv[1] if len(sys.argv) == 2 else "tick"
     if mode not in {"tick", "status"}:
         raise SystemExit("usage: noticeplace-api-rollout [tick|status]")
+    role = os.environ.get('NOTICEPLACE_ROLLOUT_ROLE', 'mesh')
+    if role not in {'mesh', 'passive'}:
+        raise SystemExit('NOTICEPLACE_ROLLOUT_ROLE must be mesh or passive')
+    if role == 'passive':
+        print(json.dumps({'state': 'deferred', 'reason': 'passive', 'updated': False}))
+        return
     host = os.environ['NOTICEPLACE_MESH_HOST_ID']
     hosts = json.loads(os.environ['NOTICEPLACE_MESH_HOSTS_JSON'])
     if (not isinstance(hosts, list) or len(hosts) != 3
