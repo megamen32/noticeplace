@@ -4520,6 +4520,10 @@ class NotificationCenter:
 
     def record_health_agent_progress(self, incident_id: str, delivery_id: str, payload: Mapping[str, Any], job: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Persist useful progress snapshots observed while a remediation runs."""
+        if job.get('route_id') == 'noticeplace-direct-health-diagnosis':
+            with self._lock, self._connection:
+                self._connection.execute("UPDATE deliveries SET result_json=? WHERE id=? AND incident_id=? AND status='sending'",
+                                         (json.dumps(dict(job), ensure_ascii=False, sort_keys=True), delivery_id, incident_id))
         selection = payload.get("health_selection") if isinstance(payload.get("health_selection"), Mapping) else {}
         selected_plan = self._health_text(selection.get("plan_id") or "", 64)
         agent_session = job.get("agent_session") if isinstance(job.get("agent_session"), Mapping) else None
@@ -5916,6 +5920,21 @@ class NotificationCenter:
                     or self._notification_scope_muted(project, recipient, dedup) \
                     or self._notification_prefix_muted(project, recipient, collapse, dedup)
                 incident["lifecycle"] = self.incident_lifecycle(incident_id)
+                jobs = self._connection.execute(
+                    "SELECT id,status,result_json FROM deliveries WHERE incident_id=? AND channel='gptadmin.agent:health-diagnosis' ORDER BY created_at",
+                    (incident_id,)).fetchall()
+                incident['diagnosis_jobs'] = []
+                for job in jobs:
+                    try:
+                        receipt = json.loads(job['result_json'] or '{}')
+                    except (ValueError, TypeError):
+                        receipt = {}
+                    if not isinstance(receipt, dict) or receipt.get('route_id') != 'noticeplace-direct-health-diagnosis':
+                        continue
+                    agent = receipt.get('agent_receipt') if isinstance(receipt.get('agent_receipt'), dict) else {}
+                    incident['diagnosis_jobs'].append({'delivery_id': job['id'], 'delivery_status': job['status'],
+                        'status': receipt.get('status', 'unknown'), **{key: agent.get(key, '') for key in
+                            ('project', 'operation_id', 'session_id', 'harness')}})
             return incident
 
     def incident_lifecycle(self, incident_id: str) -> dict[str, Any] | None:

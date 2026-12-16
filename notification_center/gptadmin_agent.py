@@ -146,6 +146,53 @@ def _agent_job_event(job_id: str, payload: Mapping[str, Any], delivery_key: str 
     return event
 
 
+def direct_diagnosis_identity(payload: Mapping[str, Any], delivery_key: str) -> dict[str, str]:
+    """Stable operation identity before crossing the Herder boundary."""
+    from .agent_job_helper import _operation_id
+    event = _agent_job_event('health-diagnosis', payload, delivery_key)
+    incident = event['incident']
+    if not incident.get('id') or not incident.get('project'):
+        raise RuntimeError('diagnosis requires an incident and project')
+    return {'project': incident['project'], 'operation_id': _operation_id(event, 'health-diagnosis')}
+
+
+class DirectHealthDiagnosisAdapter:
+    job_id = 'health-diagnosis'
+
+    def send_with_progress(self, payload: dict[str, Any], idempotency_key: str,
+                           progress_callback: Callable[[Mapping[str, Any]], None] | None = None) -> dict[str, Any]:
+        from .agent_job_helper import default_profile_path, protected_launch_token, run_profile
+        event = _agent_job_event(self.job_id, payload, idempotency_key)
+        identity = direct_diagnosis_identity(payload, idempotency_key)
+        result = {'job_id': 'direct-agent-herder', 'route_id': 'noticeplace-direct-health-diagnosis',
+                  'status': 'unknown', 'agent_receipt': identity}
+        if progress_callback is not None:
+            progress_callback(result)
+        config_path = default_profile_path()
+        profile = {'url': os.environ.get('NOTIFY_HEALTH_DIAGNOSIS_URL', 'http://127.0.0.1:18787/api/sessions/new-or-resume'),
+                   'name': 'health_diagnosis_direct', 'harness': HEALTH_EXECUTION_PROFILE['runtime'],
+                   'cwd': os.environ.get('NOTIFY_HEALTH_DIAGNOSIS_CWD', '/home/roomhacker/ServersAdministartion'),
+                   'mode': 'queue', 'instruction': 'Investigate the incident.', 'model': '',
+                   'health_launch_token': protected_launch_token(self.job_id, config_path)}
+
+        def admitted(session: Mapping[str, Any]) -> None:
+            result.update(status='running', agent_receipt={**identity, **session})
+            if progress_callback is not None:
+                progress_callback(result)
+
+        try:
+            receipt = run_profile(self.job_id, event, config_path, profile_override=profile,
+                                  session_callback=admitted, admission_only=True)
+        except Exception:
+            result['status'] = 'unknown'
+            return result
+        return {**result, 'status': 'running' if receipt.get('status') == 'running' else 'unknown',
+                'agent_receipt': {**identity, **receipt}}
+
+    def send(self, payload: dict[str, Any], idempotency_key: str) -> dict[str, Any]:
+        return self.send_with_progress(payload, idempotency_key)
+
+
 class DirectHealthRemediationAdapter:
     """Run the existing helper locally, bypassing GPTAdmin Hub for remediation."""
 

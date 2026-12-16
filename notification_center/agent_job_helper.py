@@ -1781,6 +1781,7 @@ def run_profile(
     runner: Any = urllib.request.urlopen,
     profile_override: dict[str, Any] | None = None,
     session_callback: Callable[[Mapping[str, Any]], Any] | None = None,
+    admission_only: bool = False,
 ) -> dict[str, Any]:
     """Execute one allowlisted profile; Agent Herder validates canonical CWD."""
     if event.get("schema") != "notify.agent-job.v1" or event.get("job_id") != profile_id:
@@ -1915,6 +1916,8 @@ def run_profile(
         **({'resume_receipt': result['resume_receipt'], 'input_id': result['input_id']} if continuation else {}),
         **({'classification': classification} if classification is not None else {}),
     }
+    if admission_only and session_callback is not None:
+        session_callback(receipt)
     if profile_id in _HEALTH_JOB_IDS:
         # Executor and recovery sessions run under Agent Herder autopilot: the
         # judge keeps one session working across turns and reports done or
@@ -1969,6 +1972,8 @@ def run_profile(
                 # the terminal receipt after a transient callback failure.
                 receipt["session_notice"] = "deferred"
     if profile_id in _REPAIR_FIRST_JOB_IDS:
+        if admission_only:
+            return {**receipt, 'status': 'running'}
         receipt.update(_run_health_diagnosis(launched, event, receipt["session_id"], runner, started_at, session_callback))
     elif profile_id == "health-remediation":
         receipt.update(_run_health_remediation(launched, event, receipt["session_id"], health_result["plan_id"], runner, started_at))
