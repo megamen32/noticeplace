@@ -46,8 +46,11 @@ def nginx_snippet(html: bytes, release: Path) -> bytes:
     if not re.fullmatch(r"/[A-Za-z0-9/_.-]+", str(release)):
         raise ValueError("Unsafe release path")
     scripts = " ".join(script_hashes(html))
-    csp = (f"default-src 'none'; script-src {scripts}; style-src 'unsafe-inline'; "
-           "img-src 'self' data:; connect-src 'none'; object-src 'none'; "
+    # The aggregate-only tracker (site 25) loads from and reports to the
+    # self-hosted Rybbit origin; nothing else may connect out.
+    csp = (f"default-src 'none'; script-src {scripts} https://rybbit.bezrabotnyi.com; "
+           "style-src 'unsafe-inline'; img-src 'self' data:; "
+           "connect-src https://rybbit.bezrabotnyi.com; object-src 'none'; "
            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
     return (f"{MARKER}\n"
             "location = / {\n"

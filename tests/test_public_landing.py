@@ -57,6 +57,26 @@ def test_include_is_idempotent():
     assert deploy.integrate_vhost(once) == once
 
 
+
+def test_landing_carries_allowlisted_analytics():
+    app = (WEB / "app.js").read_text(encoding="utf-8")
+    assert "const id = '25'" in app
+    assert "https://rybbit.bezrabotnyi.com/api/script.js?siteId=" in app
+    # Referrer is reduced to its origin before any network call.
+    assert "new URL(document.referrer).origin" in app
+    html = (WEB / "dist" / "NoticePlace.html").read_text(encoding="utf-8")
+    assert "const id = '25'" in html
+
+
+def test_csp_allows_only_the_analytics_origin():
+    csp = deploy.nginx_snippet((WEB / "dist" / "NoticePlace.html").read_bytes(), Path("/var/www/noticeplace-landing/releases/x")).decode()
+    assert "script-src 'sha256-" in csp
+    assert "https://rybbit.bezrabotnyi.com" in csp
+    assert "connect-src https://rybbit.bezrabotnyi.com" in csp
+    assert "connect-src 'none'" not in csp
+    assert "unsafe-inline'" not in csp.split("style-src")[0]
+
+
 def test_rejects_existing_exact_root():
     with pytest.raises(ValueError, match="existing exact root"):
         deploy.integrate_vhost(TLS.replace("location / { proxy_pass", "location = / { proxy_pass"))
@@ -80,7 +100,8 @@ def test_script_hash_is_exact_and_csp_is_root_only():
     snippet = deploy.nginx_snippet(html, Path("/var/www/noticeplace-landing/releases/" + "a" * 40)).decode()
     assert "script-src 'sha256-" + expected + "'" in snippet
     assert "script-src 'unsafe-inline'" not in snippet
-    assert "connect-src 'none'" in snippet
+    assert "connect-src https://rybbit.bezrabotnyi.com" in snippet
+    assert "connect-src 'none'" not in snippet
     assert snippet.count("location") == 1
     assert "location = / {" in snippet
     assert "auth_request" not in snippet and "proxy_pass" not in snippet

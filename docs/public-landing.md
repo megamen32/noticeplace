@@ -25,10 +25,13 @@ new JavaScript. The managed snippet selects the immutable release directly;
 `/var/www/noticeplace-landing/current` is historical bookkeeping and does not
 select the response.
 
-The root response permits only the exact embedded JavaScript hash, never
-`unsafe-inline` or `unsafe-eval` for scripts. `connect-src 'none'` prevents the
-demo from contacting the backend. Inline styles support the existing animation;
-images are local or data URIs. Framing and form submissions are blocked.
+The root response permits only the exact embedded JavaScript hash plus the
+self-hosted Rybbit origin for scripts, never `unsafe-inline` or `unsafe-eval`
+for scripts. `connect-src https://rybbit.bezrabotnyi.com` allows only the
+owner-approved aggregate-only tracker (site 25; no session replay, no IP, no
+forms, no URL strings, referrer reduced to its origin); nothing else may
+contact out. Inline styles support the existing animation; images are local or
+data URIs. Framing and form submissions are blocked.
 These headers apply only to the public root, not the operator console or API.
 
 ## Stage and publish

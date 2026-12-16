@@ -1,4 +1,5 @@
-/* Notice Place landing. Plain JavaScript; no network requests, trackers or runtime dependencies. */
+/* Notice Place landing. Plain JavaScript; no runtime dependencies. The only
+ * outbound traffic is the owner-approved aggregate-only Rybbit tracker (site 25). */
 (() => {
   'use strict';
   const $ = (selector, root = document) => root.querySelector(selector);
@@ -475,3 +476,38 @@
   window.addEventListener('pagehide', () => { flow?.pause(true); });
   window.addEventListener('pageshow', syncAnimationPreference);
 })();
+
+// Aggregate-only analytics (owner-approved 2026-12-16): no session replay, no
+// IP, no forms, no URL strings; referrer is reduced to its origin first.
+(() => {
+  try {
+    const id = '25'; // Notice Place public landing site in self-hosted Rybbit
+        const origin = document.referrer ? new URL(document.referrer).origin : '';
+    Object.defineProperty(document, 'referrer', {configurable: true, get: () => origin === 'null' ? '' : origin});
+    const script = document.createElement('script');
+    script.src = 'https://rybbit.bezrabotnyi.com/api/script.js?siteId=' + id;
+    script.async = false;
+    document.head.appendChild(script);
+  } catch {
+    // Fail closed rather than send an unsanitized referrer.
+  }
+})();
+window.addEventListener('load', () => {
+  const query = new URLSearchParams(window.location.search);
+  const allowed = {
+    source: ['github', 'telegram', 'newsletter', 'search', 'google', 'bing', 'youtube', 'reddit', 'twitter', 'x', 'vk', 'habr',
+      'AI_Battle', 'Codex-Chrome-Extension', 'LastHumanCommit', 'SmartNotesNotify', 'WhisperServer',
+      'abyss-frontiers-octobox-prototype', 'agent-herder', 'ai-race', 'autopost_telegram_vk_max',
+      'babel-ru-github-pages', 'bookstream', 'car-vs-taxi', 'chatgpt-multi', 'contribution-ledger',
+      'docbench', 'fluentity', 'focus-group', 'fpg-grants-analytics', 'gender_simulation',
+      'git-private2public', 'glm53', 'gptadmin_opensource', 'noticeplace', 'peewee-sqlite-jsonfield',
+      'tg-convert', 'tg-format-bot-vercel', 'topology-of-the-space-of-all-texts', 'universal-userio'],
+    medium: ['oss', 'social', 'referral', 'email', 'organic'],
+    campaign: ['install', 'release', 'docs'],
+  };
+  const properties = Object.fromEntries(Object.entries(allowed).map(([key, values]) => {
+    const value = query.get(`utm_${key}`);
+    return [key, values.includes(value) ? value : null];
+  }));
+  if (properties.source && properties.medium && properties.campaign) window.rybbit?.event('campaign', properties);
+});
