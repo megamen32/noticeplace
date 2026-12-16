@@ -3,6 +3,7 @@
 ## Proposed
 
 - [ ] Provide an operator-supported operation to cancel stale queued jobs by kind without executing them, with explicit counts, reasons, and audit history.
+- [ ] Hub side: accept the diagnosis route /webhooks/v1/notify-health-diagnosis, not implemented in any Bez Hands version
 - [ ] Executor progress недоступен, когда планы переattach'ились после выбора
   (и `plan_id=repair` из промпта исполнителя отклоняется сервером). Здоровье
   инцидента: `POST /v1/incidents/{id}/health/progress` принимает только
