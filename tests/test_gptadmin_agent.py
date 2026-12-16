@@ -857,7 +857,8 @@ class GptAdminAgentJobTests(unittest.TestCase):
         }
         with mock.patch.dict(os.environ, {"NOTIFY_GPTADMIN_AGENT_JOBS_JSON": json.dumps(configured)}, clear=True):
             jobs = gptadmin_agent_jobs_from_environment()
-        self.assertIsInstance(jobs["health-diagnosis"], GptAdminAgentJobAdapter)
+        from notification_center.gptadmin_agent import DirectHealthDiagnosisAdapter
+        self.assertIsInstance(jobs["health-diagnosis"], DirectHealthDiagnosisAdapter)
         self.assertIsInstance(jobs["health-remediation"], DurableHealthRemediationAdapter)
 
     def test_durable_remediation_falls_back_only_before_hub_admission(self) -> None:

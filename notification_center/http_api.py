@@ -27,7 +27,7 @@ from .core import (CONNECTION_TEST_EVENT, RECONCILIATION_PENDING,
                    AuthorizationError, IdempotencyConflict, NotificationCenter,
                    NotificationCenterError, ValidationError)
 from .gptadmin_phone import GptAdminPhoneAdapter
-from .gptadmin_agent import DirectHealthRemediationAdapter, DurableHealthRemediationAdapter, GptAdminAgentJobAdapter
+from .gptadmin_agent import DirectHealthDiagnosisAdapter, DirectHealthRemediationAdapter, DurableHealthRemediationAdapter, GptAdminAgentJobAdapter
 from .health_workflow import HealthWorkflow, TelegramHealthPlanCodec, health_plan_keyboard as health_plan_keyboard_cards, normalize_health_recommendation, sanitize_bounded_text, validate_health_plans
 from .instructions import noticeplace_instructions
 from .incident_call_chain import (destination_mismatch, expected_request_id,
@@ -1698,6 +1698,11 @@ class DeliveryWorker:
                     )
                 else:
                     receipt = adapter.send(payload, str(delivery["delivery_key"]))
+                if job_name == 'health-diagnosis' and receipt.get('route_id') == 'noticeplace-direct-health-diagnosis':
+                    self._center.complete_delivery(delivery['id'], RECONCILIATION_PENDING,
+                        claimed_at=delivery.get('claimed_at'), attempt=delivery.get('attempt'),
+                        result=receipt, schedule_failure_neighbours=False)
+                    return
                 workflow_result = self._center.record_agent_job_result(
                     str(delivery["incident_id"]),
                     str(delivery["id"]),
@@ -3783,6 +3788,9 @@ def gptadmin_agent_jobs_from_environment() -> dict[str, Any]:
     for job_id, value in configured.items():
         if not isinstance(job_id, str) or not isinstance(value, dict):
             raise RuntimeError("each GPTAdmin agent job must be a named object")
+        if job_id == 'health-diagnosis':
+            result[job_id] = DirectHealthDiagnosisAdapter()
+            continue
         result[job_id] = GptAdminAgentJobAdapter(
             job_id,
             str(value.get("url") or ""),
