@@ -3871,7 +3871,12 @@ class NotificationCenter:
             if chain is not None and str(row['status']) not in {'claimed','sending',RECONCILIATION_PENDING}:
                 return
             bounded_result = receipt_projection(result) if chain is not None else result
-            result_json = json.dumps(dict(bounded_result), ensure_ascii=False, sort_keys=True)[:4000] if isinstance(bounded_result, Mapping) else None
+            direct_diagnosis = (str(row['channel']) == 'gptadmin.agent:health-diagnosis'
+                                and isinstance(bounded_result, Mapping)
+                                and bounded_result.get('route_id') == 'noticeplace-direct-health-diagnosis')
+            result_json = json.dumps(dict(bounded_result), ensure_ascii=False, sort_keys=True) if isinstance(bounded_result, Mapping) else None
+            if result_json is not None and not direct_diagnosis:
+                result_json = result_json[:4000]
             if str(row["status"]) == "cancelled":
                 return
             if outcome == "retry" and str(row["status"]) not in {"claimed", "sending"}:
@@ -3891,7 +3896,7 @@ class NotificationCenter:
                 return
             if attempt is not None and int(row["attempt"] or 0) != int(attempt):
                 return
-            if outcome in ("sent", "failed", "retry") and str(row["state"]) not in DELIVERABLE_STATES and not _is_session_notice(row) and not (str(row["channel"]).startswith("gptadmin.agent:") and row["state"] == "acknowledged") and not (outcome in {"sent", "failed"} and row["status"] == "sending"):
+            if outcome in ("sent", "failed", "retry") and str(row["state"]) not in DELIVERABLE_STATES and not _is_session_notice(row) and not (str(row["channel"]).startswith("gptadmin.agent:") and row["state"] == "acknowledged") and not (outcome in {"sent", "failed"} and (row["status"] == "sending" or (reconciliation and direct_diagnosis))):
                 outcome = "cancelled"
                 safe_error = safe_error or "incident is no longer active"
             if outcome == "retry":
@@ -5934,7 +5939,8 @@ class NotificationCenter:
                     agent = receipt.get('agent_receipt') if isinstance(receipt.get('agent_receipt'), dict) else {}
                     incident['diagnosis_jobs'].append({'delivery_id': job['id'], 'delivery_status': job['status'],
                         'status': receipt.get('status', 'unknown'), **{key: agent.get(key, '') for key in
-                            ('project', 'operation_id', 'session_id', 'harness')}})
+                            ('project', 'operation_id', 'session_id', 'harness')},
+                        **{key: receipt[key] for key in ('result', 'error') if key in receipt}})
             return incident
 
     def incident_lifecycle(self, incident_id: str) -> dict[str, Any] | None:

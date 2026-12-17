@@ -1814,16 +1814,21 @@ class DeliveryWorker:
             self.deliver(delivery)
         return reconciled + len(deliveries)
 
-    def reconcile_pending(self, limit: int = 20) -> int:
+    def reconcile_pending(self, limit: int = 20, channel_group: str = '') -> int:
         """Resolve persisted provider attempts through query-only adapters."""
         resolved = 0
-        adapters = {**self._call_adapters, **self._message_adapters}
+        adapters = {**self._call_adapters, **self._message_adapters,
+                    **{f'gptadmin.agent:{name}': adapter for name, adapter in self._agent_jobs.items()}}
         if self._matrix_call is not None:
             adapters.setdefault("matrix.call", self._matrix_call)
         channels = [channel for channel, adapter in adapters.items() if callable(getattr(adapter, "reconcile", None))]
+        if channel_group == 'agent':
+            channels = [channel for channel in channels if channel.startswith('gptadmin.agent:')]
+        elif channel_group == 'message':
+            channels = [channel for channel in channels if not channel.startswith('gptadmin.agent:')]
         for delivery in self._center.reconciliation_pending_deliveries(limit, channels):
             channel = str(delivery["channel"])
-            adapter = self._message_adapters.get(channel) or self._call_adapters.get(channel)
+            adapter = adapters.get(channel)
             if adapter is None and channel.startswith("matrix."):
                 adapter = self._matrix_call
             reconcile = getattr(adapter, "reconcile", None)
@@ -1841,7 +1846,9 @@ class DeliveryWorker:
             outcome = str(result.get("outcome") or RECONCILIATION_PENDING)
             if outcome not in {"sent", "failed", "cancelled", RECONCILIATION_PENDING}:
                 continue
-            if outcome == RECONCILIATION_PENDING:
+            if channel == 'gptadmin.agent:health-diagnosis' and previous.get('route_id') == 'noticeplace-direct-health-diagnosis':
+                result = {**previous, **result}
+            elif outcome == RECONCILIATION_PENDING:
                 result = {**previous, **result}
             self._center.complete_delivery(
                 str(delivery["id"]), outcome,

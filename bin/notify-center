@@ -61,12 +61,13 @@ def worker_iteration(worker: DeliveryWorker, channel_group: str, max_workers: in
                 inflight.add(executor.submit(worker.deliver, delivery))
         if (channel_group == "message" and len(inflight) < max_workers
                 and (completion_future is None or completion_future.done()) and time.monotonic() >= progress_due):
-            completion_future = executor.submit(worker.reconcile_pending, 20)
+            completion_future = executor.submit(worker.reconcile_pending, 20, 'message')
             inflight.add(completion_future)
             progress_due = time.monotonic() + 5
         if progress is not None and len(inflight) < max_workers and time.monotonic() >= progress_due:
+            inflight.add(executor.submit(worker.reconcile_pending, 20, 'agent'))
             inflight.add(executor.submit(progress.run_once, 2))
-            progress_due = time.monotonic() + 15
+            progress_due = time.monotonic() + 5
         if archive is not None and len(inflight) < max_workers and time.monotonic() >= archive_due:
             inflight.add(executor.submit(archive.run_once))
             archive_due = time.monotonic() + 60
@@ -85,7 +86,7 @@ def worker_loop(worker: DeliveryWorker, channel_group: str, max_workers: int,
         archive_due = time.monotonic() + 60
         completion_future = None
         progress = IncidentProgressReader(worker._center) if channel_group == 'agent' else None
-        progress_due = time.monotonic() + (0 if channel_group == "message" else 15)
+        progress_due = time.monotonic()
         while not shutdown_event.is_set():
             try:
                 # The lock makes the stop boundary precise across all channel

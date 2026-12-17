@@ -13,10 +13,28 @@ from pathlib import Path
 import pytest
 
 
+def test_readback_rejects_mismatched_identity_and_incomplete_terminal():
+    from notification_center.gptadmin_agent import direct_diagnosis_readback
+    identity = {'project': '/fixture/project', 'operation_id': 'operation'}
+    previous = {'session_id': 'session', 'harness': 'opencode'}
+    valid = {'schema_version': 1, 'canonical_project_key': '/fixture/project', 'operation_id': 'operation',
+             'admission_state': 'admitted', 'execution_state': 'succeeded',
+             'session': {'harness': 'opencode', 'id': 'session'}, 'result': {'text': 'done'}}
+    for changed in ({'canonical_project_key': '/other'}, {'operation_id': 'other'},
+                    {'schema_version': 2}, {'admission_state': 'unknown'},
+                    {'session': {'harness': 'opencode', 'id': 'other'}},
+                    {'execution_state': 'unknown'}, {'result': {}}, {'result': None}):
+        result = direct_diagnosis_readback(identity, previous, {**valid, **changed})
+        assert result['outcome'] == 'reconciliation_pending'
+        assert result['status'] == 'unknown'
+
+
+@pytest.mark.parametrize('terminal', ['succeeded', 'failed'])
 @pytest.mark.parametrize('lose_response', [False, True])
-def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response):
+def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, terminal):
     admitted = {}
     calls = []
+    state = {'execution': 'running', 'lookups': 0}
 
     class Herder(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -33,6 +51,36 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response):
             if self.path == '/api/settings/automation/disarm':
                 self.reply({'ok': True, 'state': {'disarmed': False, 'records': [{'scope': '*', 'forbidden': False}]},
                             'nodes': [{'hostId': 'server-' + h, 'status': 'confirmed'} for h in ('100', '44', '88')]})
+            elif self.path == '/api/automation/launch-policy':
+                self.reply({'projectRoutes': {'/fixture/project': {'aliases': ['fixture']}}})
+            elif self.path.startswith('/api/automation/project-launch?'):
+                from urllib.parse import parse_qs, urlsplit
+                assert self.headers.get('Authorization') == 'Bearer fixture-token'
+                query = parse_qs(urlsplit(self.path).query)
+                key = (query['project'][0], query['operation_id'][0])
+                assert key[0] == '/fixture/project' and ('fixture', key[1]) in admitted
+                state['lookups'] += 1
+                if state['execution'] in ('404', '403', '503'):
+                    self.send_response(int(state['execution']))
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                if state['execution'] == 'malformed':
+                    self.send_response(200)
+                    self.send_header('Content-Length', '1')
+                    self.end_headers()
+                    self.wfile.write(b'{')
+                    return
+                result = {'schema_version': 1, 'canonical_project_key': key[0], 'operation_id': key[1],
+                          'admission_state': 'admitted', 'execution_state': state['execution'],
+                          'session': {'harness': 'opencode', 'id': admitted[('fixture', key[1])]}}
+                if state['execution'] == 'mismatched':
+                    result.update(execution_state='succeeded', operation_id='other', result={'text': 'wrong'})
+                if state['execution'] == 'succeeded':
+                    result['result'] = {'text': 'fixture success ' * 400}
+                if state['execution'] == 'failed':
+                    result['error'] = {'message': 'fixture failure'}
+                self.reply(result)
             else:
                 self.reply({'session': {'status': 'idle'}})
 
@@ -108,20 +156,45 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response):
         assert len(launches) == 1 and len(admitted) == 1
         record = json.loads(row[1])
         assert row[0] == 'reconciliation_pending'
-        assert record['status'] == ('unknown' if lose_response else 'running'), (record, calls)
+        assert record['status'] in (('unknown', 'running') if lose_response else ('running',)), (record, calls)
         assert record['agent_receipt']['project'] == 'fixture'
         assert record['agent_receipt']['operation_id'] == launches[0]['operation_id']
-        assert record['agent_receipt'].get('session_id', '') == ('' if lose_response else 'fixture-session')
+        assert record['agent_receipt'].get('session_id', '') in (('', 'fixture-session') if lose_response else ('fixture-session',))
         read = urllib.request.Request(base + '/v1/incidents/' + created['incident_id'],
                                       headers={'Authorization': 'Bearer source'})
         with urllib.request.urlopen(read, timeout=2) as response:
             job = json.load(response)['diagnosis_jobs'][0]
-        assert job['status'] == ('unknown' if lose_response else 'running') and job['delivery_status'] == 'reconciliation_pending'
+        assert job['status'] in (('unknown', 'running') if lose_response else ('running',)) and job['delivery_status'] == 'reconciliation_pending'
         assert job['operation_id'] == launches[0]['operation_id']
-        assert job['session_id'] == ('' if lose_response else 'fixture-session')
+        assert job['session_id'] in (('', 'fixture-session') if lose_response else ('fixture-session',))
         with urllib.request.urlopen(request, timeout=2) as response:
             assert json.load(response)['incident_id'] == created['incident_id']
         time.sleep(1.2)
+        assert len([body for path, body in calls if path == '/api/automation/project-launch']) == 1
+        if not lose_response and terminal == 'succeeded':
+            for bad in ('404', '403', '503', 'malformed', 'mismatched'):
+                state['execution'] = bad
+                before = state['lookups']
+                for _ in range(120):
+                    time.sleep(.1)
+                    with urllib.request.urlopen(read, timeout=2) as response:
+                        job = json.load(response)['diagnosis_jobs'][0]
+                    if state['lookups'] > before and job['status'] == 'unknown':
+                        break
+                assert state['lookups'] > before and job['status'] == 'unknown', (bad, job)
+                assert job['delivery_status'] == 'reconciliation_pending'
+                assert len([body for path, body in calls if path == '/api/automation/project-launch']) == 1
+        state['execution'] = terminal
+        for _ in range(120):
+            time.sleep(.1)
+            with urllib.request.urlopen(read, timeout=2) as response:
+                job = json.load(response)['diagnosis_jobs'][0]
+            if job['status'] == terminal:
+                break
+        assert job['status'] == terminal, job
+        assert job['session_id'] == 'fixture-session'
+        assert job['result' if terminal == 'succeeded' else 'error'] == (
+            {'text': 'fixture success ' * 400} if terminal == 'succeeded' else {'message': 'fixture failure'})
         assert len([body for path, body in calls if path == '/api/automation/project-launch']) == 1
     finally:
         process.terminate()
