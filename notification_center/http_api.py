@@ -1856,6 +1856,7 @@ class DeliveryWorker:
                 result=result,
                 schedule_failure_neighbours=False,
                 reconciliation=True,
+                expected_result_json=delivery.get('result_json') if channel == 'gptadmin.agent:health-diagnosis' and previous.get('route_id') == 'noticeplace-direct-health-diagnosis' else None,
             )
             if outcome != RECONCILIATION_PENDING:
                 resolved += 1

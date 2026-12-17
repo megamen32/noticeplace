@@ -29,12 +29,16 @@ def test_readback_rejects_mismatched_identity_and_incomplete_terminal():
         assert result['status'] == 'unknown'
 
 
-@pytest.mark.parametrize('terminal', ['succeeded', 'failed'])
-@pytest.mark.parametrize('lose_response', [False, True])
-def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, terminal):
+@pytest.mark.parametrize(('lose_response', 'terminal', 'race'), [
+    (False, 'succeeded', False), (False, 'failed', False),
+    (True, 'succeeded', False), (True, 'failed', False),
+    (True, 'succeeded', True),
+])
+def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, terminal, race):
     admitted = {}
     calls = []
     state = {'execution': 'running', 'lookups': 0}
+    second_started, allow_second, second_replied = threading.Event(), threading.Event(), threading.Event()
 
     class Herder(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -60,6 +64,28 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
                 key = (query['project'][0], query['operation_id'][0])
                 assert key[0] == '/fixture/project' and ('fixture', key[1]) in admitted
                 state['lookups'] += 1
+                if race and state['lookups'] <= 2:
+                    lookup = state['lookups']
+                    if lookup == 1:
+                        assert second_started.wait(9)
+                    else:
+                        second_started.set()
+                        assert allow_second.wait(9)
+                    response = {'schema_version': 1, 'canonical_project_key': key[0], 'operation_id': key[1],
+                                'admission_state': 'admitted',
+                                'execution_state': 'running' if lookup == 1 else 'succeeded',
+                                'session': {'harness': 'opencode', 'id': 'session-A' if lookup == 1 else 'session-B'}}
+                    if lookup == 2:
+                        response['result'] = {'text': 'wrong session'}
+                    self.reply(response)
+                    if lookup == 2:
+                        second_replied.set()
+                    return
+                if race:
+                    self.reply({'schema_version': 1, 'canonical_project_key': key[0], 'operation_id': key[1],
+                                'admission_state': 'admitted', 'execution_state': 'running',
+                                'session': {'harness': 'opencode', 'id': 'session-A'}})
+                    return
                 if state['execution'] in ('404', '403', '503'):
                     self.send_response(int(state['execution']))
                     self.send_header('Content-Length', '0')
@@ -162,6 +188,24 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
         assert record['agent_receipt'].get('session_id', '') in (('', 'fixture-session') if lose_response else ('fixture-session',))
         read = urllib.request.Request(base + '/v1/incidents/' + created['incident_id'],
                                       headers={'Authorization': 'Bearer source'})
+        if race:
+            assert second_started.wait(12), 'two readbacks did not overlap'
+            for _ in range(60):
+                time.sleep(.05)
+                with urllib.request.urlopen(read, timeout=2) as response:
+                    job = json.load(response)['diagnosis_jobs'][0]
+                if job['session_id'] == 'session-A':
+                    break
+            assert job['session_id'] == 'session-A', job
+            allow_second.set()
+            assert second_replied.wait(3)
+            time.sleep(1)
+            with urllib.request.urlopen(read, timeout=2) as response:
+                job = json.load(response)['diagnosis_jobs'][0]
+            assert job['session_id'] == 'session-A' and job['delivery_status'] == 'reconciliation_pending', job
+            assert job['status'] != 'succeeded' and 'result' not in job
+            assert len([body for path, body in calls if path == '/api/automation/project-launch']) == 1
+            return
         with urllib.request.urlopen(read, timeout=2) as response:
             job = json.load(response)['diagnosis_jobs'][0]
         assert job['status'] in (('unknown', 'running') if lose_response else ('running',)) and job['delivery_status'] == 'reconciliation_pending'
@@ -197,6 +241,8 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
             {'text': 'fixture success ' * 400} if terminal == 'succeeded' else {'message': 'fixture failure'})
         assert len([body for path, body in calls if path == '/api/automation/project-launch']) == 1
     finally:
+        second_started.set()
+        allow_second.set()
         process.terminate()
         process.wait(timeout=15)
         fixture.shutdown()
