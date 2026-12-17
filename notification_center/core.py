@@ -3847,7 +3847,7 @@ class NotificationCenter:
             "AND incident_id IN (SELECT id FROM incidents WHERE id=? OR telegram_card_owner_id=?)",
             (now, now, CARD_RECEIPT_PENDING, owner_id, owner_id))
 
-    def complete_delivery(self, delivery_id: str, outcome: str, error: str | None = None, retry_after_seconds: float = 30, claimed_at: float | None = None, attempt: int | None = None, result: Mapping[str, Any] | None = None, schedule_failure_neighbours: bool = True, reconciliation: bool = False) -> None:
+    def complete_delivery(self, delivery_id: str, outcome: str, error: str | None = None, retry_after_seconds: float = 30, claimed_at: float | None = None, attempt: int | None = None, result: Mapping[str, Any] | None = None, schedule_failure_neighbours: bool = True, reconciliation: bool = False, expected_result_json: str | None = None) -> None:
         """Mark one claim sent, cancelled, or safely queued for a future retry."""
         if outcome not in ("sent", "failed", "cancelled", "retry", "uncertain", RECONCILIATION_PENDING, "superseded"):
             raise ValidationError("delivery outcome must be sent, failed, cancelled, retry, reconciliation_pending, or superseded")
@@ -3871,7 +3871,12 @@ class NotificationCenter:
             if chain is not None and str(row['status']) not in {'claimed','sending',RECONCILIATION_PENDING}:
                 return
             bounded_result = receipt_projection(result) if chain is not None else result
-            result_json = json.dumps(dict(bounded_result), ensure_ascii=False, sort_keys=True)[:4000] if isinstance(bounded_result, Mapping) else None
+            direct_diagnosis = (str(row['channel']) == 'gptadmin.agent:health-diagnosis'
+                                and isinstance(bounded_result, Mapping)
+                                and bounded_result.get('route_id') == 'noticeplace-direct-health-diagnosis')
+            result_json = json.dumps(dict(bounded_result), ensure_ascii=False, sort_keys=True) if isinstance(bounded_result, Mapping) else None
+            if result_json is not None and not direct_diagnosis:
+                result_json = result_json[:4000]
             if str(row["status"]) == "cancelled":
                 return
             if outcome == "retry" and str(row["status"]) not in {"claimed", "sending"}:
@@ -3891,13 +3896,18 @@ class NotificationCenter:
                 return
             if attempt is not None and int(row["attempt"] or 0) != int(attempt):
                 return
-            if outcome in ("sent", "failed", "retry") and str(row["state"]) not in DELIVERABLE_STATES and not _is_session_notice(row) and not (str(row["channel"]).startswith("gptadmin.agent:") and row["state"] == "acknowledged") and not (outcome in {"sent", "failed"} and row["status"] == "sending"):
+            if outcome in ("sent", "failed", "retry") and str(row["state"]) not in DELIVERABLE_STATES and not _is_session_notice(row) and not (str(row["channel"]).startswith("gptadmin.agent:") and row["state"] == "acknowledged") and not (outcome in {"sent", "failed"} and (row["status"] == "sending" or (reconciliation and direct_diagnosis))):
                 outcome = "cancelled"
                 safe_error = safe_error or "incident is no longer active"
             if outcome == "retry":
                 self._connection.execute("UPDATE deliveries SET status = 'queued', due_at = ?, last_error = ?, updated_at = ? WHERE id = ?", (now + max(1, retry_after_seconds), safe_error, now, delivery_id))
             else:
-                self._connection.execute("UPDATE deliveries SET status = ?, last_error = ?, result_json = COALESCE(?, result_json), updated_at = ? WHERE id = ?", (outcome, safe_error, result_json, now, delivery_id))
+                if expected_result_json is not None:
+                    updated = self._connection.execute("UPDATE deliveries SET status = ?, last_error = ?, result_json = COALESCE(?, result_json), updated_at = ? WHERE id = ? AND status = ? AND result_json = ?", (outcome, safe_error, result_json, now, delivery_id, RECONCILIATION_PENDING, expected_result_json))
+                    if updated.rowcount != 1:
+                        return
+                else:
+                    self._connection.execute("UPDATE deliveries SET status = ?, last_error = ?, result_json = COALESCE(?, result_json), updated_at = ? WHERE id = ?", (outcome, safe_error, result_json, now, delivery_id))
             self._wake_card_dependants(row, outcome, result, now)
             if outcome == 'sent' and isinstance(result, Mapping) and result.get('card_deleted'):
                 self._audit(str(row['incident_id']), 'telegram_card_deleted', 'worker',
@@ -5934,7 +5944,8 @@ class NotificationCenter:
                     agent = receipt.get('agent_receipt') if isinstance(receipt.get('agent_receipt'), dict) else {}
                     incident['diagnosis_jobs'].append({'delivery_id': job['id'], 'delivery_status': job['status'],
                         'status': receipt.get('status', 'unknown'), **{key: agent.get(key, '') for key in
-                            ('project', 'operation_id', 'session_id', 'harness')}})
+                            ('project', 'operation_id', 'session_id', 'harness')},
+                        **{key: receipt[key] for key in ('result', 'error') if key in receipt}})
             return incident
 
     def incident_lifecycle(self, incident_id: str) -> dict[str, Any] | None:
