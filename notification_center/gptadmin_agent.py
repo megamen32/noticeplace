@@ -162,8 +162,22 @@ def direct_diagnosis_readback(identity: Mapping[str, Any], previous: Mapping[str
     if not isinstance(response, dict) or response.get('schema_version') != 1:
         return pending
     if (response.get('canonical_project_key') != identity['project']
-            or response.get('operation_id') != identity['operation_id']
-            or response.get('admission_state') != 'admitted'):
+            or response.get('operation_id') != identity['operation_id']):
+        return pending
+    evidence = response.get('evidence')
+    if (response.get('source') == 'durable-attempt-log' and response.get('admission_state') == 'not_started'
+            and response.get('execution_state') == 'unknown' and isinstance(evidence, list) and len(evidence) == 1
+            and isinstance(evidence[0], dict) and evidence[0].get('harness') == 'opencode'
+            and evidence[0].get('outcome') == 'pre_admission_rejected'
+            and evidence[0].get('inputId') == 'herder-launch:opencode:' + identity['operation_id']
+            and evidence[0].get('delivery') == 'not_attempted' and evidence[0].get('created') is False
+            and all(isinstance(evidence[0].get(key), str) and evidence[0][key].strip() for key in ('at', 'atCompleted'))
+            and not any(key in response for key in ('session', 'core_session_ref', 'result', 'error'))
+            and not any(key in evidence[0] for key in ('sessionId', 'session_id', 'core_session_ref', 'result', 'error'))
+            and not any(previous.get(key) for key in ('session_id', 'core_session_ref', 'session'))):
+        return {'outcome': 'failed', 'status': 'admission_failed',
+                'admission_failure': {'reason': 'pre_admission_rejected'}}
+    if response.get('admission_state') != 'admitted':
         return pending
     session = response.get('session')
     if not isinstance(session, dict) or not isinstance(session.get('id'), str) or not session['id'] or session.get('harness') != 'opencode':

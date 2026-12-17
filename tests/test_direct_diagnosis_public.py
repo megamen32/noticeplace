@@ -69,9 +69,33 @@ def test_uncanonical_or_conflicting_project_never_queries_herder():
         request.assert_not_called()
 
 
+def test_admission_rejection_requires_exact_complete_nonconflicting_evidence():
+    from notification_center.gptadmin_agent import direct_diagnosis_readback
+    identity = {'project': '/fixture/project', 'operation_id': 'op'}
+    evidence = {'harness': 'opencode', 'outcome': 'pre_admission_rejected', 'inputId': 'herder-launch:opencode:op',
+                'at': 'start', 'atCompleted': 'end', 'delivery': 'not_attempted', 'created': False}
+    response = {'schema_version': 1, 'canonical_project_key': identity['project'], 'operation_id': 'op',
+                'admission_state': 'not_started', 'execution_state': 'unknown',
+                'source': 'durable-attempt-log', 'evidence': [evidence]}
+    result = direct_diagnosis_readback(identity, {}, response)
+    assert result == {'outcome': 'failed', 'status': 'admission_failed',
+                      'admission_failure': {'reason': 'pre_admission_rejected'}}
+    for changed in ({'canonical_project_key': '/other'}, {'operation_id': 'other'},
+                    {'source': 'other'}, {'execution_state': 'failed'}, {'session': {}},
+                    {'evidence': []}, {'evidence': [evidence, evidence]},
+                    {'evidence': [{**evidence, 'inputId': 'other'}]},
+                    {'evidence': [{**evidence, 'atCompleted': ''}]},
+                    {'evidence': [{**evidence, 'delivery': 'accepted'}]},
+                    {'evidence': [{**evidence, 'created': True}]},
+                    {'evidence': [{**evidence, 'sessionId': 'other'}]}):
+        assert direct_diagnosis_readback(identity, {}, {**response, **changed})['status'] == 'unknown'
+    assert direct_diagnosis_readback(identity, {'session_id': 'previous'}, response)['status'] == 'unknown'
+
+
 @pytest.mark.parametrize(('lose_response', 'terminal', 'race', 'diagnostic'), [
     (False, 'succeeded', False, ''), (False, 'failed', False, ''),
     (True, 'succeeded', False, ''), (True, 'failed', False, ''),
+    (True, 'admission_failed', False, ''),
     (True, 'succeeded', True, ''),
     (False, '', False, 'pre_request'), (True, '', False, 'transport'),
     (False, '', False, 'http_rejection'), (False, '', False, 'missing_callback'),
@@ -79,7 +103,8 @@ def test_uncanonical_or_conflicting_project_never_queries_herder():
 def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, terminal, race, diagnostic):
     admitted = {}
     calls = []
-    state = {'execution': 'running', 'lookups': 0, 'policy_requests': 0}
+    state = {'execution': 'admission_incomplete' if terminal == 'admission_failed' else 'running',
+             'lookups': 0, 'policy_requests': 0}
     second_started, allow_second, second_replied = threading.Event(), threading.Event(), threading.Event()
 
     class Herder(BaseHTTPRequestHandler):
@@ -120,6 +145,22 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
                     self.end_headers()
                     return
                 assert key in admitted
+                if state['execution'].startswith('admission_'):
+                    evidence = {'harness': 'opencode', 'outcome': 'pre_admission_rejected',
+                                'inputId': 'herder-launch:opencode:' + key[1],
+                                'at': '2026-12-17T09:11:09.817Z', 'atCompleted': '2026-12-17T09:11:09.832Z',
+                                'delivery': 'not_attempted', 'created': False}
+                    if state['execution'] == 'admission_incomplete':
+                        evidence.pop('delivery')
+                    if state['execution'] == 'admission_conflict':
+                        evidence['created'] = True
+                    entries = [evidence]
+                    if state['execution'] == 'admission_mixed':
+                        entries.append({**evidence, 'outcome': 'admission_unknown'})
+                    self.reply({'schema_version': 1, 'canonical_project_key': key[0], 'operation_id': key[1],
+                                'admission_state': 'not_started', 'execution_state': 'unknown',
+                                'source': 'durable-attempt-log', 'evidence': entries})
+                    return
                 if race and state['lookups'] <= 2:
                     lookup = state['lookups']
                     if lookup == 1:
@@ -345,7 +386,21 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
                 assert state['lookups'] > before and job['status'] == 'unknown', (bad, job)
                 assert job['delivery_status'] == 'reconciliation_pending'
                 assert len([body for path, body in calls if path == '/api/automation/project-launch']) == 1
-        state['execution'] = terminal
+        if terminal == 'admission_failed':
+            for ambiguous in ('admission_conflict', 'admission_mixed'):
+                state['execution'] = ambiguous
+                before = state['lookups']
+                for _ in range(120):
+                    time.sleep(.1)
+                    with urllib.request.urlopen(read, timeout=2) as response:
+                        job = json.load(response)['diagnosis_jobs'][0]
+                    if state['lookups'] > before and job['status'] == 'unknown':
+                        break
+                assert state['lookups'] > before and job['status'] == 'unknown'
+                assert job['delivery_status'] == 'reconciliation_pending'
+            state['execution'] = 'admission_rejected'
+        else:
+            state['execution'] = terminal
         for _ in range(120):
             time.sleep(.1)
             with urllib.request.urlopen(read, timeout=2) as response:
@@ -353,6 +408,16 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
             if job['status'] == terminal:
                 break
         assert job['status'] == terminal, job
+        if terminal == 'admission_failed':
+            assert job['delivery_status'] == 'failed' and job['session_id'] == ''
+            assert job['admission_failure'] == {'reason': 'pre_admission_rejected'}
+            assert 'result' not in job and 'error' not in job
+            with urllib.request.urlopen(request, timeout=2) as response:
+                assert json.load(response)['incident_id'] == created['incident_id']
+            time.sleep(1.2)
+            assert len([body for path, body in calls if path == '/api/automation/project-launch']) == 1
+            assert state['policy_requests'] == 0
+            return
         assert job['session_id'] == 'fixture-session'
         assert job['result' if terminal == 'succeeded' else 'error'] == (
             {'text': 'fixture success ' * 400} if terminal == 'succeeded' else {'message': 'fixture failure'})
