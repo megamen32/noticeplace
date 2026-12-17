@@ -11,6 +11,32 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import pytest
+HERDER_MODEL = 'minimax-coding-plan/MiniMax-M3.1-Flash'
+
+
+def herder_launch_contract(body):
+    message = body.get('message')
+    facts = []
+    if isinstance(message, str):
+        for line in message.split('\n'):
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(value, dict):
+                facts.append(value)
+    policy = body.get('incident_session_policy')
+    return (body.get('purpose') == 'noticeplace.health-analysis'
+            and body.get('harness') == 'opencode' and body.get('model') == HERDER_MODEL
+            and all(isinstance(body.get(k), str) and body[k].strip() and len(body[k]) <= limit
+                    and not any(ord(c) < 32 or ord(c) == 127 for c in body[k])
+                    for k, limit in (('project', 4096), ('cwd', 4096), ('operation_id', 512)))
+            and isinstance(message, str) and bool(message.strip()) and len(message.encode()) <= 2 * 1024 * 1024
+            and not any(ord(c) < 32 and c not in '\t\n\r' or ord(c) == 127 for c in message)
+            and any(isinstance(f.get('id'), str) and f['id'].strip() and len(f['id']) <= 512
+                    and not any(ord(c) < 32 or ord(c) == 127 for c in f['id']) for f in facts)
+            and isinstance(policy, dict) and type(policy.get('enabled')) is bool
+            and type(policy.get('ttlSeconds')) is int and 0 <= policy['ttlSeconds'] <= 2592000)
 
 
 def test_readback_rejects_mismatched_identity_and_incomplete_terminal():
@@ -141,10 +167,16 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
                 self.reply({'session': {'status': 'idle'}})
 
         def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            raw = self.rfile.read(int(self.headers['Content-Length']))
+            body = json.loads(raw)
             calls.append((self.path, body))
             if self.path == '/api/automation/project-launch':
                 assert self.headers.get('Authorization') == 'Bearer fixture-token'
+                if len(raw) > 2 * 1024 * 1024 or not herder_launch_contract(body):
+                    self.send_response(400)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
                 if diagnostic == 'http_rejection':
                     body = b'{"error":"fixture-token must not be exposed"}'
                     self.send_response(403)
@@ -159,7 +191,7 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
                     self.connection.close()
                     return
                 self.reply({'outcome': 'accepted', 'session_id': admitted[key], 'selected_harness': 'opencode',
-                            'model': 'minimax-coding-plan/test', 'cwd': str(tmp_path),
+                            'model': HERDER_MODEL, 'cwd': str(tmp_path),
                             'operation_id': key[1], 'project': key[0], 'created': True})
             else:
                 self.reply({'ok': True, 'enabled': True})
@@ -218,6 +250,12 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
             if row and row[0] == 'reconciliation_pending' and row[1]:
                 break
         launches = [body for path, body in calls if path == '/api/automation/project-launch']
+        if diagnostic not in ('pre_request', 'missing_callback'):
+            assert len(launches) == 1
+            assert launches[0].get('model') == HERDER_MODEL
+            assert herder_launch_contract(launches[0])
+            facts = json.loads(launches[0]['message'].splitlines()[-1])
+            assert facts['id'] == created['incident_id']
         if diagnostic:
             expected = {'pre_request': {'stage': 'pre_request', 'error': 'owner_state_unavailable'},
                         'transport': {'stage': 'request', 'error': 'transport_uncertain'},

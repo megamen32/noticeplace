@@ -317,6 +317,17 @@ class SelectedRouteLaunchTests(unittest.TestCase):
         self.assertEqual("Bearer fixture-token", calls[0].get_header("Authorization"))
         self.assertNotIn("fixture-token", calls[0].data.decode())
 
+    def test_explicit_legacy_model_is_not_replaced_in_request(self) -> None:
+        calls = []
+        def runner(request, **_kwargs):
+            calls.append(json.loads(request.data))
+            return _Response({"outcome": "accepted"})
+        with mock.patch.object(agent_job_helper, "require_herder_owner_running"):
+            agent_job_helper.project_launch(self._profile(), "fleet-health", "/tmp", "repair", runner,
+                operation_id="op-1", harness="opencode", model="legacy/provider-model",
+                purpose=HEALTH_LAUNCH_PURPOSE, health_launch_token="fixture-token")
+        self.assertEqual("legacy/provider-model", calls[0]["model"])
+
     def test_herder_structured_no_harness_receipt_is_not_replayed(self) -> None:
         launch = mock.Mock(side_effect=lambda *args, **kwargs: {
             "outcome": "no_harness", "operation_id": kwargs["operation_id"], "project": "fleet-health",

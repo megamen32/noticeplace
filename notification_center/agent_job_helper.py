@@ -644,6 +644,9 @@ def project_launch(profile: Mapping[str, str], project: str, cwd: str, message: 
         payload["harness"] = harness
     if model:
         payload["model"] = model
+    elif purpose == HEALTH_LAUNCH_PURPOSE:
+        # Herder's Notice Place v1 admission contract requires this exact route.
+        payload["model"] = "minimax-coding-plan/MiniMax-M3.1-Flash"
     if harness_order:
         # The configured project route decides the order; this profile value is
         # only a hint and must never override the saved route.
