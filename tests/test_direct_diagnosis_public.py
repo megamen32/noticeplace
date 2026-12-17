@@ -29,6 +29,20 @@ def test_readback_rejects_mismatched_identity_and_incomplete_terminal():
         assert result['status'] == 'unknown'
 
 
+def test_uncanonical_or_conflicting_project_never_queries_herder():
+    from unittest.mock import patch
+    from notification_center.gptadmin_agent import DirectHealthDiagnosisAdapter
+    for project, canonical in [('fixture', ''), ('/fixture/../other', ''),
+                               ('/fixture/project', '/other/project')]:
+        identity = {'project': project, 'operation_id': 'operation'}
+        previous = {'agent_receipt': {**identity, 'canonical_project_key': canonical}}
+        with patch('notification_center.gptadmin_agent.direct_diagnosis_identity', return_value=identity), \
+             patch('urllib.request.urlopen') as request:
+            result = DirectHealthDiagnosisAdapter().reconcile({}, 'key', previous)
+        assert result == {'outcome': 'reconciliation_pending', 'status': 'unknown'}
+        request.assert_not_called()
+
+
 @pytest.mark.parametrize(('lose_response', 'terminal', 'race'), [
     (False, 'succeeded', False), (False, 'failed', False),
     (True, 'succeeded', False), (True, 'failed', False),
@@ -37,7 +51,7 @@ def test_readback_rejects_mismatched_identity_and_incomplete_terminal():
 def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, terminal, race):
     admitted = {}
     calls = []
-    state = {'execution': 'running', 'lookups': 0}
+    state = {'execution': 'running', 'lookups': 0, 'policy_requests': 0}
     second_started, allow_second, second_replied = threading.Event(), threading.Event(), threading.Event()
 
     class Herder(BaseHTTPRequestHandler):
@@ -56,13 +70,16 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
                 self.reply({'ok': True, 'state': {'disarmed': False, 'records': [{'scope': '*', 'forbidden': False}]},
                             'nodes': [{'hostId': 'server-' + h, 'status': 'confirmed'} for h in ('100', '44', '88')]})
             elif self.path == '/api/automation/launch-policy':
-                self.reply({'projectRoutes': {'/fixture/project': {'aliases': ['fixture']}}})
+                state['policy_requests'] += 1
+                self.send_response(403)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
             elif self.path.startswith('/api/automation/project-launch?'):
                 from urllib.parse import parse_qs, urlsplit
                 assert self.headers.get('Authorization') == 'Bearer fixture-token'
                 query = parse_qs(urlsplit(self.path).query)
                 key = (query['project'][0], query['operation_id'][0])
-                assert key[0] == '/fixture/project' and ('fixture', key[1]) in admitted
+                assert key[0] == '/fixture/project' and key in admitted
                 state['lookups'] += 1
                 if race and state['lookups'] <= 2:
                     lookup = state['lookups']
@@ -99,7 +116,7 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
                     return
                 result = {'schema_version': 1, 'canonical_project_key': key[0], 'operation_id': key[1],
                           'admission_state': 'admitted', 'execution_state': state['execution'],
-                          'session': {'harness': 'opencode', 'id': admitted[('fixture', key[1])]}}
+                          'session': {'harness': 'opencode', 'id': admitted[key]}}
                 if state['execution'] == 'mismatched':
                     result.update(execution_state='succeeded', operation_id='other', result={'text': 'wrong'})
                 if state['execution'] == 'succeeded':
@@ -146,7 +163,7 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
     db = tmp_path / 'notice.sqlite'
     env = {**os.environ, 'NOTIFY_CENTER_DB': str(db), 'NOTIFY_CENTER_HOST': '127.0.0.1',
            'NOTIFY_CENTER_PORT': str(port), 'NOTIFY_CENTER_HEALTH_TOKEN': 'health', 'NOTIFY_MCP_TOKEN': 'mcp',
-           'NOTIFY_CENTER_TOKENS_JSON': json.dumps({'source': {'project': 'fixture', 'max_severity': 'emergency',
+           'NOTIFY_CENTER_TOKENS_JSON': json.dumps({'source': {'project': '/fixture/project', 'max_severity': 'emergency',
                                                                'agent_jobs': ['health-diagnosis']}}),
            'NOTIFY_GPTADMIN_AGENT_JOBS_JSON': json.dumps({'health-diagnosis': {'url': 'http://127.0.0.1:1/webhooks/v1/unused', 'hmac_secret': 'unused'}}),
            'GPTADMIN_AGENT_JOBS_FILE': str(config), 'GPTADMIN_HEALTH_CALLBACK_FILE': str(callback),
@@ -156,7 +173,7 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
            'NOTIFY_CENTER_CALL_WORKERS': '0', 'NOTIFY_MCP_HTTP_URL': ''}
     process = subprocess.Popen([sys.executable, 'bin/notify-center'], env=env, stdout=subprocess.DEVNULL)
     base = f'http://127.0.0.1:{port}'
-    event = {'schema': 'notify.event.v1', 'kind': 'incident', 'project': 'fixture', 'recipient': 'me',
+    event = {'schema': 'notify.event.v1', 'kind': 'incident', 'project': '/fixture/project', 'recipient': 'me',
              'severity': 'critical', 'title': 'fixture', 'dedup_key': 'fixture', 'agent_job': 'health-diagnosis'}
     try:
         for _ in range(100):
@@ -183,11 +200,16 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
         record = json.loads(row[1])
         assert row[0] == 'reconciliation_pending'
         assert record['status'] in (('unknown', 'running') if lose_response else ('running',)), (record, calls)
-        assert record['agent_receipt']['project'] == 'fixture'
+        assert record['agent_receipt']['project'] == '/fixture/project'
         assert record['agent_receipt']['operation_id'] == launches[0]['operation_id']
         assert record['agent_receipt'].get('session_id', '') in (('', 'fixture-session') if lose_response else ('fixture-session',))
         read = urllib.request.Request(base + '/v1/incidents/' + created['incident_id'],
                                       headers={'Authorization': 'Bearer source'})
+        for _ in range(120):
+            if state['lookups'] or state['policy_requests']:
+                break
+            time.sleep(.1)
+        assert state['policy_requests'] == 0, 'optional launch-policy endpoint was requested'
         if race:
             assert second_started.wait(12), 'two readbacks did not overlap'
             for _ in range(60):
@@ -205,6 +227,7 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
             assert job['session_id'] == 'session-A' and job['delivery_status'] == 'reconciliation_pending', job
             assert job['status'] != 'succeeded' and 'result' not in job
             assert len([body for path, body in calls if path == '/api/automation/project-launch']) == 1
+            assert state['policy_requests'] == 0
             return
         with urllib.request.urlopen(read, timeout=2) as response:
             job = json.load(response)['diagnosis_jobs'][0]
@@ -215,6 +238,7 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
             assert json.load(response)['incident_id'] == created['incident_id']
         time.sleep(1.2)
         assert len([body for path, body in calls if path == '/api/automation/project-launch']) == 1
+        assert state['policy_requests'] == 0
         if not lose_response and terminal == 'succeeded':
             for bad in ('404', '403', '503', 'malformed', 'mismatched'):
                 state['execution'] = bad
@@ -240,6 +264,7 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
         assert job['result' if terminal == 'succeeded' else 'error'] == (
             {'text': 'fixture success ' * 400} if terminal == 'succeeded' else {'message': 'fixture failure'})
         assert len([body for path, body in calls if path == '/api/automation/project-launch']) == 1
+        assert state['policy_requests'] == 0
     finally:
         second_started.set()
         allow_second.set()

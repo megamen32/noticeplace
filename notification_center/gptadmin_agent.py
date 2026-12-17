@@ -183,25 +183,6 @@ def direct_diagnosis_readback(identity: Mapping[str, Any], previous: Mapping[str
     return {**pending, 'agent_receipt': receipt}
 
 
-def direct_diagnosis_project(project: str, policy: Any) -> str:
-    """Resolve only the exact route identity, never a containing directory."""
-    if not isinstance(policy, dict) or not isinstance(policy.get('projectRoutes'), dict):
-        raise ValueError('Herder project routes unavailable')
-    routes = policy['projectRoutes']
-    normalized = os.path.normpath(project)
-    entries = [(key, os.path.normpath(key), value) for key, value in routes.items()
-               if isinstance(key, str) and isinstance(value, dict)]
-    for key, root, _ in entries:
-        if root == normalized:
-            return key
-    case = [(key, root) for key, root, _ in entries if root.lower() == normalized.lower()]
-    aliases = [(key, root) for key, root, value in entries
-               if isinstance(value.get('aliases'), list)
-               and any(isinstance(a, str) and a.rstrip('/').lower() == normalized.lower() for a in value['aliases'])]
-    matches = case or aliases
-    return sorted(matches, key=lambda pair: (-len(pair[1]), pair[1], pair[0]))[0][0] if matches else project.rstrip('/')
-
-
 class DirectHealthDiagnosisAdapter:
     job_id = 'health-diagnosis'
 
@@ -240,10 +221,13 @@ class DirectHealthDiagnosisAdapter:
 
     def reconcile(self, payload: dict[str, Any], idempotency_key: str, previous: Mapping[str, Any]) -> dict[str, Any]:
         from .agent_job_helper import default_profile_path, protected_launch_token
-        from .herder_policy_client import HerderPolicyClient
         identity = direct_diagnosis_identity(payload, idempotency_key)
         receipt = previous.get('agent_receipt')
         if not isinstance(receipt, Mapping) or any(receipt.get(k) != v for k, v in identity.items()):
+            return {'outcome': 'reconciliation_pending', 'status': 'unknown'}
+        canonical = identity['project']
+        if (not canonical.startswith('/') or canonical.startswith('//') or os.path.normpath(canonical) != canonical
+                or (receipt.get('canonical_project_key') and receipt['canonical_project_key'] != canonical)):
             return {'outcome': 'reconciliation_pending', 'status': 'unknown'}
         parsed = urllib.parse.urlsplit(os.environ.get('NOTIFY_HEALTH_DIAGNOSIS_URL', 'http://127.0.0.1:18787/api/sessions/new-or-resume'))
         base = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, '', '', ''))
@@ -252,14 +236,6 @@ class DirectHealthDiagnosisAdapter:
             return {'outcome': 'reconciliation_pending', 'status': 'unknown'}
         headers = {'Accept': 'application/json', 'Authorization': f'Bearer {token}'}
         try:
-            policy_request = urllib.request.Request(f'{base}/api/automation/launch-policy', headers=headers)
-            with urllib.request.urlopen(policy_request, timeout=10) as response:
-                policy_body = response.read(HerderPolicyClient.MAX_RESPONSE_BYTES + 1)
-            if len(policy_body) > HerderPolicyClient.MAX_RESPONSE_BYTES:
-                raise ValueError('oversized policy')
-            canonical = direct_diagnosis_project(identity['project'], json.loads(policy_body))
-            if receipt.get('canonical_project_key') and receipt['canonical_project_key'] != canonical:
-                raise ValueError('project identity changed')
             query = urllib.parse.urlencode({'project': canonical, 'operation_id': identity['operation_id']})
             request = urllib.request.Request(f'{base}/api/automation/project-launch?{query}', headers=headers)
             with urllib.request.urlopen(request, timeout=10) as response:
