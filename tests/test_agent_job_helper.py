@@ -109,7 +109,7 @@ class AgentJobHelperTests(unittest.TestCase):
                 self.assertRegex(body["operation_id"], r"^[0-9a-f]{32}$")
                 self.assertEqual("opencode", body["harness"])
                 self.assertEqual("noticeplace.health-analysis", body["purpose"])
-                self.assertNotIn("model", body)
+                self.assertEqual("minimax-coding-plan/MiniMax-M3.1-Flash", body["model"])
                 return _Response(project_launch_response("ses-model-less", model=selected_model, created=True))
             if "/api/autopilot/sessions/" in url:
                 return _Response({"enabled": True, "sessionId": "ses-model-less"})
@@ -354,7 +354,7 @@ class AgentJobHelperTests(unittest.TestCase):
                     self.assertEqual("health-monitor", body["project"])
                     self.assertRegex(body["operation_id"], r"^[0-9a-f]{32}$")
                     self.assertEqual("noticeplace.health-analysis", body["purpose"])
-                    self.assertNotIn("model", body)
+                    self.assertEqual("minimax-coding-plan/MiniMax-M3.1-Flash", body["model"])
                     self.assertEqual("opencode", body["harness"])
                     return _Response(project_launch_response("opencode-health-diagnosis-1", model=admitted_model, created=True))
                 if "/progress?" in url:
