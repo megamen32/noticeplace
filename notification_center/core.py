@@ -5945,7 +5945,7 @@ class NotificationCenter:
                     incident['diagnosis_jobs'].append({'delivery_id': job['id'], 'delivery_status': job['status'],
                         'status': receipt.get('status', 'unknown'), **{key: agent.get(key, '') for key in
                             ('project', 'operation_id', 'session_id', 'harness')},
-                        **{key: receipt[key] for key in ('result', 'error') if key in receipt}})
+                        **{key: receipt[key] for key in ('result', 'error', 'diagnostic') if key in receipt}})
             return incident
 
     def incident_lifecycle(self, incident_id: str) -> dict[str, Any] | None:

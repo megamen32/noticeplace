@@ -43,12 +43,14 @@ def test_uncanonical_or_conflicting_project_never_queries_herder():
         request.assert_not_called()
 
 
-@pytest.mark.parametrize(('lose_response', 'terminal', 'race'), [
-    (False, 'succeeded', False), (False, 'failed', False),
-    (True, 'succeeded', False), (True, 'failed', False),
-    (True, 'succeeded', True),
+@pytest.mark.parametrize(('lose_response', 'terminal', 'race', 'diagnostic'), [
+    (False, 'succeeded', False, ''), (False, 'failed', False, ''),
+    (True, 'succeeded', False, ''), (True, 'failed', False, ''),
+    (True, 'succeeded', True, ''),
+    (False, '', False, 'pre_request'), (True, '', False, 'transport'),
+    (False, '', False, 'http_rejection'), (False, '', False, 'missing_callback'),
 ])
-def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, terminal, race):
+def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, terminal, race, diagnostic):
     admitted = {}
     calls = []
     state = {'execution': 'running', 'lookups': 0, 'policy_requests': 0}
@@ -67,6 +69,11 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
 
         def do_GET(self):
             if self.path == '/api/settings/automation/disarm':
+                if diagnostic == 'pre_request':
+                    self.send_response(503)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
                 self.reply({'ok': True, 'state': {'disarmed': False, 'records': [{'scope': '*', 'forbidden': False}]},
                             'nodes': [{'hostId': 'server-' + h, 'status': 'confirmed'} for h in ('100', '44', '88')]})
             elif self.path == '/api/automation/launch-policy':
@@ -79,8 +86,14 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
                 assert self.headers.get('Authorization') == 'Bearer fixture-token'
                 query = parse_qs(urlsplit(self.path).query)
                 key = (query['project'][0], query['operation_id'][0])
-                assert key[0] == '/fixture/project' and key in admitted
+                assert key[0] == '/fixture/project'
                 state['lookups'] += 1
+                if diagnostic:
+                    self.send_response(404)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                assert key in admitted
                 if race and state['lookups'] <= 2:
                     lookup = state['lookups']
                     if lookup == 1:
@@ -132,6 +145,13 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
             calls.append((self.path, body))
             if self.path == '/api/automation/project-launch':
                 assert self.headers.get('Authorization') == 'Bearer fixture-token'
+                if diagnostic == 'http_rejection':
+                    body = b'{"error":"fixture-token must not be exposed"}'
+                    self.send_response(403)
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 key = (body['project'], body['operation_id'])
                 admitted.setdefault(key, 'fixture-session')
                 if lose_response:
@@ -160,6 +180,8 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
     callback = tmp_path / 'callback.json'
     callback.write_text(json.dumps({'url': f'http://127.0.0.1:{port}', 'token': 'source'}))
     callback.chmod(0o600)
+    if diagnostic == 'missing_callback':
+        callback.unlink()
     db = tmp_path / 'notice.sqlite'
     env = {**os.environ, 'NOTIFY_CENTER_DB': str(db), 'NOTIFY_CENTER_HOST': '127.0.0.1',
            'NOTIFY_CENTER_PORT': str(port), 'NOTIFY_CENTER_HEALTH_TOKEN': 'health', 'NOTIFY_MCP_TOKEN': 'mcp',
@@ -196,6 +218,39 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
             if row and row[0] == 'reconciliation_pending' and row[1]:
                 break
         launches = [body for path, body in calls if path == '/api/automation/project-launch']
+        if diagnostic:
+            expected = {'pre_request': {'stage': 'pre_request', 'error': 'owner_state_unavailable'},
+                        'transport': {'stage': 'request', 'error': 'transport_uncertain'},
+                        'http_rejection': {'stage': 'request', 'error': 'http_rejection', 'http_status': 403},
+                        'missing_callback': {'stage': 'pre_request', 'error': 'local_failure',
+                                             'component': 'callback', 'error_type': 'RuntimeError'}}
+            read = urllib.request.Request(base + '/v1/incidents/' + created['incident_id'],
+                                          headers={'Authorization': 'Bearer source'})
+            with urllib.request.urlopen(read, timeout=2) as response:
+                job = json.load(response)['diagnosis_jobs'][0]
+            assert job['status'] == 'unknown' and job['delivery_status'] == 'reconciliation_pending'
+            assert job['diagnostic'] == expected[diagnostic]
+            assert 'fixture-token' not in json.dumps(job)
+            assert len(launches) == (0 if diagnostic in ('pre_request', 'missing_callback') else 1)
+            with urllib.request.urlopen(request, timeout=2) as response:
+                assert json.load(response)['incident_id'] == created['incident_id']
+            for _ in range(120):
+                if state['lookups']:
+                    break
+                time.sleep(.1)
+            assert state['lookups'] > 0
+            time.sleep(.2)
+            with urllib.request.urlopen(read, timeout=2) as response:
+                job = json.load(response)['diagnosis_jobs'][0]
+            assert job['status'] == 'unknown' and job['delivery_status'] == 'reconciliation_pending'
+            assert job['diagnostic'] == expected[diagnostic]
+            assert 'fixture-token' not in json.dumps(job)
+            with sqlite3.connect(db) as connection:
+                stored = connection.execute('SELECT result_json FROM deliveries WHERE id=?', (created['agent_job_delivery_id'],)).fetchone()[0]
+            assert 'fixture-token' not in stored
+            assert len([body for path, body in calls if path == '/api/automation/project-launch']) == len(launches)
+            assert state['policy_requests'] == 0
+            return
         assert len(launches) == 1 and len(admitted) == 1
         record = json.loads(row[1])
         assert row[0] == 'reconciliation_pending'

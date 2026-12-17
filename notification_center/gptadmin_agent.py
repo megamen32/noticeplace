@@ -183,6 +183,28 @@ def direct_diagnosis_readback(identity: Mapping[str, Any], previous: Mapping[str
     return {**pending, 'agent_receipt': receipt}
 
 
+def direct_diagnosis_local_error(error: Exception) -> dict[str, str]:
+    """Use fixed labels only; exception messages can contain credentials."""
+    names = set()
+    trace = error.__traceback__
+    while trace is not None:
+        names.add(trace.tb_frame.f_code.co_name)
+        trace = trace.tb_next
+    components = (('_load_health_callback', 'callback'), ('_validate_profile', 'profile'),
+                  ('protected_launch_token', 'launch_credential'), ('source_launch_fields', 'source_context'))
+    component = next((label for name, label in components if name in names), 'local')
+    error_type = type(error).__name__ if type(error) in (RuntimeError, ValueError, TypeError, OSError, PermissionError, FileNotFoundError, TimeoutError) else 'OtherError'
+    return {'stage': 'pre_request', 'error': 'local_failure', 'component': component, 'error_type': error_type}
+
+
+def direct_diagnosis_transport_error(error: Exception) -> bool:
+    while error is not None:
+        if isinstance(error, (OSError, urllib.error.URLError, TimeoutError)):
+            return True
+        error = error.__cause__
+    return False
+
+
 class DirectHealthDiagnosisAdapter:
     job_id = 'health-diagnosis'
 
@@ -195,24 +217,53 @@ class DirectHealthDiagnosisAdapter:
                   'status': 'unknown', 'agent_receipt': identity}
         if progress_callback is not None:
             progress_callback(result)
-        config_path = default_profile_path()
-        profile = {'url': os.environ.get('NOTIFY_HEALTH_DIAGNOSIS_URL', 'http://127.0.0.1:18787/api/sessions/new-or-resume'),
-                   'name': 'health_diagnosis_direct', 'harness': HEALTH_EXECUTION_PROFILE['runtime'],
-                   'cwd': os.environ.get('NOTIFY_HEALTH_DIAGNOSIS_CWD', '/home/roomhacker/ServersAdministartion'),
-                   'mode': 'queue', 'instruction': 'Investigate the incident.', 'model': '',
-                   'health_launch_token': protected_launch_token(self.job_id, config_path)}
-
         def admitted(session: Mapping[str, Any]) -> None:
             result.update(status='running', agent_receipt={**identity, **session})
             if progress_callback is not None:
                 progress_callback(result)
 
+        request_state: dict[str, Any] = {}
+
+        def runner(request: urllib.request.Request, **options: Any) -> Any:
+            path = urllib.parse.urlsplit(request.full_url).path
+            admission = request.get_method() == 'POST' and (path == '/api/automation/project-launch' or path.endswith('/resume'))
+            if admission:
+                request_state['started'] = True
+            try:
+                response = urllib.request.urlopen(request, **options)
+            except urllib.error.HTTPError as error:
+                if admission:
+                    request_state['http_status'] = error.code
+                raise
+            if admission:
+                request_state['response_received'] = True
+            return response
+
         try:
-            receipt = run_profile(self.job_id, event, config_path, profile_override=profile,
+            config_path = default_profile_path()
+            profile = {'url': os.environ.get('NOTIFY_HEALTH_DIAGNOSIS_URL', 'http://127.0.0.1:18787/api/sessions/new-or-resume'),
+                       'name': 'health_diagnosis_direct', 'harness': HEALTH_EXECUTION_PROFILE['runtime'],
+                       'cwd': os.environ.get('NOTIFY_HEALTH_DIAGNOSIS_CWD', '/home/roomhacker/ServersAdministartion'),
+                       'mode': 'queue', 'instruction': 'Investigate the incident.', 'model': '',
+                       'health_launch_token': protected_launch_token(self.job_id, config_path)}
+            receipt = run_profile(self.job_id, event, config_path, runner=runner, profile_override=profile,
                                   session_callback=admitted, admission_only=True)
-        except Exception:
+        except Exception as error:
             result['status'] = 'unknown'
+            if isinstance(request_state.get('http_status'), int) and 100 <= request_state['http_status'] <= 599:
+                result['diagnostic'] = {'stage': 'request', 'error': 'http_rejection', 'http_status': request_state['http_status']}
+            elif request_state.get('started') and (not request_state.get('response_received') or direct_diagnosis_transport_error(error)):
+                result['diagnostic'] = {'stage': 'request', 'error': 'transport_uncertain'}
+            elif request_state.get('response_received'):
+                result['diagnostic'] = {'stage': 'response', 'error': 'response_or_processing_failed'}
+            else:
+                result['diagnostic'] = direct_diagnosis_local_error(error)
             return result
+        if receipt.get('admission') == 'not_attempted':
+            reason = receipt.get('reason')
+            error = {'herder_owner_state_unknown': 'owner_state_unavailable',
+                     'herder_owner_stop': 'owner_stopped'}.get(reason, 'admission_not_attempted')
+            result['diagnostic'] = {'stage': 'pre_request', 'error': error}
         return {**result, 'status': 'running' if receipt.get('status') == 'running' else 'unknown',
                 'agent_receipt': {**identity, **receipt}}
 
