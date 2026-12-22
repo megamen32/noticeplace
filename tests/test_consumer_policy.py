@@ -83,6 +83,32 @@ class ConsumerPolicyTests(unittest.TestCase):
                 self.assertEqual(expected, self.center._connection.execute(
                     "SELECT COUNT(*) FROM deliveries WHERE incident_id=?", (created["incident_id"],)).fetchone()[0])
 
+    def test_open_card_moves_from_a_private_chat_to_the_group_once(self) -> None:
+        event = self.event(dedup_key="moving-card")
+        consumer = self.center.create_consumer(
+            project="hermes", name="Moved", max_severity="critical",
+            policy=[{"kind": "telegram", "chat_id": 42}, {"kind": "phone", "delay_seconds": 600}])
+
+        def deliver(message_id: int, chat_id: str) -> dict[str, object]:
+            claim = self.center.claim_due_deliveries(now_epoch=time.time() + 30, channel_group="message")[0]
+            self.center.complete_delivery(claim["id"], "sent", claimed_at=claim["claimed_at"], attempt=claim["attempt"],
+                                          result={"chat_id": chat_id, "message_id": message_id})
+            return json.loads(claim["target_json"] or "{}")
+
+        created = self.center.create_event(consumer["intake_token"], "moving-1", event)
+        deliver(5, "42")
+        with patch.dict("os.environ", {"TELEGRAM_CALLBACK_ALLOWED_USER_IDS": "42", "TELEGRAM_CHAT_ID": "-100123"}):
+            self.assertIsNone(self.center.original_telegram_card(created["incident_id"]))
+            self.center.create_event(consumer["intake_token"], "moving-2", event)
+            self.assertNotIn("incident_card", deliver(6, "-100123"))
+            self.assertEqual({"chat_id": "-100123", "message_id": 6},
+                             self.center.original_telegram_card(created["incident_id"]))
+            self.center.create_event(consumer["intake_token"], "moving-3", event)
+            self.assertEqual({"chat_id": "-100123", "message_id": 6}, deliver(6, "-100123")["incident_card"])
+        with patch.dict("os.environ", {"TELEGRAM_CALLBACK_ALLOWED_USER_IDS": "42", "TELEGRAM_CHAT_ID": "42"}):
+            self.assertEqual({"chat_id": "42", "message_id": 5},
+                             self.center.original_telegram_card(created["incident_id"]))
+
     def test_saved_private_chat_policy_stays_quiet_for_critical_incidents(self) -> None:
         consumer = self.center.create_consumer(
             project="hermes", name="Saved earlier", max_severity="critical",
