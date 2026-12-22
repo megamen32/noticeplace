@@ -2788,7 +2788,8 @@ class NotificationCenter:
                 delivery_id = schedule_test(self, incident_id, consumer_id, now)
             else:
                 delivery_id = None if notifications_muted or review_quiet or owner_quiet else self._schedule_consumer_policy(incident_id, consumer_id, now)
-            if existing is not None and not notifications_muted and not review_quiet and not owner_quiet and self.original_telegram_card(incident_id) is not None:
+            if (existing is not None and not notifications_muted and not review_quiet and not owner_quiet
+                    and self.original_telegram_card(incident_id, include_private=True) is not None):
                 self.queue_incident_card_refresh(incident_id, now)
             if notifications_muted:
                 self._audit(incident_id, "notification_suppressed", "policy", {"reason": "operator_mute", "dedup_key": dedup_key})
@@ -4433,8 +4434,14 @@ class NotificationCenter:
             ).fetchone()
         return json.loads(row["target_json"])["ai_card"] if row else None
 
-    def original_telegram_card(self, incident_id: str) -> dict[str, Any] | None:
-        """Use the first confirmed send from any stage, never uncertain routing."""
+    def original_telegram_card(self, incident_id: str, include_private: bool = False) -> dict[str, Any] | None:
+        """Use the first confirmed send from any stage, never uncertain routing.
+
+        A card left in an operator's private chat is not continued once the
+        default chat is a group: the next update opens a new card in the group.
+        """
+        default_chat = os.environ.get("TELEGRAM_CHAT_ID", "")
+        skip_private = not include_private and bool(default_chat) and not self._is_operator_private_chat(default_chat)
         with self._lock:
             owner_id = self.telegram_card_owner(incident_id)
             rows = self._connection.execute(
@@ -4448,6 +4455,8 @@ class NotificationCenter:
                 message_id = receipt.get("message_id")
                 chat_id = str(receipt.get("chat_id") or "")
                 if type(message_id) is int and message_id > 0 and re.fullmatch(r"-?[0-9]+", chat_id):
+                    if skip_private and self._is_operator_private_chat(chat_id):
+                        continue
                     if receipt.get('card_deleted'):
                         card = None
                     elif card is None:
