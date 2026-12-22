@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import secrets
+import socket
 import time
 import urllib.error
 from threading import BoundedSemaphore
@@ -355,7 +356,11 @@ def telegram_routes_with_auto_topics(token: str, chat_id: str, routes: dict[str,
 def telegram_delivery_destination(default_chat_id: str, severity_routes: dict[str, dict[str, Any]], payload: dict[str, Any], active_modes: set[str] | None = None) -> dict[str, str]:
     """Use an operator-owned consumer target when the durable delivery has one."""
     target = payload.get("target")
-    if isinstance(target, dict) and target.get("chat_id") is not None:
+    private = NotificationCenter._is_operator_private_chat
+    pinned = isinstance(target, dict) and target.get("chat_id") is not None
+    # A policy saved with an operator's own chat uses the common group.
+    moved = pinned and private(target["chat_id"]) and bool(default_chat_id) and not private(default_chat_id)
+    if pinned and not moved:
         destination = {"chat_id": str(target["chat_id"])}
         if target.get("topic_id") is not None:
             destination["message_thread_id"] = str(target["topic_id"])
@@ -369,7 +374,25 @@ def telegram_delivery_destination(default_chat_id: str, severity_routes: dict[st
         # Owner order 2026-12-22: a critical or emergency health alert without
         # a question goes to the same alert topic as every other source.
         mode = "notify"
-    return telegram_destination(default_chat_id, severity_routes, payload["incident"], active_modes, mode=mode)
+    destination = telegram_destination(default_chat_id, severity_routes, payload["incident"], active_modes, mode=mode)
+    return destination or ({"chat_id": default_chat_id} if moved else {})
+
+
+# About an hour of repeats while Telegram cannot be reached.
+TELEGRAM_CONNECT_ATTEMPTS = 15
+
+
+class TelegramNotSent(RuntimeError):
+    """The connection failed before the request left, so a repeat makes no duplicate."""
+
+
+def _failed_before_sending(error: urllib.error.URLError) -> bool:
+    """Tell a failed connect or TLS handshake from a lost answer.
+
+    urllib wraps only errors of the connect and send stage into URLError. A
+    timeout while waiting for the answer stays a plain TimeoutError.
+    """
+    return isinstance(error.reason, (TimeoutError, ConnectionRefusedError, socket.gaierror))
 
 
 class TelegramModeInactive(RuntimeError):
@@ -567,6 +590,10 @@ class TelegramSender:
                 raise
             result = {"ok": True, "result": {"message_id": int(request_data["message_id"]),
                                             "chat": {"id": destination["chat_id"]}}}
+        except urllib.error.URLError as error:
+            if _failed_before_sending(error):
+                raise TelegramNotSent(f"Telegram was not reached: {error.reason}") from error
+            raise
         message = result.get("result") if isinstance(result, dict) else None
         if not isinstance(result, dict) or result.get("ok") is not True or not isinstance(message, dict):
             raise RuntimeError("Telegram returned an invalid sendMessage response")
@@ -1508,6 +1535,14 @@ class DeliveryWorker:
                 except TelegramModeInactive as error:
                     self._center.complete_delivery(
                         delivery["id"], "cancelled", str(error),
+                        claimed_at=delivery.get("claimed_at"), attempt=delivery.get("attempt"),
+                    )
+                    return
+                except TelegramNotSent as error:
+                    attempt = int(delivery.get("attempt") or 1)
+                    self._center.complete_delivery(
+                        delivery["id"], "retry" if attempt < TELEGRAM_CONNECT_ATTEMPTS else "failed", str(error),
+                        retry_after_seconds=min(30 * attempt, 300),
                         claimed_at=delivery.get("claimed_at"), attempt=delivery.get("attempt"),
                     )
                     return

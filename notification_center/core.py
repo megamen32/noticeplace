@@ -2795,7 +2795,8 @@ class NotificationCenter:
                 delivery_id = schedule_test(self, incident_id, consumer_id, now)
             else:
                 delivery_id = None if notifications_muted or review_quiet or owner_quiet else self._schedule_consumer_policy(incident_id, consumer_id, now)
-            if existing is not None and not notifications_muted and not review_quiet and not owner_quiet and self.original_telegram_card(incident_id) is not None:
+            if (existing is not None and not notifications_muted and not review_quiet and not owner_quiet
+                    and self.original_telegram_card(incident_id, include_private=True) is not None):
                 self.queue_incident_card_refresh(incident_id, now)
             if notifications_muted:
                 self._audit(incident_id, "notification_suppressed", "policy", {"reason": "operator_mute", "dedup_key": dedup_key})
@@ -3280,6 +3281,12 @@ class NotificationCenter:
         return (incident is not None and incident['kind'] == 'incident' and incident['severity'] == 'critical'
                 and not self._pending_operator_question(incident_id))
 
+    def _opens_group_card(self, incident_id: str, target: Mapping[str, Any] | None) -> bool:
+        """Tell whether a refresh opens the one group card of an alert left in a private chat."""
+        return (bool((target or {}).get('card_refresh')) and not (target or {}).get('incident_card')
+                and self.original_telegram_card(incident_id) is None
+                and self.original_telegram_card(incident_id, include_private=True) is not None)
+
     def _quiet_delivery_reason(self, incident_id: str, channel: str, target: Mapping[str, Any] | None) -> str | None:
         # Apply the same contract to every transport and to pre-upgrade queues.
         # Agent work is internal; ordinary business notifications keep their policy.
@@ -3302,8 +3309,9 @@ class NotificationCenter:
         if (incident['kind'] == 'incident' and incident['severity'] == 'critical'
                 and (channel in {'telegram.main', 'telegram.message'}
                      or channel.startswith('telegram.consumer:'))
-                and not any((target or {}).get(key) for key in
-                            ('health_session', 'health_outcome', 'incident_card'))
+                and (not any((target or {}).get(key) for key in
+                             ('health_session', 'health_outcome', 'incident_card'))
+                     or self._opens_group_card(incident_id, target))
                 # A policy saved before that order may still name a private chat.
                 and not self._is_operator_private_chat((target or {}).get('chat_id'))):
             # Owner order 2026-12-22: a critical incident is posted to the
@@ -4453,10 +4461,23 @@ class NotificationCenter:
                 "AND json_type(target_json, '$.ai_card')='object' ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 (incident_id, f"gptadmin.agent:{HEALTH_DIAGNOSIS_AGENT_JOB}"),
             ).fetchone()
-        return json.loads(row["target_json"])["ai_card"] if row else None
+        card = json.loads(row["target_json"])["ai_card"] if row else None
+        if card and self._skips_private_cards() and self._is_operator_private_chat(card.get("chat_id")):
+            return None
+        return card
 
-    def original_telegram_card(self, incident_id: str) -> dict[str, Any] | None:
-        """Use the first confirmed send from any stage, never uncertain routing."""
+    def _skips_private_cards(self) -> bool:
+        """Cards left in a private chat are abandoned once the default chat is a group."""
+        default_chat = os.environ.get("TELEGRAM_CHAT_ID", "")
+        return bool(default_chat) and not self._is_operator_private_chat(default_chat)
+
+    def original_telegram_card(self, incident_id: str, include_private: bool = False) -> dict[str, Any] | None:
+        """Use the first confirmed send from any stage, never uncertain routing.
+
+        A card left in an operator's private chat is not continued once the
+        default chat is a group: the next update opens a new card in the group.
+        """
+        skip_private = not include_private and self._skips_private_cards()
         with self._lock:
             owner_id = self.telegram_card_owner(incident_id)
             rows = self._connection.execute(
@@ -4470,6 +4491,8 @@ class NotificationCenter:
                 message_id = receipt.get("message_id")
                 chat_id = str(receipt.get("chat_id") or "")
                 if type(message_id) is int and message_id > 0 and re.fullmatch(r"-?[0-9]+", chat_id):
+                    if skip_private and self._is_operator_private_chat(chat_id):
+                        continue
                     if receipt.get('card_deleted'):
                         card = None
                     elif card is None:
