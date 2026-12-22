@@ -3273,6 +3273,13 @@ class NotificationCenter:
         return (bool(card) and isinstance(supplied, Mapping)
                 and all(str(supplied.get(key)) == str(card.get(key)) for key in ('chat_id', 'message_id')))
 
+    def _is_single_message_incident(self, incident_id: str) -> bool:
+        """A critical incident is one message, not a reminder, unless it asks a question."""
+        incident = self._connection.execute(
+            'SELECT kind,severity FROM incidents WHERE id=?', (incident_id,)).fetchone()
+        return (incident is not None and incident['kind'] == 'incident' and incident['severity'] == 'critical'
+                and not self._pending_operator_question(incident_id))
+
     def _quiet_delivery_reason(self, incident_id: str, channel: str, target: Mapping[str, Any] | None) -> str | None:
         # Apply the same contract to every transport and to pre-upgrade queues.
         # Agent work is internal; ordinary business notifications keep their policy.
@@ -3511,9 +3518,7 @@ class NotificationCenter:
             incident = self.get_incident(incident_id)
             if incident is None or incident["state"] not in DELIVERABLE_STATES:
                 return None
-            if (incident["kind"] == "incident" and incident["severity"] == "critical"
-                    and not self._pending_operator_question(incident_id)):
-                # A critical incident is one message, not a ten-minute reminder.
+            if self._is_single_message_incident(incident_id):
                 return None
             return self._schedule_delivery(incident_id, "telegram.main", f"repeat:{sequence}", due_epoch)
 
@@ -3972,7 +3977,8 @@ class NotificationCenter:
                     is_health = str(row["event_type"] or "").startswith("health.")
                     if step is not None and repeat_number < int(step["max_repeats"]):
                         next_channel = f"{step['platform']}.{step['action']}"
-                        if is_health and next_channel.startswith("telegram."):
+                        if next_channel.startswith("telegram.") and (
+                                is_health or self._is_single_message_incident(str(row["incident_id"]))):
                             self._schedule_next_policy_successor(row, now, is_health)
                         else:
                             self._schedule_delivery(

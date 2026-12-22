@@ -69,6 +69,20 @@ class ConsumerPolicyTests(unittest.TestCase):
             self.assertIsNone(self.center.schedule_escalation_if_active(created["incident_id"], channel, 0))
         self.assertIsNone(self.center.schedule_incident_call_chain_if_active(created["incident_id"], 0))
 
+    def test_critical_incident_ignores_message_repeats_of_a_generic_policy(self) -> None:
+        for kind, expected in (("incident", 1), ("notification", 2)):
+            with self.subTest(kind=kind):
+                consumer = self.center.create_consumer(
+                    project="hermes", name="Generic " + kind, max_severity="critical",
+                    policy=[{"id": "tg", "platform": "telegram", "action": "message", "target": {"chat_id": -100123},
+                             "retry_interval_seconds": 60, "max_repeats": 2}])
+                created = self.center.create_event(consumer["intake_token"], "generic-" + kind, self.event(
+                    kind=kind, severity="critical", event_type="monitor.failure", dedup_key="generic:" + kind))
+                claim = self.center.claim_due_deliveries(channel_group="message")[0]
+                self.center.complete_delivery(claim["id"], "sent", claimed_at=claim["claimed_at"], attempt=claim["attempt"])
+                self.assertEqual(expected, self.center._connection.execute(
+                    "SELECT COUNT(*) FROM deliveries WHERE incident_id=?", (created["incident_id"],)).fetchone()[0])
+
     def test_saved_private_chat_policy_stays_quiet_for_critical_incidents(self) -> None:
         consumer = self.center.create_consumer(
             project="hermes", name="Saved earlier", max_severity="critical",

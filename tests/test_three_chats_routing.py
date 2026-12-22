@@ -62,7 +62,10 @@ class HealthAlertDestinationTests(unittest.TestCase):
         for severity in ("critical", "emergency"):
             self.assertEqual({"chat_id": "-1001", "message_thread_id": "7"}, destination(severity))
             self.assertEqual({"chat_id": "-1003"}, destination(severity, health_plans=[{"id": "repair"}]))
+            self.assertEqual({"chat_id": "-1003"}, destination(severity, human_questions=[{"request_id": "member"}]))
         self.assertEqual({"chat_id": "-1003"}, destination("important"))
+        routes["notify"]["enabled"] = False
+        self.assertEqual({"chat_id": "-1003"}, destination("critical"))
 
 
 class SourceSeverityOverrideTests(unittest.TestCase):
