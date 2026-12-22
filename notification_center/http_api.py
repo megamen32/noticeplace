@@ -360,8 +360,10 @@ def telegram_delivery_destination(default_chat_id: str, severity_routes: dict[st
             destination["message_thread_id"] = str(target["topic_id"])
         return destination
     mode = telegram_mode_for_payload(payload)
-    if (mode == "decisions" and telegram_mode_for_payload({**payload, "incident": {**payload["incident"], "event_type": ""}}) == "notify"
-            and str(severity_routes.get("notify", {}).get("chat_id") or "").strip()
+    alerts = severity_routes.get("notify", {})
+    if (mode == "decisions" and not payload.get("human_questions")
+            and telegram_mode_for_payload({**payload, "incident": {**payload["incident"], "event_type": ""}}) == "notify"
+            and str(alerts.get("chat_id") or "").strip() and alerts.get("enabled") is not False
             and (active_modes is None or "notify" in active_modes)):
         # Owner order 2026-12-22: a critical or emergency health alert without
         # a question goes to the same alert topic as every other source.
