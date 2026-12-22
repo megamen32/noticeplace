@@ -263,8 +263,10 @@ class HealthWorkflowTests(unittest.TestCase):
         self.assertTrue(repeated["deduplicated"])
         self.assertNotEqual(first["incident_id"], second["incident_id"])
         self.assertFalse(second["deduplicated"])
-        self.assertIsNone(first["initial_delivery_id"])
-        self.assertIsNone(second["initial_delivery_id"])
+        # Each critical episode is posted once; its repeat adds nothing.
+        self.assertEqual(first["initial_delivery_id"], repeated["initial_delivery_id"])
+        self.assertIsNotNone(second["initial_delivery_id"])
+        self.assertNotEqual(first["initial_delivery_id"], second["initial_delivery_id"])
         from notification_center.incident_card import render
         card, _ = render({"incident": self.center.get_incident(second["incident_id"])})
         self.assertIn("Hermes", card)
@@ -427,7 +429,7 @@ class HealthWorkflowTests(unittest.TestCase):
             incident["id"], "diagnosis-started", "", "claude", "session-real",
             "https://agent.bezrabotnyi.com", stage="health-diagnosis",
         )
-        due = self.center.claim_due_deliveries(channel_group="message")
+        due = [d for d in self.center.claim_due_deliveries(channel_group="message") if d["incident_id"] == incident["id"]]
         self.assertEqual([recorded["session_delivery_id"]], [d["id"] for d in due])
         self.center.complete_delivery(due[0]["id"], "sent", claimed_at=due[0]["claimed_at"], attempt=due[0]["attempt"])
         row = self.center._connection.execute("SELECT status FROM deliveries WHERE id=?", (due[0]["id"],)).fetchone()
@@ -444,7 +446,8 @@ class HealthWorkflowTests(unittest.TestCase):
         second = self.center.record_health_agent_session(incident["id"], "session-survive",
             "repair", "zcode", "session-live", "https://agent.bezrabotnyi.com")
         self.assertEqual(first["session_delivery_id"], second["session_delivery_id"])
-        self.assertEqual([first["session_delivery_id"]], [d["id"] for d in self.center.claim_due_deliveries(channel_group="message")])
+        self.assertEqual([first["session_delivery_id"]], [d["id"] for d in self.center.claim_due_deliveries(channel_group="message")
+                                                          if d["incident_id"] == incident["id"]])
 
     def test_link_accepts_other_herder_harnesses_and_rejects_unselected_repairs(self) -> None:
         for harness in ("claude", "qoder", "fast-agent", "chatgpt"):

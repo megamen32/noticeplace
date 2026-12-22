@@ -23,7 +23,7 @@ from notification_center.source_gate import source_launch_fields
 TOKENS = {'isolated-source': {'project': 'quiet-repeat-fixture',
     'max_severity': 'critical', 'agent_jobs': ['health-diagnosis']}}
 EVENT = dict(schema='notify.event.v1', kind='incident', project='quiet-repeat-fixture',
-    recipient='isolated-no-human', severity='critical', title='Изолированная проверка',
+    recipient='isolated-no-human', severity='important', title='Изолированная проверка',
     body='Один источник и один эпизод без внешних действий', dedup_key='one-problem',
     event_type='health.degraded', source_id='isolated-probe', host_id='isolated-host',
     signal_type='http', correlation_id='isolated-episode')

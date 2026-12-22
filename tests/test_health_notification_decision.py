@@ -164,7 +164,7 @@ class HealthNotificationDecisionTests(unittest.TestCase):
             'event_type': 'health.phase_changed', 'next_severity': 'critical'})
         self.assertEqual([], self.queued_messages(created['incident_id']))
         critical = self.create('critical')
-        self.assertIsNone(critical['initial_delivery_id'])
+        self.assertIsNotNone(critical['initial_delivery_id'])
         self.assertIsNotNone(critical['agent_job_delivery_id'])
         self.assertEqual('open', self.center.get_incident(critical['incident_id'])['state'])
 
@@ -198,18 +198,18 @@ class HealthNotificationDecisionTests(unittest.TestCase):
             else:
                 self.assertNotIn('notify_user', receipt)
 
-    def test_only_emergency_bypasses_quiet_ai_decision(self):
-        for severity in ('critical', 'emergency'):
+    def test_only_critical_and_emergency_bypass_quiet_ai_decision(self):
+        for severity in ('important', 'critical', 'emergency'):
             with self.subTest(severity=severity):
                 created = self.create(severity)
                 self.assertIsNotNone(created['agent_job_delivery_id'])
-                if severity == 'emergency':
+                if severity != 'important':
                     self.assertIsNotNone(created['initial_delivery_id'])
                 else:
                     self.assertIsNone(created['initial_delivery_id'])
                 self.result(created, False)
                 messages = self.queued_messages(created['incident_id'])
-                if severity == 'emergency':
+                if severity != 'important':
                     self.assertIn(created['initial_delivery_id'], [row['id'] for row in messages])
                 else:
                     self.assertEqual([], messages)
