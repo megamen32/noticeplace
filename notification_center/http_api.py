@@ -360,7 +360,14 @@ def telegram_delivery_destination(default_chat_id: str, severity_routes: dict[st
         if target.get("topic_id") is not None:
             destination["message_thread_id"] = str(target["topic_id"])
         return destination
-    return telegram_destination(default_chat_id, severity_routes, payload["incident"], active_modes, mode=telegram_mode_for_payload(payload))
+    mode = telegram_mode_for_payload(payload)
+    if (mode == "decisions" and telegram_mode_for_payload({**payload, "incident": {**payload["incident"], "event_type": ""}}) == "notify"
+            and str(severity_routes.get("notify", {}).get("chat_id") or "").strip()
+            and (active_modes is None or "notify" in active_modes)):
+        # Owner order 2026-12-22: a critical or emergency health alert without
+        # a question goes to the same alert topic as every other source.
+        mode = "notify"
+    return telegram_destination(default_chat_id, severity_routes, payload["incident"], active_modes, mode=mode)
 
 
 class TelegramModeInactive(RuntimeError):

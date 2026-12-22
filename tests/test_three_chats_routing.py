@@ -19,6 +19,7 @@ from notification_center.core import NotificationCenter
 from notification_center.http_api import (
     DeliveryWorker,
     TelegramSender,
+    telegram_delivery_destination,
     telegram_destination,
     telegram_mode,
     telegram_mode_for_payload,
@@ -50,6 +51,18 @@ class RoutingModeTests(unittest.TestCase):
         routes = {"notify": {"chat_id": "-1002"}}
         self.assertEqual({}, telegram_destination("-1001", routes, {"severity": "notice"}, {"decisions", "notify"}))
         self.assertEqual({"chat_id": "-1002"}, telegram_destination("-1001", routes, {"severity": "critical"}, {"decisions", "notify"}))
+
+
+class HealthAlertDestinationTests(unittest.TestCase):
+    def test_critical_health_alert_joins_the_alert_topic_and_a_question_does_not(self) -> None:
+        routes = {"decisions": {"chat_id": "-1003"}, "notify": {"chat_id": "-1001", "message_thread_id": 7}}
+        def destination(severity, **extra):
+            incident = {"project": "fleet-health", "severity": severity, "event_type": "health.degraded"}
+            return telegram_delivery_destination("-1", routes, {"incident": incident, **extra}, {"decisions", "notify"})
+        for severity in ("critical", "emergency"):
+            self.assertEqual({"chat_id": "-1001", "message_thread_id": "7"}, destination(severity))
+            self.assertEqual({"chat_id": "-1003"}, destination(severity, health_plans=[{"id": "repair"}]))
+        self.assertEqual({"chat_id": "-1003"}, destination("important"))
 
 
 class SourceSeverityOverrideTests(unittest.TestCase):

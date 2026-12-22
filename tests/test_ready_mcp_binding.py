@@ -446,7 +446,7 @@ class ReadyBindingTests(unittest.TestCase):
         import urllib.parse
         import urllib.request
         from notification_center.telegram_interactions import TelegramActionCodec
-        event={'schema':'notify.event.v1','project':'hermes','recipient':'me','kind':'incident','severity':'critical',
+        event={'schema':'notify.event.v1','project':'hermes','recipient':'me','kind':'incident','severity':'important',
             'title':'Сервис не отвечает','body':'Проверяем причину','dedup_key':'site','event_type':'health.degraded',
             'source_id':'host:site','host_id':'100','signal_type':'https','correlation_id':'site-episode'}
         incident=self.center.create_event('p','incident-create',event)
@@ -528,7 +528,7 @@ class ReadyBindingTests(unittest.TestCase):
     def test_unknown_incident_create_queues_bound_question_without_extra_card(self) -> None:
         """Focused integration: no replay of an unknown original create (<2s/5s)."""
         created=self.center.create_event('p','unknown-create',{'schema':'notify.event.v1','project':'hermes','recipient':'me',
-            'kind':'incident','severity':'critical','title':'Проверка сервиса','dedup_key':'unknown','event_type':'health.degraded',
+            'kind':'incident','severity':'important','title':'Проверка сервиса','dedup_key':'unknown','event_type':'health.degraded',
             'source_id':'site','host_id':'100','signal_type':'https','correlation_id':'unknown-episode'})
         self._historical_incident_card(created, status='uncertain')
         self.center.record_health_agent_session(created['incident_id'],'native','','opencode','ses_executor_1',
@@ -544,7 +544,7 @@ class ReadyBindingTests(unittest.TestCase):
 
         Detects resurrection of a native session by an unanswered stale card.
         """
-        event={'schema':'notify.event.v1','project':'hermes','recipient':'me','kind':'incident','severity':'critical',
+        event={'schema':'notify.event.v1','project':'hermes','recipient':'me','kind':'incident','severity':'important',
             'title':'Сервис проверяется','dedup_key':'late','event_type':'health.degraded','source_id':'site','host_id':'100',
             'signal_type':'https','correlation_id':'late-episode','choice_request_id':self.request_id,
             'choices':[{'choice_id':'repair','label':'Починить'},{'choice_id':'observe','label':'Наблюдать'}]}
@@ -591,7 +591,7 @@ class ReadyBindingTests(unittest.TestCase):
         import urllib.parse
         import urllib.request
         from notification_center.telegram_interactions import TelegramActionCodec
-        event={'schema':'notify.event.v1','project':'hermes','recipient':'me','kind':'incident','severity':'critical',
+        event={'schema':'notify.event.v1','project':'hermes','recipient':'me','kind':'incident','severity':'important',
             'title':'Проверка важного сервиса','dedup_key':'legacy','event_type':'health.degraded','source_id':'site','host_id':'100',
             'signal_type':'https','correlation_id':'legacy-episode'}
         created=self.center.create_event('p','legacy-create',event)

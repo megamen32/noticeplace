@@ -347,7 +347,7 @@ class TelegramInteractionTests(unittest.TestCase):
         self.assertFalse(any(method == "sendMessage" for method, _ in calls), "incident replies stay on the original card")
 
     def test_mute_button_suppresses_same_scope_and_old_card_restores_it(self) -> None:
-        self.assertIsNone(self.created["initial_delivery_id"])
+        self.assertIsNotNone(self.created["initial_delivery_id"])
         self._assert_mute_roundtrip("critical")
 
     def test_emergency_mute_restores_delivery_from_old_card(self) -> None:
@@ -392,11 +392,8 @@ class TelegramInteractionTests(unittest.TestCase):
             "SELECT status FROM deliveries WHERE incident_id = ? AND delivery_key LIKE ?",
             (self.created["incident_id"], "%:notifications-restored:%"),
         ).fetchone()
-        if severity == "emergency":
-            self.assertIsNotNone(restored_now)
-            self.assertEqual("queued", restored_now["status"])
-        else:
-            self.assertIsNone(restored_now, "unmuting a quiet incident must not queue a notification")
+        self.assertIsNotNone(restored_now)
+        self.assertEqual("queued", restored_now["status"])
         payload = self.center.incident_card_payload(self.created["incident_id"])
         self.assertFalse(payload["incident"]["notifications_muted"])
         self.assertEqual(self.created["incident_id"], payload["incident"]["id"])
@@ -409,15 +406,7 @@ class TelegramInteractionTests(unittest.TestCase):
         })
         self.assertFalse(restored["notifications_muted"])
         self.assertNotEqual(self.created["incident_id"], restored["incident_id"])
-        if severity == "emergency":
-            self.assertIsNotNone(restored["initial_delivery_id"])
-        else:
-            self.assertIsNone(restored["initial_delivery_id"])
-            queued = self.center._connection.execute(
-                "SELECT COUNT(*) FROM deliveries WHERE incident_id IN (?, ?) AND channel LIKE 'telegram.%'",
-                (self.created["incident_id"], restored["incident_id"]),
-            ).fetchone()[0]
-            self.assertEqual(0, queued)
+        self.assertIsNotNone(restored["initial_delivery_id"])
         self.assertFalse(any(method == "sendMessage" for method, _ in calls))
 
     def test_allowed_regular_message_is_forwarded_to_universal_inbox_once(self) -> None:

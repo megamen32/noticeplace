@@ -8,6 +8,7 @@ import time
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from notification_center.core import NotificationCenter, ValidationError
@@ -42,6 +43,43 @@ class ConsumerPolicyTests(unittest.TestCase):
         event.update(overrides)
         return event
 
+    def _policy_incident(self, severity: str) -> dict[str, object]:
+        consumer = self.center.create_consumer(
+            project="hermes", name="Critical detection", max_severity="critical",
+            policy=[
+                {"kind": "telegram", "chat_id": -100123, "topic_id": 7},
+                {"kind": "matrix", "delay_seconds": 120},
+                {"kind": "phone", "delay_seconds": 600},
+            ],
+        )
+        return self.center.create_event(consumer["intake_token"], "policy-" + severity, self.event(
+            kind="incident", severity=severity, event_type="monitor.failure",
+            title="Disk is almost full", dedup_key="disk:" + severity))
+
+    def test_critical_incident_is_one_group_message_without_calls(self) -> None:
+        created = self._policy_incident("critical")
+        rows = self.center._connection.execute(
+            "SELECT id, channel, target_json FROM deliveries WHERE incident_id=?", (created["incident_id"],)).fetchall()
+        self.assertEqual([created["initial_delivery_id"]], [row["id"] for row in rows])
+        self.assertTrue(rows[0]["channel"].startswith("telegram."))
+        self.assertEqual({"chat_id": -100123, "topic_id": 7},
+                         {key: json.loads(rows[0]["target_json"])[key] for key in ("chat_id", "topic_id")})
+        self.assertIsNone(self.center.schedule_telegram_repeat_if_active(created["incident_id"], 1, 0))
+        for channel in ("matrix.call", "telegram.call", "android.phone.call", "matrix.message"):
+            self.assertIsNone(self.center.schedule_escalation_if_active(created["incident_id"], channel, 0))
+        self.assertIsNone(self.center.schedule_incident_call_chain_if_active(created["incident_id"], 0))
+
+    def test_operator_private_chat_is_not_an_alert_recipient(self) -> None:
+        generic = [{"id": "tg", "platform": "telegram", "action": "message", "target": {"chat_id": 42},
+                    "retry_interval_seconds": 60, "max_repeats": 1}]
+        legacy = [{"kind": "telegram", "chat_id": 42}, {"kind": "phone", "delay_seconds": 600}]
+        with patch.dict("os.environ", {"TELEGRAM_CALLBACK_ALLOWED_USER_IDS": "telegram:42, 73"}):
+            for policy in (generic, legacy):
+                with self.assertRaisesRegex(ValidationError, "private chat"):
+                    self.center.create_consumer(project="hermes", name="Private", policy=policy)
+            generic[0]["target"] = {"chat_id": -100123, "topic_id": 7}
+            self.assertTrue(self.center.create_consumer(project="hermes", name="Group", policy=generic)["id"])
+
     def test_quiet_incident_keeps_legacy_policy_event_without_deliveries(self) -> None:
         consumer = self.center.create_consumer(
             project="hermes", name="Internal detection",
@@ -51,13 +89,13 @@ class ConsumerPolicyTests(unittest.TestCase):
                 {"kind": "phone", "delay_seconds": 600},
             ],
         )
-        event = self.event(kind="incident", severity="critical", event_type="monitor.failure",
+        event = self.event(kind="incident", severity="important", event_type="monitor.failure",
                            title="Gateway unavailable", dedup_key="gateway:quiet")
         created = self.center.create_event(consumer["intake_token"], "quiet-policy", event)
         self.assertIsNone(created["initial_delivery_id"])
         self.assertIsNone(created["agent_job_delivery_id"])
         incident = self.center.get_incident(created["incident_id"])
-        self.assertEqual(("incident", "critical", "open"),
+        self.assertEqual(("incident", "important", "open"),
                          (incident["kind"], incident["severity"], incident["state"]))
         self.assertEqual(consumer["id"], incident["consumer_id"])
         denied = self.center._connection.execute(

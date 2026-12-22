@@ -2360,6 +2360,17 @@ class NotificationCenter:
             return self._human_request_result(current)
 
     @staticmethod
+    def _reject_operator_private_chat(chat_id: Any) -> None:
+        """Keep alerts in the operators' group, never in an operator's own chat.
+
+        A private Telegram chat has the id of its user, so the ids that may
+        press the buttons are exactly the private chats to refuse.
+        """
+        operators = re.split(r"[,;\s]+", os.environ.get("TELEGRAM_CALLBACK_ALLOWED_USER_IDS", ""))
+        if str(chat_id) in {value.removeprefix("telegram:") for value in operators if value}:
+            raise ValidationError("telegram messages must go to a group chat, not to an operator's private chat")
+
+    @staticmethod
     def _validate_consumer_policy(policy: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
         """Validate generic linked steps, while accepting the legacy policy shape."""
         if not isinstance(policy, list):
@@ -2391,6 +2402,8 @@ class NotificationCenter:
                 target = raw_stage.get("target", {})
                 if not isinstance(target, Mapping):
                     raise ValidationError("consumer step target must be an object")
+                if (platform, action) == ("telegram", "message"):
+                    NotificationCenter._reject_operator_private_chat(target.get("chat_id"))
                 interval = raw_stage.get("retry_interval_seconds")
                 if isinstance(interval, bool) or not isinstance(interval, (int, float)) or interval <= 0:
                     raise ValidationError("consumer step requires positive retry_interval_seconds")
@@ -2462,6 +2475,7 @@ class NotificationCenter:
                 chat_id = raw_stage.get("chat_id")
                 if isinstance(chat_id, bool) or not isinstance(chat_id, int):
                     raise ValidationError("telegram stage requires integer chat_id")
+                NotificationCenter._reject_operator_private_chat(chat_id)
                 topic_id = raw_stage.get("topic_id")
                 if topic_id is not None and (isinstance(topic_id, bool) or not isinstance(topic_id, int)):
                     raise ValidationError("telegram topic_id must be an integer")
@@ -3273,6 +3287,15 @@ class NotificationCenter:
             return None
         if self._resolved_card_update_allowed(incident_id, channel, target):
             return None
+        if (incident['kind'] == 'incident' and incident['severity'] == 'critical'
+                and (channel in {'telegram.main', 'telegram.message'}
+                     or channel.startswith('telegram.consumer:'))
+                and not any((target or {}).get(key) for key in
+                            ('health_session', 'health_outcome', 'incident_card'))):
+            # Owner order 2026-12-22: a critical incident is posted to the
+            # Telegram group once. Its later progress, calls and every other
+            # channel stay quiet.
+            return None
         return 'quiet_incident_work'
 
     def _delivery_denial_reason(self, incident_id: str, channel: str, target: Mapping[str, Any] | None) -> str | None:
@@ -3480,6 +3503,10 @@ class NotificationCenter:
         with self._lock, self._connection:
             incident = self.get_incident(incident_id)
             if incident is None or incident["state"] not in DELIVERABLE_STATES:
+                return None
+            if (incident["kind"] == "incident" and incident["severity"] == "critical"
+                    and not self._pending_operator_question(incident_id)):
+                # A critical incident is one message, not a ten-minute reminder.
                 return None
             return self._schedule_delivery(incident_id, "telegram.main", f"repeat:{sequence}", due_epoch)
 

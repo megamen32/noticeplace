@@ -71,9 +71,8 @@ class GptAdminAgentJobTests(unittest.TestCase):
         due = self.center.claim_due_deliveries(now_epoch=10**12)
 
         self.assertTrue(created["agent_job_delivery_id"])
-        self.assertEqual(["gptadmin.agent:repair_100"], sorted(item["channel"] for item in due))
-        self.assertFalse(any(item["channel"].startswith("telegram.") for item in due))
-        self.assertIsNone(created["initial_delivery_id"])
+        self.assertEqual(["gptadmin.agent:repair_100", "telegram.main"], sorted(item["channel"] for item in due))
+        self.assertIsNotNone(created["initial_delivery_id"])
 
         repeated = self.center.create_event("allowed", "disk-event-1", self.event)
         self.assertTrue(repeated["idempotent"])
@@ -161,8 +160,9 @@ class GptAdminAgentJobTests(unittest.TestCase):
         self.assertIsNone(important["initial_delivery_id"])
         self.assertIsNone(incomplete["agent_job_delivery_id"])
         due = center.claim_due_deliveries(now_epoch=10**12)
-        self.assertEqual(["gptadmin.agent:health-diagnosis"], [item["channel"] for item in due])
-        self.assertFalse(any(item["channel"].startswith("telegram.") for item in due))
+        self.assertEqual(["gptadmin.agent:health-diagnosis", "telegram.main"], sorted(item["channel"] for item in due))
+        self.assertEqual([incomplete["initial_delivery_id"]],
+                         [item["id"] for item in due if item["channel"] == "telegram.main"])
 
     def test_crash_reopen_reclaims_same_delivery_key_and_same_hub_job(self) -> None:
         created = self.center.create_event("allowed", "crash-disk-event", self.event)
@@ -713,7 +713,8 @@ class GptAdminAgentJobTests(unittest.TestCase):
             (f"{created['incident_id']}:telegram.main:health.remediation_degraded:repair:progress-degraded",),
         ).fetchone()
         self.assertIsNone(outcome_delivery)
-        self.assertFalse(center.claim_due_deliveries(now_epoch=10**12, channel_group="message"))
+        self.assertEqual([created["initial_delivery_id"]],
+                         [item["id"] for item in center.claim_due_deliveries(now_epoch=10**12, channel_group="message")])
 
     def test_completed_observation_with_unknown_state_is_accepted_but_stays_open(self) -> None:
         center = NotificationCenter(

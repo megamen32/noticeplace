@@ -76,10 +76,10 @@ def test_terminal_delivery_sweep_is_bounded_audited_and_preserves_unknown(center
     from notification_center.maintenance_expiry import maintain_expiry
 
     resolved = center.create_event('p', 'resolved-event', dict(
-        project='p', recipient='fixture', kind='incident', severity='critical',
+        project='p', recipient='fixture', kind='incident', severity='important',
         title='Resolved', dedup_key='resolved'))['incident_id']
     open_incident = center.create_event('p', 'open-event', dict(
-        project='p', recipient='fixture', kind='incident', severity='critical',
+        project='p', recipient='fixture', kind='incident', severity='important',
         title='Open', dedup_key='open'))['incident_id']
     db = center._connection
     with db:
@@ -153,7 +153,7 @@ def test_existing_completion_is_preserved(center):
 
 def test_stale_open_is_reported_not_archived_and_replay_is_unchanged(center):
     from notification_center.maintenance_expiry import maintain_expiry, REPORT_KEY
-    event = dict(project='p', recipient='fixture', kind='incident', severity='critical',
+    event = dict(project='p', recipient='fixture', kind='incident', severity='important',
                  title='Fixture', dedup_key='old')
     created = center.create_event('p', 'old-event', event)
     incident_id = created['incident_id']
@@ -223,7 +223,7 @@ def test_work_is_bounded_in_large_history(center):
 def test_old_bound_stop_and_unknown_incident_remain_visible(center):
     from notification_center.maintenance_expiry import maintain_expiry
     incident_id = center.create_event('p', 'protected-event', dict(project='p',
-        recipient='fixture', kind='incident', severity='critical', title='Fixture',
+        recipient='fixture', kind='incident', severity='important', title='Fixture',
         dedup_key='protected'))['incident_id']
     question(center, incident_id=incident_id, task_control_state='stop')
     db = center._connection

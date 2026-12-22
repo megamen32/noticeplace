@@ -1,4 +1,4 @@
-"""Incidents are worked internally; only emergencies and real questions interrupt."""
+"""Incidents are worked internally; only critical alerts, emergencies and real questions interrupt."""
 import json
 import tempfile
 import time
@@ -25,7 +25,7 @@ class QuietOperationsTests(unittest.TestCase):
 
     def event(self, key='route', **fields):
         return dict({'schema': 'notify.event.v1', 'kind': 'incident', 'project': 'health-monitor',
-                     'recipient': 'me', 'severity': 'critical', 'title': 'Маршрут недоступен',
+                     'recipient': 'me', 'severity': 'important', 'title': 'Маршрут недоступен',
                      'body': 'Проверяется источником', 'dedup_key': key}, **fields)
 
     def create(self, key='route', token='source', **fields):
@@ -41,10 +41,20 @@ class QuietOperationsTests(unittest.TestCase):
                  json.dumps(target or {}), now, now))
         return now
 
-    def test_untyped_critical_detection_is_internal(self):
+    def test_untyped_detection_below_critical_is_internal(self):
         result = self.create()
         self.assertIsNone(result['initial_delivery_id'])
         self.assertEqual('open', self.center.get_incident(result['incident_id'])['state'])
+
+    def test_critical_detection_is_posted_once_without_progress_messages(self):
+        result = self.create(severity='critical')
+        incident = result['incident_id']
+        self.assertIsNotNone(result['initial_delivery_id'])
+        self.assertEqual(result['initial_delivery_id'],
+                         self.create(severity='critical')['initial_delivery_id'])
+        self.assertIsNone(self.center._schedule_delivery(
+            incident, 'telegram.main', 'progress', time.time(), {'health_outcome': {'status': 'interrupted'}}))
+        self.assertIsNone(self.center._schedule_delivery(incident, 'android.phone.call', 'call', time.time()))
 
     def test_typed_detection_still_schedules_one_executor(self):
         result = self.create(event_type='health.degraded', source_id='route-probe', host_id='router',
