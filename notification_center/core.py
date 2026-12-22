@@ -2360,14 +2360,19 @@ class NotificationCenter:
             return self._human_request_result(current)
 
     @staticmethod
-    def _reject_operator_private_chat(chat_id: Any) -> None:
-        """Keep alerts in the operators' group, never in an operator's own chat.
+    def _is_operator_private_chat(chat_id: Any) -> bool:
+        """Tell whether a Telegram chat is an operator's own chat.
 
-        A private Telegram chat has the id of its user, so the ids that may
-        press the buttons are exactly the private chats to refuse.
+        A private chat has the id of its user, so the ids that may press the
+        buttons are exactly the private chats.
         """
         operators = re.split(r"[,;\s]+", os.environ.get("TELEGRAM_CALLBACK_ALLOWED_USER_IDS", ""))
-        if str(chat_id) in {value.removeprefix("telegram:") for value in operators if value}:
+        return str(chat_id) in {value.removeprefix("telegram:") for value in operators if value}
+
+    @staticmethod
+    def _reject_operator_private_chat(chat_id: Any) -> None:
+        """Keep alerts in the operators' group, never in an operator's own chat."""
+        if NotificationCenter._is_operator_private_chat(chat_id):
             raise ValidationError("telegram messages must go to a group chat, not to an operator's private chat")
 
     @staticmethod
@@ -3291,7 +3296,9 @@ class NotificationCenter:
                 and (channel in {'telegram.main', 'telegram.message'}
                      or channel.startswith('telegram.consumer:'))
                 and not any((target or {}).get(key) for key in
-                            ('health_session', 'health_outcome', 'incident_card'))):
+                            ('health_session', 'health_outcome', 'incident_card'))
+                # A policy saved before that order may still name a private chat.
+                and not self._is_operator_private_chat((target or {}).get('chat_id'))):
             # Owner order 2026-12-22: a critical incident is posted to the
             # Telegram group once. Its later progress, calls and every other
             # channel stay quiet.

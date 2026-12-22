@@ -69,6 +69,15 @@ class ConsumerPolicyTests(unittest.TestCase):
             self.assertIsNone(self.center.schedule_escalation_if_active(created["incident_id"], channel, 0))
         self.assertIsNone(self.center.schedule_incident_call_chain_if_active(created["incident_id"], 0))
 
+    def test_saved_private_chat_policy_stays_quiet_for_critical_incidents(self) -> None:
+        consumer = self.center.create_consumer(
+            project="hermes", name="Saved earlier", max_severity="critical",
+            policy=[{"kind": "telegram", "chat_id": 42}, {"kind": "phone", "delay_seconds": 600}])
+        event = self.event(kind="incident", severity="critical", event_type="monitor.failure", dedup_key="saved")
+        with patch.dict("os.environ", {"TELEGRAM_CALLBACK_ALLOWED_USER_IDS": "42"}):
+            created = self.center.create_event(consumer["intake_token"], "saved", event)
+        self.assertIsNone(created["initial_delivery_id"])
+
     def test_operator_private_chat_is_not_an_alert_recipient(self) -> None:
         generic = [{"id": "tg", "platform": "telegram", "action": "message", "target": {"chat_id": 42},
                     "retry_interval_seconds": 60, "max_repeats": 1}]
