@@ -59,6 +59,28 @@ class CardDependencyRetryTests(unittest.TestCase):
         self.assertEqual(42, self.center.original_telegram_card(self.incident)['message_id'])
 
 
+    def reserve_after(self, error, target=None):
+        with self.center._connection:
+            self.center._connection.execute(
+                "UPDATE deliveries SET status='reconciliation_pending',last_error=?,target_json=? WHERE id=?",
+                (error, json.dumps(target or {}), self.original))
+        claim = self.center.claim_due_deliveries(delivery_id=self.followup)[0]
+        return self.center.reserve_delivery_send(claim['id'], claim['claimed_at'], claim['attempt'])
+
+    def test_connection_that_never_opened_does_not_block_the_next_message(self):
+        self.assertTrue(self.reserve_after(
+            'Telegram send outcome is uncertain: <urlopen error _ssl.c:1063: The handshake operation timed out>'))
+
+    def test_uncertain_edit_of_a_known_card_does_not_block_a_new_card(self):
+        self.assertTrue(self.reserve_after(
+            'Telegram send outcome is uncertain: HTTP Error 502: Bad Gateway',
+            {'incident_card': {'chat_id': '42', 'message_id': 5}}))
+
+    def test_lost_answer_still_blocks_the_next_message(self):
+        self.assertFalse(self.reserve_after(
+            'Telegram send outcome is uncertain: The read operation timed out'))
+
+
 class InvalidRouteRetryTests(unittest.TestCase):
     def test_invalid_immutable_route_is_terminal_before_external_admission(self):
         with tempfile.TemporaryDirectory() as temporary:
