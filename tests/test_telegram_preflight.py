@@ -1,9 +1,10 @@
 import tempfile
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 import pytest
 from notification_center.core import NotificationCenter
-from notification_center.http_api import DeliveryWorker, TelegramSender
+from notification_center.http_api import TELEGRAM_CONNECT_ATTEMPTS, DeliveryWorker, TelegramSender
 
 @pytest.mark.parametrize('channel', ['telegram.main', 'telegram.message', 'telegram.consumer:custom'])
 def test_inactive_mode_cancels_before_network(channel):
@@ -60,6 +61,30 @@ def test_timeout_remains_uncertain_and_is_not_reclaimed():
             worker.deliver(claim)
         assert center._connection.execute('SELECT status FROM deliveries WHERE id=?', (claim['id'],)).fetchone()['status'] == 'reconciliation_pending'
         assert not any(d['id'] == claim['id'] for d in center.claim_due_deliveries(now_epoch=10**12 + 1000))
+        center._connection.close()
+
+
+@pytest.mark.parametrize('error', [TimeoutError('timed out'), TimeoutError('_ssl.c:1063: The handshake operation timed out'), ConnectionRefusedError('refused')])
+def test_failed_connection_is_retried_because_nothing_was_sent(error):
+    with tempfile.TemporaryDirectory() as tmp:
+        center = NotificationCenter(Path(tmp) / 'test.sqlite', {'producer': {'project': 'test', 'max_severity': 'emergency'}}, default_quiet_hours=[])
+        created = center.create_event('producer', 'lead', {'schema': 'notify.event.v1', 'project': 'test', 'recipient': 'me', 'kind': 'notification', 'severity': 'critical', 'title': 'test', 'body': 'test', 'dedup_key': 'lead'})
+        delivery_id = created['initial_delivery_id']
+        routes = {'notify': {'chat_id': '-100'}}
+        worker = DeliveryWorker(center, TelegramSender('fixture', 'fixture', active_modes={'notify'}, severity_routes=routes, center=center))
+
+        def status():
+            return center._connection.execute('SELECT status FROM deliveries WHERE id=?', (delivery_id,)).fetchone()['status']
+
+        def claim():
+            return next(d for d in center.claim_due_deliveries(now_epoch=10**12) if d['id'] == delivery_id)
+
+        with patch('urllib.request.urlopen', side_effect=urllib.error.URLError(error)):
+            worker.deliver(claim())
+            assert status() == 'queued'
+            for _ in range(TELEGRAM_CONNECT_ATTEMPTS - 1):
+                worker.deliver(claim())
+            assert status() == 'failed'
         center._connection.close()
 
 

@@ -12,6 +12,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from notification_center.core import HEALTH_DIAGNOSIS_AGENT_JOB, NotificationCenter, ValidationError
+from notification_center.http_api import telegram_delivery_destination
 
 
 class ConsumerPolicyTests(unittest.TestCase):
@@ -108,6 +109,33 @@ class ConsumerPolicyTests(unittest.TestCase):
         with patch.dict("os.environ", {"TELEGRAM_CALLBACK_ALLOWED_USER_IDS": "42", "TELEGRAM_CHAT_ID": "42"}):
             self.assertEqual({"chat_id": "42", "message_id": 5},
                              self.center.original_telegram_card(created["incident_id"]))
+
+    def test_critical_incident_left_in_a_private_chat_gets_one_group_card(self) -> None:
+        event = self.event(kind="incident", event_type="monitor.failure", dedup_key="critical-moving")
+        created = self.center.create_event("legacy", "critical-1", event)
+        incident_id = created["incident_id"]
+
+        def deliver(message_id: int, chat_id: str) -> int:
+            claims = self.center.claim_due_deliveries(now_epoch=time.time() + 30, channel_group="message")
+            for claim in claims:
+                self.center.complete_delivery(claim["id"], "sent", claimed_at=claim["claimed_at"], attempt=claim["attempt"],
+                                              result={"chat_id": chat_id, "message_id": message_id})
+            return len(claims)
+
+        self.assertEqual(1, deliver(5, "42"))
+        with patch.dict("os.environ", {"TELEGRAM_CALLBACK_ALLOWED_USER_IDS": "42", "TELEGRAM_CHAT_ID": "-100123"}):
+            self.center.create_event("legacy", "critical-2", event)
+            self.assertEqual(1, deliver(6, "-100123"))
+            self.assertEqual({"chat_id": "-100123", "message_id": 6}, self.center.original_telegram_card(incident_id))
+            self.center.create_event("legacy", "critical-3", event)
+            self.assertEqual(0, deliver(7, "-100123"))
+
+    def test_saved_private_destination_is_sent_to_the_default_group(self) -> None:
+        payload = {"incident": {"severity": "emergency", "event_type": "invoice.overdue", "kind": "notification"},
+                   "target": {"chat_id": 42, "topic_id": 3}}
+        with patch.dict("os.environ", {"TELEGRAM_CALLBACK_ALLOWED_USER_IDS": "42"}):
+            self.assertEqual("-100123", telegram_delivery_destination("-100123", {}, payload)["chat_id"])
+            self.assertEqual({"chat_id": "42", "message_thread_id": "3"}, telegram_delivery_destination("42", {}, payload))
 
     def test_clicked_ai_card_in_a_private_chat_is_not_continued(self) -> None:
         created = self.center.create_event("legacy", "ai-card", self.event(dedup_key="ai-card"))
