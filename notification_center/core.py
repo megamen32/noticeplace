@@ -3274,6 +3274,12 @@ class NotificationCenter:
         return (incident is not None and incident['kind'] == 'incident' and incident['severity'] == 'critical'
                 and not self._pending_operator_question(incident_id))
 
+    def _opens_group_card(self, incident_id: str, target: Mapping[str, Any] | None) -> bool:
+        """Tell whether a refresh opens the one group card of an alert left in a private chat."""
+        return (bool((target or {}).get('card_refresh')) and not (target or {}).get('incident_card')
+                and self.original_telegram_card(incident_id) is None
+                and self.original_telegram_card(incident_id, include_private=True) is not None)
+
     def _quiet_delivery_reason(self, incident_id: str, channel: str, target: Mapping[str, Any] | None) -> str | None:
         # Apply the same contract to every transport and to pre-upgrade queues.
         # Agent work is internal; ordinary business notifications keep their policy.
@@ -3296,8 +3302,9 @@ class NotificationCenter:
         if (incident['kind'] == 'incident' and incident['severity'] == 'critical'
                 and (channel in {'telegram.main', 'telegram.message'}
                      or channel.startswith('telegram.consumer:'))
-                and not any((target or {}).get(key) for key in
-                            ('health_session', 'health_outcome', 'incident_card'))
+                and (not any((target or {}).get(key) for key in
+                             ('health_session', 'health_outcome', 'incident_card'))
+                     or self._opens_group_card(incident_id, target))
                 # A policy saved before that order may still name a private chat.
                 and not self._is_operator_private_chat((target or {}).get('chat_id'))):
             # Owner order 2026-12-22: a critical incident is posted to the
