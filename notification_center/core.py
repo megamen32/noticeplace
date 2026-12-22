@@ -4454,7 +4454,15 @@ class NotificationCenter:
                 "AND json_type(target_json, '$.ai_card')='object' ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 (incident_id, f"gptadmin.agent:{HEALTH_DIAGNOSIS_AGENT_JOB}"),
             ).fetchone()
-        return json.loads(row["target_json"])["ai_card"] if row else None
+        card = json.loads(row["target_json"])["ai_card"] if row else None
+        if card and self._skips_private_cards() and self._is_operator_private_chat(card.get("chat_id")):
+            return None
+        return card
+
+    def _skips_private_cards(self) -> bool:
+        """Cards left in a private chat are abandoned once the default chat is a group."""
+        default_chat = os.environ.get("TELEGRAM_CHAT_ID", "")
+        return bool(default_chat) and not self._is_operator_private_chat(default_chat)
 
     def original_telegram_card(self, incident_id: str, include_private: bool = False) -> dict[str, Any] | None:
         """Use the first confirmed send from any stage, never uncertain routing.
@@ -4462,8 +4470,7 @@ class NotificationCenter:
         A card left in an operator's private chat is not continued once the
         default chat is a group: the next update opens a new card in the group.
         """
-        default_chat = os.environ.get("TELEGRAM_CHAT_ID", "")
-        skip_private = not include_private and bool(default_chat) and not self._is_operator_private_chat(default_chat)
+        skip_private = not include_private and self._skips_private_cards()
         with self._lock:
             owner_id = self.telegram_card_owner(incident_id)
             rows = self._connection.execute(

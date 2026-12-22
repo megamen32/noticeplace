@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from notification_center.core import NotificationCenter, ValidationError
+from notification_center.core import HEALTH_DIAGNOSIS_AGENT_JOB, NotificationCenter, ValidationError
 
 
 class ConsumerPolicyTests(unittest.TestCase):
@@ -108,6 +108,25 @@ class ConsumerPolicyTests(unittest.TestCase):
         with patch.dict("os.environ", {"TELEGRAM_CALLBACK_ALLOWED_USER_IDS": "42", "TELEGRAM_CHAT_ID": "42"}):
             self.assertEqual({"chat_id": "42", "message_id": 5},
                              self.center.original_telegram_card(created["incident_id"]))
+
+    def test_clicked_ai_card_in_a_private_chat_is_not_continued(self) -> None:
+        created = self.center.create_event("legacy", "ai-card", self.event(dedup_key="ai-card"))
+        incident_id = created["incident_id"]
+        private = {"chat_id": "42", "message_id": 5}
+        with self.center._lock, self.center._connection:
+            self.center._schedule_delivery(
+                incident_id, f"gptadmin.agent:{HEALTH_DIAGNOSIS_AGENT_JOB}", "ai-card", time.time(), {"ai_card": private})
+
+        def refresh_target() -> dict[str, object]:
+            delivery_id = self.center.queue_incident_card_refresh(incident_id)
+            return json.loads(self.center._connection.execute(
+                "SELECT target_json FROM deliveries WHERE id=?", (delivery_id,)).fetchone()[0])
+
+        with patch.dict("os.environ", {"TELEGRAM_CALLBACK_ALLOWED_USER_IDS": "42", "TELEGRAM_CHAT_ID": "-100123"}):
+            self.assertIsNone(self.center.manual_ai_card(incident_id))
+            self.assertNotIn("incident_card", refresh_target())
+        with patch.dict("os.environ", {"TELEGRAM_CALLBACK_ALLOWED_USER_IDS": "42", "TELEGRAM_CHAT_ID": "42"}):
+            self.assertEqual(private, self.center.manual_ai_card(incident_id))
 
     def test_saved_private_chat_policy_stays_quiet_for_critical_incidents(self) -> None:
         consumer = self.center.create_consumer(
