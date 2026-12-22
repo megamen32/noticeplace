@@ -3700,7 +3700,12 @@ class NotificationCenter:
                 if self.original_telegram_card(str(row["incident_id"])) is None:
                     obstruction = self._connection.execute(
                         "SELECT id FROM deliveries WHERE incident_id IN (SELECT id FROM incidents WHERE id=? OR telegram_card_owner_id=?) AND (channel LIKE 'telegram.%' AND channel NOT LIKE '%.call') "
-                        "AND id!=? AND status IN ('sending','uncertain',?) LIMIT 1",
+                        "AND id!=? AND status IN ('sending','uncertain',?) "
+                        # An edit of a known card and a connection that never opened
+                        # cannot have created another message.
+                        "AND (status='sending' OR (json_extract(COALESCE(target_json,'{}'),'$.incident_card.message_id') IS NULL "
+                        "AND COALESCE(last_error,'') NOT LIKE '%<urlopen error timed out>%' "
+                        "AND COALESCE(last_error,'') NOT LIKE '%<urlopen error %handshake operation timed out>%')) LIMIT 1",
                         (owner_id, owner_id, delivery_id, RECONCILIATION_PENDING),
                     ).fetchone()
                     if obstruction:
