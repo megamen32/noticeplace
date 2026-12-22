@@ -12,7 +12,7 @@ def test_retention_page_does_not_scan_unrelated_human_requests(tmp_path):
     try:
         created = center.create_event('source', 'fixture', {
             'schema': 'notify.event.v1', 'kind': 'incident', 'project': 'retention',
-            'recipient': 'me', 'severity': 'critical', 'title': 'Fixture', 'dedup_key': 'one'})
+            'recipient': 'me', 'severity': 'important', 'title': 'Fixture', 'dedup_key': 'one'})
         with db:
             db.execute("UPDATE incidents SET state='resolved' WHERE id=?", (created['incident_id'],))
             db.execute('DELETE FROM audit_events')
