@@ -143,6 +143,64 @@ class RuntimeContainer(unittest.TestCase):
                 self.assertEqual(request(listen, "/health", "fixture-health")[0], 503)
                 self.assertEqual(request(listen, "/mcp", "fixture-mcp", body)[0], 503)
 
+    def test_healthcheck_after_api_dispatcher_heartbeat_expires(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "fixture.db"
+            center = NotificationCenter(database, {"fixture": {"project": "qa"}})
+            center._connection.close()
+            checker = ROOT / "deploy/container/runtime_healthcheck.py"
+
+            def probe(role, listen, **extra):
+                return subprocess.run(
+                    [sys.executable, str(checker)], cwd=ROOT,
+                    env={**env(database, role, listen), **extra},
+                    capture_output=True, text=True, timeout=5,
+                )
+
+            with running(database, "api") as listen:
+                deadline = time.monotonic() + 36
+                while True:
+                    status, health = request(listen, "/health", "fixture-health")
+                    if status == 503:
+                        break
+                    self.assertLess(time.monotonic(), deadline, "dispatcher did not expire")
+                    time.sleep(.5)
+                self.assertTrue(health["storage_ready"])
+                self.assertFalse(health["dispatcher_ready"])
+                result = probe("api", listen)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotEqual(probe("combined", listen).returncode, 0)
+                self.assertNotEqual(probe("api", listen, NOTIFY_CENTER_HEALTH_TOKEN="wrong").returncode, 0)
+            with running(database, "combined") as listen:
+                self.assertEqual(probe("combined", listen).returncode, 0)
+            with running(database, "passive") as listen:
+                self.assertNotEqual(probe("passive", listen).returncode, 0)
+                self.assertNotEqual(probe("api", listen).returncode, 0)
+
+    def test_healthcheck_rejects_storage_failure_for_api(self):
+        from notification_center.http_api import build_handler
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "fixture.db"
+            center = NotificationCenter(database, {"fixture": {"project": "qa"}})
+            center._connection.close()
+            handler = build_handler(center, "fixture-health", "fixture-mcp")
+            with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+                thread = threading.Thread(target=server.serve_forever)
+                thread.start()
+                try:
+                    status, health = request(server.server_port, "/health", "fixture-health")
+                    self.assertEqual(status, 503)
+                    self.assertFalse(health["storage_ready"])
+                    result = subprocess.run(
+                        [sys.executable, str(ROOT / "deploy/container/runtime_healthcheck.py")],
+                        cwd=ROOT, env=env(database, "api", server.server_port),
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                finally:
+                    server.shutdown()
+                    thread.join()
+
     def test_packaged_runtime_dispatches_only_to_synthetic_sink(self):
         from server.native_source import verified_source
         seen = []

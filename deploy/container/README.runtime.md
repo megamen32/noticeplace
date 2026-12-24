@@ -47,7 +47,11 @@ trust separated; expose no unqualified route or delivery path.
 For synthetic staging, use an isolated existing initialized DB with no
 provider credentials or real recipients. Check authenticated health, source,
 MCP, role-specific worker behavior, single-owner rejection, and graceful
-restart. Readiness is not permission to send real notifications. Stop
+restart. Runtime healthcheck is role-aware: combined requires authenticated native
+200/storage/dispatcher readiness; api accepts the native authenticated
+storage-ready response even when its intentionally absent delivery worker
+makes /health 503. Passive is non-authoritative and its readiness check fails;
+never route public traffic to it. Readiness is not permission to send real notifications. Stop
 only the newly owned runtime on rollback; if any writes were accepted,
 the old service must not restart from a stale database copy. Coordinate
 the authoritative state and rollback with the storage owner.
