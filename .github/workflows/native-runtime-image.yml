@@ -1,0 +1,53 @@
+name: Native runtime image
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/native-runtime-image.yml'
+      - 'bin/noticeplace-runtime'
+      - 'bin/notify-center'
+      - 'deploy/container/*runtime*'
+      - 'notification_center/**'
+      - 'mcp/**'
+      - 'server/**'
+      - 'tests/test_runtime_container.py'
+      - 'VERSION'
+      - 'LICENSE'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-runtime-image-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  synthetic-oci:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Build reviewed source offer and pinned runtime image
+        env:
+          CANDIDATE: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          python3 server/native_source.py
+          context="$(mktemp -d)"
+          cp source.tar.gz "$context/source.tar.gz"
+          docker build -f deploy/container/Dockerfile.runtime \
+            --build-arg SOURCE_REVISION="$CANDIDATE" \
+            -t noticeplace-runtime:fixture "$context"
+          echo "Candidate $CANDIDATE"
+      - name: Exercise real nonroot runtime in network-isolated OCI image
+        run: |
+          set -eu
+          docker run --rm --network none --read-only \
+            --tmpfs /tmp:rw,mode=1777,size=64m --cap-drop ALL \
+            --security-opt no-new-privileges \
+            -e NOTICEPLACE_TEST_ROOT=/app \
+            --entrypoint python -i noticeplace-runtime:fixture - \
+            < tests/test_runtime_container.py
