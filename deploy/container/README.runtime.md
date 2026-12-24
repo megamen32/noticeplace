@@ -1,0 +1,65 @@
+# Native standalone SQLite runtime container
+
+The existing `Dockerfile` is a mesh producer-only pilot and remains unchanged.
+This **separate** image runs the exact native `bin/notify-center` entrypoint,
+including its authenticated HTTP/MCP routes, delivery workers and graceful
+shutdown. Choose the role explicitly: `combined` (one delivery owner), `api`
+(no delivery worker/poller) or `passive` (loopback only, non-authoritative).
+Provider credentials and adapter addresses must be supplied by the approved
+runtime owner; no credentials, host sockets, or persistent data are in the image.
+
+Build from a reviewed revision with the existing native source allowlist:
+
+```sh
+set -eu
+revision=$(git rev-parse HEAD)
+context=$(mktemp -d)
+mkdir "$context/source" "$context/image"
+git archive --format=tar --output="$context/revision.tar" "$revision"
+tar -xf "$context/revision.tar" -C "$context/source"
+(cd "$context/source" && python3 server/native_source.py)
+cp "$context/source/source.tar.gz" "$context/image/source.tar.gz"
+docker build -f "$context/source/deploy/container/Dockerfile.runtime" \
+  --build-arg SOURCE_REVISION="$revision" \
+  -t noticeplace-runtime:local "$context/image"
+```
+
+Use an explicit `NOTICEPLACE_RUNTIME_PROFILE=sqlite-existing`,
+`NOTIFY_CENTER_DB=/data/noticeplace-standalone.sqlite3`, and explicit
+`NOTIFY_CENTER_ROLE`. The DB must be a regular existing initialized
+NoticePlace database without symbolic or hardlink aliases; the runtime must not create an absent one. The native
+startup retains its normal schema migrations but opens SQLite in `mode=rw`.
+Use an existing secret-backed auth config (`NOTIFY_CENTER_TOKENS_JSON`,
+`NOTIFY_CENTER_HEALTH_TOKEN`, `NOTIFY_MCP_TOKEN`) and a UID/GID with access
+to the PVC. The auth and provider values must not be committed or logged. Active roles
+(default `NOTIFY_CENTER_HOST=0.0.0.0`) require a restricted cluster network
+policy and existing authenticated ingress; an explicitly configured bind
+address is preserved. Passive stays loopback-only, non-authoritative.
+
+Deploy with exactly one replica, Recreate strategy, one writable PVC and
+no second native owner. The runtime holds a nonblocking filesystem advisory
+lock adjacent to the DB for the entire process lifetime; do not remove the
+lock file. This prevents another instance on the same filesystem, not an
+uncoordinated old host or an independent copied database. Drain the old
+service and use the operator-approved consistent SQLite transfer before
+starting a new primary. A console may share the same PVC read-only.
+The standard image deliberately has no ADB executable. Use an approved
+node-bound AgentCall or fixed GPTAdmin phone adapter instead of implicit
+localhost assumptions, or supply a separately reviewed image with an explicit
+absolute executable ADB path. A configured direct Android adapter is rejected
+at startup if its executable is missing. Native remote adapter readiness
+still requires separate synthetic acceptance; an HTTP health response is not
+proof of delivery or telephone availability. Keep secret-backed tokens and existing SSO ingress
+trust separated; expose no unqualified route or delivery path.
+
+For synthetic staging, use an isolated existing initialized DB with no
+provider credentials or real recipients. Check authenticated health, source,
+MCP, role-specific worker behavior, single-owner rejection, and graceful
+restart. Runtime healthcheck is role-aware: combined requires authenticated native
+200/storage/dispatcher readiness; api accepts the native authenticated
+storage-ready response even when its intentionally absent delivery worker
+makes /health 503. Passive is non-authoritative and its readiness check fails;
+never route public traffic to it. Readiness is not permission to send real notifications. Stop
+only the newly owned runtime on rollback; if any writes were accepted,
+the old service must not restart from a stale database copy. Coordinate
+the authoritative state and rollback with the storage owner.
