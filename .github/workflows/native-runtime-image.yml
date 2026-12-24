@@ -48,6 +48,6 @@ jobs:
           docker run --rm --network none --read-only \
             --tmpfs /tmp:rw,mode=1777,size=64m --cap-drop ALL \
             --security-opt no-new-privileges \
-            -e NOTICEPLACE_TEST_ROOT=/app \
+            -e NOTICEPLACE_TEST_ROOT=/app -e NOTICEPLACE_ASSERT_OCI=1 \
             --entrypoint python -i noticeplace-runtime:fixture - \
             < tests/test_runtime_container.py

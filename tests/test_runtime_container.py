@@ -209,5 +209,12 @@ class RuntimeContainer(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if os.environ.get("NOTICEPLACE_ASSERT_OCI") == "1":
+        assert (os.geteuid(), os.getegid()) == (65532, 65532)
+        status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
+        assert int(status["CapEff"].strip(), 16) == int(status["CapBnd"].strip(), 16) == 0
+        assert status["NoNewPrivs"].strip() == "1"
+        assert {name for _, name in socket.if_nameindex()} == {"lo"}
+        print("OCI isolation confirmed: uid/gid=65532, no effective/bounding capabilities, no-new-privileges, loopback only")
     unittest.main(verbosity=2)
 
