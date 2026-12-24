@@ -251,6 +251,14 @@ class NotificationCenter:
             if require_existing_store:
                 self._connection = sqlite3.connect(
                     path.as_uri() + "?mode=rw", uri=True, check_same_thread=False)
+                try:
+                    tables = {row[0] for row in self._connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'")}
+                    if not {"events", "incidents", "consumers", "deliveries"}.issubset(tables):
+                        raise ValueError("runtime requires an existing SQLite NoticePlace schema")
+                except (ValueError, sqlite3.Error):
+                    self._connection.close()
+                    raise
             else:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 self._connection = sqlite3.connect(path, check_same_thread=False)

@@ -11,22 +11,30 @@ runtime owner; no credentials, host sockets, or persistent data are in the image
 Build from a reviewed revision with the existing native source allowlist:
 
 ```sh
+set -eu
+revision=$(git rev-parse HEAD)
 context=$(mktemp -d)
-python3 server/native_source.py
-cp source.tar.gz "$context/source.tar.gz"
-docker build -f deploy/container/Dockerfile.runtime \
-  --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
-  -t noticeplace-runtime:local "$context"
+mkdir "$context/source" "$context/image"
+git archive --format=tar --output="$context/revision.tar" "$revision"
+tar -xf "$context/revision.tar" -C "$context/source"
+(cd "$context/source" && python3 server/native_source.py)
+cp "$context/source/source.tar.gz" "$context/image/source.tar.gz"
+docker build -f "$context/source/deploy/container/Dockerfile.runtime" \
+  --build-arg SOURCE_REVISION="$revision" \
+  -t noticeplace-runtime:local "$context/image"
 ```
 
 Use an explicit `NOTICEPLACE_RUNTIME_PROFILE=sqlite-existing`,
 `NOTIFY_CENTER_DB=/data/noticeplace-standalone.sqlite3`, and explicit
 `NOTIFY_CENTER_ROLE`. The DB must be a regular existing initialized
-NoticePlace database; the runtime must not create an absent one. The native
+NoticePlace database without symbolic or hardlink aliases; the runtime must not create an absent one. The native
 startup retains its normal schema migrations but opens SQLite in `mode=rw`.
 Use an existing secret-backed auth config (`NOTIFY_CENTER_TOKENS_JSON`,
 `NOTIFY_CENTER_HEALTH_TOKEN`, `NOTIFY_MCP_TOKEN`) and a UID/GID with access
-to the PVC. The auth and provider values must not be committed or logged.
+to the PVC. The auth and provider values must not be committed or logged. Active roles
+(default `NOTIFY_CENTER_HOST=0.0.0.0`) require a restricted cluster network
+policy and existing authenticated ingress; an explicitly configured bind
+address is preserved. Passive stays loopback-only, non-authoritative.
 
 Deploy with exactly one replica, Recreate strategy, one writable PVC and
 no second native owner. The runtime holds a nonblocking filesystem advisory

@@ -32,7 +32,7 @@ def port():
 
 def env(path, role, listen):
     return {
-        "PATH": os.environ["PATH"], "HOME": str(path.parent),
+        "PATH": os.environ["PATH"], "HOME": str(path.parent), "NO_PROXY": "*",
         "NOTIFY_CENTER_ROLE": role, "NOTIFY_CENTER_DB": str(path),
         "NOTIFY_CENTER_HOST": "127.0.0.1", "NOTIFY_CENTER_PORT": str(listen),
         "NOTICEPLACE_RUNTIME_PROFILE": "sqlite-existing",
@@ -43,12 +43,12 @@ def env(path, role, listen):
     }
 
 
-def request(listen, path, token=None, body=None):
+def request(listen, path, token=None, body=None, host="127.0.0.1"):
     headers = {"Authorization": "Bearer " + token} if token else {}
     if body is not None:
         headers["Content-Type"] = "application/json"
         headers["Idempotency-Key"] = "runtime-fixture-event"
-    req = Request(f"http://127.0.0.1:{listen}{path}",
+    req = Request(f"http://{host}:{listen}{path}",
                   data=json.dumps(body).encode() if body is not None else None, headers=headers)
     try:
         with urlopen(req, timeout=2) as response:
@@ -67,7 +67,7 @@ def running(path, role, *, root=ROOT, extra=None, return_process=False):
     listen = port()
     with tempfile.TemporaryFile() as output:
         process = subprocess.Popen([sys.executable, str(root / "bin/noticeplace-runtime")], cwd=root,
-                                   env={**env(path, role, listen), **(extra or {})}, stdout=output, stderr=output)
+                                   env={key: value for key, value in {**env(path, role, listen), **(extra or {})}.items() if value is not None}, stdout=output, stderr=output)
         try:
             deadline = time.monotonic() + 10
             while True:
@@ -103,6 +103,44 @@ class RuntimeContainer(unittest.TestCase):
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("existing SQLite", rejected.stderr)
             self.assertEqual(target.stat().st_size, 0)
+
+    def test_hardlinked_database_cannot_acquire_a_separate_owner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "fixture.db"
+            center = NotificationCenter(database, {"fixture": {"project": "qa"}})
+            center._connection.close()
+            alias = Path(directory) / "alias.db"
+            os.link(database, alias)
+            for path in (database, alias):
+                result = attempt(path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("hard link", result.stderr)
+
+    def test_existing_store_validation_uses_open_write_connection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "foreign.db"
+            with sqlite3.connect(database) as original:
+                original.execute("CREATE TABLE foreign_table (id INTEGER)")
+            with self.assertRaisesRegex(ValueError, "existing SQLite NoticePlace schema"):
+                NotificationCenter(database, {"fixture": {"project": "qa"}}, require_existing_store=True)
+            with sqlite3.connect(database) as connection:
+                self.assertEqual(connection.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(),
+                                 [("foreign_table",)])
+
+    def test_active_container_default_bind_and_passive_loopback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "fixture.db"
+            center = NotificationCenter(database, {"fixture": {"project": "qa"}})
+            center._connection.close()
+            for role in ("combined", "api"):
+                with running(database, role, extra={"NOTIFY_CENTER_HOST": None}) as listen:
+                    self.assertEqual(request(listen, "/v1/instructions", host="127.0.0.2")[0], 200)
+            with running(database, "combined", extra={"NOTIFY_CENTER_HOST": "127.0.0.1"}) as listen:
+                with self.assertRaises(URLError):
+                    request(listen, "/v1/instructions", host="127.0.0.2")
+            with running(database, "passive", extra={"NOTIFY_CENTER_HOST": None}) as listen:
+                with self.assertRaises(URLError):
+                    request(listen, "/v1/instructions", host="127.0.0.2")
 
     def test_direct_adb_requires_an_executable(self):
         with tempfile.TemporaryDirectory() as directory:

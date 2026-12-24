@@ -15,8 +15,11 @@ def existing_database(value):
     if not path.is_absolute():
         raise ValueError("runtime requires an explicit existing SQLite absolute path")
     try:
-        if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_size < 100:
+        info = path.stat()
+        if path.resolve(strict=True) != path or not stat.S_ISREG(info.st_mode) or info.st_size < 100:
             raise ValueError("runtime requires an existing SQLite database, not a link or empty file")
+        if info.st_nlink != 1:
+            raise ValueError("runtime requires an existing SQLite database without hard links")
     except OSError as error:
         raise ValueError("runtime requires an existing SQLite database") from error
     return path
@@ -69,8 +72,10 @@ def validate_phone_adapter(environment):
 def main():
     if os.environ.get("NOTICEPLACE_RUNTIME_PROFILE") != "sqlite-existing":
         raise ValueError("set NOTICEPLACE_RUNTIME_PROFILE=sqlite-existing explicitly")
-    if os.environ.get("NOTIFY_CENTER_ROLE") not in {"combined", "api", "passive"}:
+    role = os.environ.get("NOTIFY_CENTER_ROLE")
+    if role not in {"combined", "api", "passive"}:
         raise ValueError("explicit runtime role combined, api or passive required")
+    os.environ.setdefault("NOTIFY_CENTER_HOST", "127.0.0.1" if role == "passive" else "0.0.0.0")
     validate_phone_adapter(os.environ)
     database = existing_database(os.environ.get("NOTIFY_CENTER_DB", ""))
     with runtime_owner(database):
