@@ -1,0 +1,48 @@
+# Native standalone SQLite runtime container
+
+The existing `Dockerfile` is a mesh producer-only pilot and remains unchanged.
+This **separate** image runs the exact native `bin/notify-center` entrypoint,
+including its authenticated HTTP/MCP routes, delivery workers and graceful
+shutdown. Choose the role explicitly: `combined` (one delivery owner), `api`
+(no delivery worker/poller) or `passive` (loopback only, non-authoritative).
+Provider credentials and adapter addresses must be supplied by the approved
+runtime owner; no credentials, host sockets, or persistent data are in the image.
+
+Build from a reviewed revision with the existing native source allowlist:
+
+```sh
+context=$(mktemp -d)
+python3 server/native_source.py
+cp source.tar.gz "$context/source.tar.gz"
+docker build -f deploy/container/Dockerfile.runtime \
+  --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
+  -t noticeplace-runtime:local "$context"
+```
+
+Use an explicit `NOTICEPLACE_RUNTIME_PROFILE=sqlite-existing`,
+`NOTIFY_CENTER_DB=/data/noticeplace-standalone.sqlite3`, and explicit
+`NOTIFY_CENTER_ROLE`. The DB must be a regular existing initialized
+NoticePlace database; the runtime must not create an absent one. The native
+startup retains its normal schema migrations but opens SQLite in `mode=rw`.
+Use an existing secret-backed auth config (`NOTIFY_CENTER_TOKENS_JSON`,
+`NOTIFY_CENTER_HEALTH_TOKEN`, `NOTIFY_MCP_TOKEN`) and a UID/GID with access
+to the PVC. The auth and provider values must not be committed or logged.
+
+Deploy with exactly one replica, Recreate strategy, one writable PVC and
+no second native owner. The runtime holds a nonblocking filesystem advisory
+lock adjacent to the DB for the entire process lifetime; do not remove the
+lock file. This prevents another instance on the same filesystem, not an
+uncoordinated old host or an independent copied database. Drain the old
+service and use the operator-approved consistent SQLite transfer before
+starting a new primary. A console may share the same PVC read-only.
+Use explicit node-bound adapters for ADB/Asterisk rather than implicit
+localhost assumptions. Keep secret-backed tokens and existing SSO ingress
+trust separated; expose no unqualified route or delivery path.
+
+For synthetic staging, use an isolated existing initialized DB with no
+provider credentials or real recipients. Check authenticated health, source,
+MCP, role-specific worker behavior, single-owner rejection, and graceful
+restart. Readiness is not permission to send real notifications. Stop
+only the newly owned runtime on rollback; if any writes were accepted,
+the old service must not restart from a stale database copy. Coordinate
+the authoritative state and rollback with the storage owner.

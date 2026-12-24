@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Explicit existing-SQLite container profile for the native NoticePlace service."""
+from contextlib import closing, contextmanager
+import fcntl
+import os
+from pathlib import Path
+import runpy
+import sqlite3
+import stat
+
+
+def existing_database(value):
+    path = Path(value)
+    if not path.is_absolute():
+        raise ValueError("runtime requires an explicit existing SQLite absolute path")
+    try:
+        if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_size < 100:
+            raise ValueError("runtime requires an existing SQLite database, not a link or empty file")
+    except OSError as error:
+        raise ValueError("runtime requires an existing SQLite database") from error
+    return path
+
+
+@contextmanager
+def runtime_owner(database):
+    # Retain the same inode after shutdown. Unlinking a lock would let two
+    # processes on the same volume hold separate inode locks.
+    lock = database.with_name(database.name + ".noticeplace-runtime.lock")
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("invalid runtime owner lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("another NoticePlace runtime owner already holds this database") from error
+        yield
+    finally:
+        os.close(fd)
+
+
+def verify_schema(database):
+    # Check an already initialized business DB without creating data or
+    # running migrations. Native startup will perform its normal migrations.
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
+        names = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if not {"events", "incidents", "consumers", "deliveries"}.issubset(names):
+            raise ValueError("runtime requires an existing SQLite NoticePlace schema")
+
+
+def main():
+    if os.environ.get("NOTICEPLACE_RUNTIME_PROFILE") != "sqlite-existing":
+        raise ValueError("set NOTICEPLACE_RUNTIME_PROFILE=sqlite-existing explicitly")
+    if os.environ.get("NOTIFY_CENTER_ROLE") not in {"combined", "api", "passive"}:
+        raise ValueError("explicit runtime role combined, api or passive required")
+    database = existing_database(os.environ.get("NOTIFY_CENTER_DB", ""))
+    with runtime_owner(database):
+        verify_schema(database)
+        # Use the exact native worker/API lifecycle and graceful shutdown
+        # rather than the producer-only pilot or duplicating its handlers.
+        runpy.run_path(str(Path(__file__).resolve().with_name("notify-center")), run_name="__main__")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, sqlite3.Error) as error:
+        raise SystemExit(str(error)) from None

@@ -233,6 +233,7 @@ class NotificationCenter:
         task_decision_verifier: Any | None = None,
         consumer_verifier_grants: list[Mapping[str, Any]] | None = None,
         bootstrap_store: bool = True,
+        require_existing_store: bool = False,
     ) -> None:
         self._STORE_TOKEN = "\x00store-internal\x00"
         """Open and initialize durable state; raises sqlite errors on storage failures."""
@@ -247,8 +248,12 @@ class NotificationCenter:
             self._read_connection = connect(str(database_path), readonly=True)
         else:
             path = Path(database_path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            self._connection = sqlite3.connect(path, check_same_thread=False)
+            if require_existing_store:
+                self._connection = sqlite3.connect(
+                    path.as_uri() + "?mode=rw", uri=True, check_same_thread=False)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self._connection = sqlite3.connect(path, check_same_thread=False)
             self._read_connection = self._connection
         self._connection.row_factory = sqlite3.Row
         # Test runs create many disposable SQLite databases.  WAL with NORMAL

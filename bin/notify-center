@@ -166,6 +166,7 @@ def main() -> None:
         os.environ.get("NOTIFY_CENTER_DB", "./var/notify-center.sqlite3"),
         load_tokens(),
         task_decision_verifier=BoardTaskDecisionVerifier.from_environment(),
+        require_existing_store=os.environ.get("NOTICEPLACE_RUNTIME_PROFILE") == "sqlite-existing",
     )
     callback_codec = telegram_action_codec_from_environment()
     telegram = telegram_from_environment(callback_codec, center)
