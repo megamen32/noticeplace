@@ -35,8 +35,13 @@ lock file. This prevents another instance on the same filesystem, not an
 uncoordinated old host or an independent copied database. Drain the old
 service and use the operator-approved consistent SQLite transfer before
 starting a new primary. A console may share the same PVC read-only.
-Use explicit node-bound adapters for ADB/Asterisk rather than implicit
-localhost assumptions. Keep secret-backed tokens and existing SSO ingress
+The standard image deliberately has no ADB executable. Use an approved
+node-bound AgentCall or fixed GPTAdmin phone adapter instead of implicit
+localhost assumptions, or supply a separately reviewed image with an explicit
+absolute executable ADB path. A configured direct Android adapter is rejected
+at startup if its executable is missing. Native remote adapter readiness
+still requires separate synthetic acceptance; an HTTP health response is not
+proof of delivery or telephone availability. Keep secret-backed tokens and existing SSO ingress
 trust separated; expose no unqualified route or delivery path.
 
 For synthetic staging, use an isolated existing initialized DB with no

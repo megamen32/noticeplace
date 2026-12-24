@@ -50,11 +50,28 @@ def verify_schema(database):
             raise ValueError("runtime requires an existing SQLite NoticePlace schema")
 
 
+def validate_phone_adapter(environment):
+    # Match native adapter precedence: AgentCall, fixed GPTAdmin, direct ADB.
+    # The standard runtime image deliberately has no host ADB executable.
+    if any(environment.get(name, "").strip() for name in (
+        "AGENTCALL_PHONE_SOCKET", "GPTADMIN_ANDROID_PHONE_CALL_URL",
+        "GPTADMIN_ANDROID_PHONE_CALL_TOKEN",
+    )):
+        return
+    if any(environment.get(name, "").strip() for name in (
+        "ANDROID_ADB_SERIAL", "ANDROID_TELEGRAM_TARGET",
+    )):
+        executable = Path(environment.get("ANDROID_ADB_PATH", "/usr/local/bin/adb"))
+        if not executable.is_absolute() or not executable.is_file() or not os.access(executable, os.X_OK):
+            raise ValueError("selected direct Android adapter requires an ADB executable in the image")
+
+
 def main():
     if os.environ.get("NOTICEPLACE_RUNTIME_PROFILE") != "sqlite-existing":
         raise ValueError("set NOTICEPLACE_RUNTIME_PROFILE=sqlite-existing explicitly")
     if os.environ.get("NOTIFY_CENTER_ROLE") not in {"combined", "api", "passive"}:
         raise ValueError("explicit runtime role combined, api or passive required")
+    validate_phone_adapter(os.environ)
     database = existing_database(os.environ.get("NOTIFY_CENTER_DB", ""))
     with runtime_owner(database):
         verify_schema(database)

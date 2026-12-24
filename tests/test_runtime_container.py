@@ -57,9 +57,9 @@ def request(listen, path, token=None, body=None):
         return error.code, json.load(error)
 
 
-def attempt(path, role="combined"):
+def attempt(path, role="combined", extra=None):
     return subprocess.run([sys.executable, str(ENTRY)], cwd=ROOT,
-                          env=env(path, role, port()), capture_output=True, text=True, timeout=5)
+                          env={**env(path, role, port()), **(extra or {})}, capture_output=True, text=True, timeout=5)
 
 
 @contextlib.contextmanager
@@ -103,6 +103,18 @@ class RuntimeContainer(unittest.TestCase):
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("existing SQLite", rejected.stderr)
             self.assertEqual(target.stat().st_size, 0)
+
+    def test_direct_adb_requires_an_executable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "fixture.db"
+            center = NotificationCenter(database, {"fixture": {"project": "qa"}})
+            center._connection.close()
+            rejected = attempt(database, extra={
+                "ANDROID_ADB_SERIAL": "synthetic", "ANDROID_TELEGRAM_TARGET": "synthetic",
+                "ANDROID_ADB_PATH": str(Path(directory) / "missing-adb"),
+            })
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("ADB executable", rejected.stderr)
 
     def test_native_runtime_and_owner_fence(self):
         with tempfile.TemporaryDirectory() as directory:
