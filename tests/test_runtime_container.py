@@ -63,7 +63,7 @@ def attempt(path, role="combined", extra=None):
 
 
 @contextlib.contextmanager
-def running(path, role, *, root=ROOT, extra=None):
+def running(path, role, *, root=ROOT, extra=None, return_process=False):
     listen = port()
     with tempfile.TemporaryFile() as output:
         process = subprocess.Popen([sys.executable, str(root / "bin/noticeplace-runtime")], cwd=root,
@@ -82,7 +82,7 @@ def running(path, role, *, root=ROOT, extra=None):
                         output.seek(0)
                         raise AssertionError(f"runtime failed readiness: {output.read(3000)!r}")
                     time.sleep(0.05)
-            yield listen
+            yield (listen, process) if return_process else listen
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -205,10 +205,16 @@ class RuntimeContainer(unittest.TestCase):
         from server.native_source import verified_source
         seen = []
         received = threading.Event()
+        admitted = threading.Event()
+        release = threading.Event()
 
         class Sink(BaseHTTPRequestHandler):
             def do_POST(self):
                 seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                admitted.set()
+                if not release.wait(12):
+                    self.send_error(504)
+                    return
                 body = b'{"ok":true,"receipt_id":"fixture-receipt"}'
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
@@ -253,8 +259,24 @@ class RuntimeContainer(unittest.TestCase):
                         self.assertFalse(received.wait(.3), "API-only delivered externally")
                         with urlopen(f"http://127.0.0.1:{listen}/source.tar.gz", timeout=2) as response:
                             self.assertEqual(response.read(), source)
+                    with running(database, "combined", root=root, extra=bridge, return_process=True) as (_, primary):
+                        self.assertTrue(admitted.wait(10), "combined runtime did not admit synthetic delivery")
+                        try:
+                            primary.terminate()
+                            # The old primary must still own its SQLite lock during
+                            # SIGTERM drain, not merely during normal operation.
+                            time.sleep(.5)
+                            self.assertIsNone(primary.poll(), "old primary did not drain admitted delivery")
+                            competing = attempt(database, "combined")
+                            self.assertNotEqual(competing.returncode, 0)
+                            self.assertIn("runtime owner", competing.stderr)
+                            self.assertIsNone(primary.poll())
+                        finally:
+                            release.set()
+                        self.assertTrue(received.wait(10), "combined runtime did not finish synthetic delivery")
+                        self.assertEqual(primary.wait(timeout=8), 0)
                     with running(database, "combined", root=root, extra=bridge):
-                        self.assertTrue(received.wait(10), "combined runtime did not deliver to local sink")
+                        time.sleep(1.2)
                     self.assertEqual(len(seen), 1)
                     self.assertEqual(seen[0]["target"]["chat_id"], "synthetic")
                     with sqlite3.connect(database) as connection:
@@ -262,6 +284,7 @@ class RuntimeContainer(unittest.TestCase):
                     self.assertTrue(any(status == "sent" and "fixture-receipt" in (result or "")
                                         for status, result in rows), rows)
                 finally:
+                    release.set()
                     sink.shutdown()
                     thread.join()
 
