@@ -77,6 +77,26 @@ class ProgressReceiptSchemaTests(unittest.TestCase):
                 initialize(connection)
             self.assertEqual(changed, connection.execute("SELECT sql FROM sqlite_master WHERE name=?", (TABLE,)).fetchone()[0])
 
+    def test_explicit_attached_index_or_trigger_rejected_without_rewriting(self):
+        from notification_center.progress_receipts import initialize
+        for ddl in (
+            f"CREATE UNIQUE INDEX fixture_extra ON {TABLE}(event_id)",
+            f"CREATE TRIGGER fixture_extra AFTER INSERT ON {TABLE} BEGIN SELECT 1; END",
+        ):
+            with self.subTest(ddl=ddl), sqlite3.connect(":memory:") as connection:
+                initialize(connection)
+                connection.execute("CREATE TABLE unrelated(id TEXT)")
+                connection.execute("CREATE INDEX unrelated_fixture ON unrelated(id)")
+                self.assertTrue(schema_ready(connection))
+                connection.execute(ddl)
+                before = connection.execute(
+                    "SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+                self.assertFalse(schema_ready(connection))
+                with self.assertRaisesRegex(sqlite3.OperationalError, "incompatible"):
+                    initialize(connection)
+                self.assertEqual(before, connection.execute(
+                    "SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall())
+
     def test_mesh_adapter_migration_idempotency_and_rollback(self):
         from notification_center.progress_receipts import initialize
         with tempfile.TemporaryDirectory() as tmp:

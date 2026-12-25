@@ -47,7 +47,17 @@ def schema_ready(connection) -> bool:
                 for index, name in enumerate(_COLUMNS)]
     actual = [(row[0], row[1], str(row[2]).upper(), row[3], row[4], row[5])
               for row in rows]
-    return actual == expected
+    if actual != expected:
+        return False
+    # The table's SQL does not include separately installed indexes or
+    # triggers. Only the implicit index of the exact primary key is valid.
+    attached = connection.execute(
+        "SELECT type,name,sql FROM sqlite_master WHERE tbl_name=? "
+        "AND type IN ('index','trigger') ORDER BY type,name", (TABLE,)
+    ).fetchall()
+    return [(row[0], row[1], row[2]) for row in attached] == [
+        ("index", f"sqlite_autoindex_{TABLE}_1", None)
+    ]
 
 
 def require_schema(connection) -> None:
