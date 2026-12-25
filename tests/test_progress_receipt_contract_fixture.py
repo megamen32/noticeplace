@@ -373,6 +373,51 @@ class ProgressReceiptContractFixture(unittest.TestCase):
             })
         self.assertEqual(before, counts())
 
+    def test_exact_orphan_blob_receipt_key_is_never_reused(self):
+        # SQLite TEXT PRIMARY KEY permits a BLOB with the same UTF-8 bytes.
+        # It is corrupt evidence, never authority to return a saved payload.
+        cases = (("fixture-blob-v1", "v1"), ("fixture-blob-off", None),
+                 ("fixture-blob-generic", "generic"))
+        with self.center._connection:
+            for key, _ in cases:
+                self.center._connection.execute(
+                    f"INSERT INTO {TABLE}(idempotency_key,event_id,incident_id,project,"
+                    "principal_kind,principal_id,incident_role,request_sha256) VALUES(?,?,?,?,?,?,?,?)",
+                    (key.encode("utf-8"), "fixture-orphan", self.incident_id, "fixture",
+                     "configured", "fixture-principal-one", "executor", "0" * 64),
+                )
+        for predicate, params in (
+            ("idempotency_key IN (?,CAST(? AS BLOB))", (cases[0][0], cases[0][0])),
+            ("idempotency_key=CAST(? AS BLOB)", (cases[0][0],)),
+        ):
+            plan = self.center._connection.execute(
+                f"EXPLAIN QUERY PLAN SELECT 1 FROM {TABLE} WHERE {predicate}", params,
+            ).fetchall()
+            self.assertTrue(any("SEARCH" in row[3] and f"sqlite_autoindex_{TABLE}_1" in row[3]
+                                for row in plan), [tuple(row) for row in plan])
+            self.assertFalse(any("SCAN" in row[3] for row in plan), [tuple(row) for row in plan])
+        counts = lambda: tuple(self.center._connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                               for table in ("events", "audit_events", "deliveries", TABLE))
+        for key, gate in cases:
+            with self.subTest(gate=gate):
+                before = counts()
+                if gate == "generic":
+                    with self.assertRaises(IdempotencyConflict):
+                        self.center.create_event("fixture-two", key, {
+                            "schema": "notify.event.v1", "project": "fixture", "recipient": "fixture",
+                            "kind": "notification", "severity": "notice", "title": "Fixture",
+                            "body": "Fixture", "dedup_key": key,
+                        })
+                else:
+                    status, result = self.request(gate=gate, key=key)
+                    self.assertEqual(409, status, result)
+                    self.assertNotIn("event_id", result)
+                    self.assertNotIn("payload", result)
+                self.assertEqual(before, counts())
+                self.assertIsNone(self.center._connection.execute(
+                    "SELECT 1 FROM events WHERE idempotency_key=?", (key,),
+                ).fetchone())
+
     def test_untrustworthy_receipt_key_table_preserves_reads_and_refuses_writes(self):
         # A non-PK TEXT affinity column can hold duplicate keys or BLOBs;
         # declared type alone is not proof of exact absence.

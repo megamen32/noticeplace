@@ -172,7 +172,16 @@ def bound_key_exists(connection, key: str) -> bool:
             or key_columns[0][4] is not None or key_columns[0][5] != 1):
         raise sqlite3.OperationalError("progress receipt key schema is incompatible")
     return connection.execute(
-        f"SELECT 1 FROM {TABLE} WHERE idempotency_key=?", (key,)
+        f"SELECT 1 FROM {TABLE} WHERE idempotency_key IN (?,CAST(? AS BLOB))", (key, key)
+    ).fetchone() is not None
+
+
+def blob_equivalent_exists(connection, key: str) -> bool:
+    """A same-byte BLOB key is corrupt evidence, never a readable receipt."""
+    # A cast of the parameter keeps the indexed key column untouched, and
+    # sends ordinary text over the SQLite/Mesh transport (not a binary value).
+    return connection.execute(
+        f"SELECT 1 FROM {TABLE} WHERE idempotency_key=CAST(? AS BLOB)", (key,)
     ).fetchone() is not None
 
 

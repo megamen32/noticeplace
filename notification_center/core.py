@@ -5939,6 +5939,8 @@ class NotificationCenter:
                     incident_id, str(incident["project"]), *identity,
                     progress_receipts.commitment(safe_plan, safe_step, evidence_refs, safe_fingerprint, heartbeat, actor),
                 )
+                if progress_receipts.blob_equivalent_exists(connection, key):
+                    raise IdempotencyConflict("progress receipt is unavailable")
                 existing = progress_receipts.lookup(connection, key)
                 marker = progress_receipts.event_marker(connection, key)
                 if existing is not None:
