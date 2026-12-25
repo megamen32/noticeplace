@@ -350,8 +350,10 @@ class NotificationCenter:
             initialize_voice_recipients(self)
             initialize(self)
             from .phone_mesh_api import initialize as initialize_phone_mesh
+            from .progress_receipts import initialize as initialize_progress_receipts
             with self._lock, self._connection:
                 initialize_phone_mesh(self._connection)
+                initialize_progress_receipts(self._connection)
         from .task_decisions import TaskDecisionStore
         self.task_decisions = TaskDecisionStore(self)
 

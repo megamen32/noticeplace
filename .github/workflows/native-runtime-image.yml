@@ -13,6 +13,7 @@ on:
       - 'tests/test_runtime_container.py'
       - 'tests/test_combined_readiness.py'
       - 'tests/test_index_migration_idempotency.py'
+      - 'tests/test_progress_receipt_schema.py'
       - 'tests/test_phone_bridge_http.py'
       - 'tests/test_phone_bridge_review.py'
       - 'VERSION'
@@ -42,6 +43,7 @@ jobs:
           export NO_PROXY=127.0.0.1,127.0.0.2,localhost
           export no_proxy="$NO_PROXY"
           python3 -B -m unittest discover -s tests -p test_index_migration_idempotency.py
+          python3 -B -m unittest discover -s tests -p test_progress_receipt_schema.py
           python3 -B -m unittest discover -s tests -p test_combined_readiness.py
           python3 -B -m unittest discover -s tests -p test_phone_bridge_http.py
           python3 -B -m unittest discover -s tests -p test_phone_bridge_review.py

@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from notification_center.core import NotificationCenter
 from notification_center.mesh_store import Connection as MeshConnection
+from notification_center.progress_receipts import require_schema, schema_ready
 
 TABLE = "health_progress_receipts_v1"
 TOKEN = {"fixture": {"project": "fixture"}}
@@ -19,6 +20,7 @@ class ProgressReceiptSchemaTests(unittest.TestCase):
             db = Path(tmp) / "fixture.sqlite3"
             center = NotificationCenter(db, TOKEN)
             try:
+                self.assertTrue(schema_ready(center._connection))
                 with center._connection:
                     center._connection.execute(
                         "INSERT INTO events(idempotency_key,event_id,incident_id,payload_json,created_at) "
@@ -30,6 +32,12 @@ class ProgressReceiptSchemaTests(unittest.TestCase):
             opened = NotificationCenter(db, TOKEN, bootstrap_store=False, require_existing_store=True)
             try:
                 self.assertEqual([], opened._connection.execute(f"PRAGMA table_info({TABLE})").fetchall())
+                self.assertFalse(schema_ready(opened._connection))
+                with self.assertRaisesRegex(sqlite3.OperationalError, "schema is unavailable"):
+                    require_schema(opened._connection)
+                # Existing runtime reads stay available without this future feature.
+                self.assertEqual("fixture-event", opened._connection.execute(
+                    "SELECT event_id FROM events WHERE idempotency_key='fixture-key'").fetchone()[0])
             finally:
                 opened._connection.close()
             for _ in range(2):
@@ -37,11 +45,37 @@ class ProgressReceiptSchemaTests(unittest.TestCase):
                 try:
                     columns = migrated._connection.execute(f"PRAGMA table_info({TABLE})").fetchall()
                     self.assertTrue(columns, "normal bootstrap must install the receipt schema")
+                    require_schema(migrated._connection)
                     self.assertEqual(0, migrated._connection.execute(f"SELECT COUNT(*) FROM {TABLE}").fetchone()[0])
                     self.assertEqual("fixture-event", migrated._connection.execute(
                         "SELECT event_id FROM events WHERE idempotency_key='fixture-key'").fetchone()[0])
                 finally:
                     migrated._connection.close()
+
+    def test_unexpected_schema_is_not_rewritten(self):
+        from notification_center.progress_receipts import initialize
+        with sqlite3.connect(":memory:") as connection:
+            connection.execute(f"CREATE TABLE {TABLE}(unexpected TEXT)")
+            connection.execute(f"INSERT INTO {TABLE}(unexpected) VALUES('fixture')")
+            before = connection.execute("SELECT sql FROM sqlite_master WHERE name=?", (TABLE,)).fetchone()
+            with self.assertRaisesRegex(sqlite3.OperationalError, "incompatible"):
+                initialize(connection)
+            self.assertFalse(schema_ready(connection))
+            self.assertEqual(before, connection.execute("SELECT sql FROM sqlite_master WHERE name=?", (TABLE,)).fetchone())
+            self.assertEqual([("fixture",)], connection.execute(f"SELECT unexpected FROM {TABLE}").fetchall())
+
+    def test_same_columns_with_unexpected_constraint_are_not_accepted(self):
+        from notification_center.progress_receipts import initialize
+        with sqlite3.connect(":memory:") as connection:
+            initialize(connection)
+            definition = connection.execute("SELECT sql FROM sqlite_master WHERE name=?", (TABLE,)).fetchone()[0]
+            connection.execute(f"DROP TABLE {TABLE}")
+            changed = definition.rsplit(")", 1)[0] + ", UNIQUE(event_id))"
+            connection.execute(changed)
+            self.assertFalse(schema_ready(connection))
+            with self.assertRaisesRegex(sqlite3.OperationalError, "incompatible"):
+                initialize(connection)
+            self.assertEqual(changed, connection.execute("SELECT sql FROM sqlite_master WHERE name=?", (TABLE,)).fetchone()[0])
 
     def test_mesh_adapter_migration_idempotency_and_rollback(self):
         from notification_center.progress_receipts import initialize
