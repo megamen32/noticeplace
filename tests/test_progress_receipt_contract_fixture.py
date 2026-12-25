@@ -259,6 +259,150 @@ class ProgressReceiptContractFixture(unittest.TestCase):
         self.assertGreaterEqual(len(observed), 4)
         self.assertTrue(all(active for _, active in observed), observed)
 
+    def test_existing_legacy_intake_retry_does_not_need_sqlite_writer_lock(self):
+        import sqlite3
+        event = {
+            "schema": "notify.event.v1", "project": "fixture", "recipient": "fixture",
+            "kind": "notification", "severity": "notice", "title": "Fixture",
+            "body": "Fixture", "dedup_key": "fixture-legacy-read-lock",
+        }
+        original = self.center.create_event("fixture-one", "fixture-legacy-read-lock", event)
+        self.assertEqual(200, self.request(key="fixture-bound-read-lock")[0])
+        counts = lambda: tuple(self.center._connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                               for table in ("events", "audit_events", "deliveries", TABLE))
+        before = counts()
+        other = sqlite3.connect(self.database)
+        try:
+            # Deterministic: a held writer reservation and zero busy timeout.
+            # WAL readers can still observe committed rows without waiting.
+            other.execute("BEGIN IMMEDIATE")
+            self.center._connection.execute("PRAGMA busy_timeout=0")
+            repeated = self.center.create_event("fixture-one", "fixture-legacy-read-lock", event)
+            self.assertTrue(repeated["idempotent"])
+            self.assertEqual(original["event_id"], repeated["event_id"])
+            with self.assertRaises(IdempotencyConflict):
+                self.center.create_event("fixture-two", "fixture-bound-read-lock", event)
+            self.assertEqual(before, counts())
+        finally:
+            other.rollback()
+            other.close()
+
+    def test_fresh_generic_intake_rechecks_bound_key_after_read_snapshot(self):
+        legacy = self.center
+        other = NotificationCenter(self.database, TOKENS, default_quiet_hours=[],
+                                   bootstrap_store=False, require_existing_store=True)
+        begin = legacy._begin_receipt_writer_snapshot
+        fired = False
+
+        def between_snapshots():
+            nonlocal fired
+            self.assertFalse(legacy._connection.in_transaction)
+            fired = True
+            self.center = other
+            try:
+                status, result = self.request(key="fixture-between-snapshots")
+                self.assertEqual(200, status, result)
+            finally:
+                self.center = legacy
+            begin()
+
+        counts = lambda: tuple(legacy._connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                               for table in ("events", "audit_events", "deliveries", TABLE))
+        before = counts()
+        try:
+            with patch.object(legacy, "_begin_receipt_writer_snapshot", side_effect=between_snapshots):
+                with self.assertRaises(IdempotencyConflict):
+                    legacy.create_event("fixture-two", "fixture-between-snapshots", {
+                        "schema": "notify.event.v1", "project": "fixture", "recipient": "fixture",
+                        "kind": "notification", "severity": "notice", "title": "Fixture",
+                        "body": "Fixture", "dedup_key": "fixture-between-snapshots",
+                    })
+            self.assertTrue(fired)
+            self.assertEqual((before[0]+1, before[1]+1, before[2], before[3]+1), counts())
+        finally:
+            self.center = legacy
+            other._connection.close()
+
+    def test_generic_intake_does_not_finish_caller_owned_sqlite_transaction(self):
+        event = {
+            "schema": "notify.event.v1", "project": "fixture", "recipient": "fixture",
+            "kind": "notification", "severity": "notice", "title": "Fixture",
+            "body": "Fixture", "dedup_key": "fixture-caller-owned",
+        }
+        original = self.center.create_event("fixture-one", "fixture-caller-owned", event)
+        conn = self.center._connection
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            repeated = self.center.create_event("fixture-one", "fixture-caller-owned", event)
+            self.assertEqual(original["event_id"], repeated["event_id"])
+            self.assertTrue(conn.in_transaction)
+            with self.assertRaises(IdempotencyConflict):
+                self.center.create_event("fixture-one", "fixture-caller-owned", dict(event, body="different"))
+            self.assertTrue(conn.in_transaction)
+            before = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            import sqlite3
+            with self.assertRaisesRegex(sqlite3.OperationalError, "own writer transaction"):
+                self.center.create_event("fixture-one", "fixture-caller-owned-fresh", event)
+            self.assertTrue(conn.in_transaction)
+            self.assertEqual(before, conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+        finally:
+            conn.rollback()
+
+    def test_malformed_marker_bootstrap_retains_reads_but_refuses_keyed_intake(self):
+        with self.center._connection:
+            self.center._connection.execute("ALTER TABLE events DROP COLUMN progress_receipt_version")
+            self.center._connection.execute("ALTER TABLE events ADD COLUMN progress_receipt_version INTEGER")
+        self.center._connection.close()
+        self.center = NotificationCenter(self.database, TOKENS, default_quiet_hours=[],
+                                         require_existing_store=True)
+        self.assertIsNotNone(self.center.get_incident(self.incident_id))
+        counts = lambda: tuple(self.center._connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                               for table in ("events", "audit_events", "deliveries", TABLE))
+        before = counts()
+        for gate in (None, "v1"):
+            status, result = self.request(gate=gate)
+            self.assertEqual(500, status, result)
+            self.assertNotIn("event_id", result)
+            self.assertEqual(before, counts())
+        import sqlite3
+        with self.assertRaises(sqlite3.OperationalError):
+            self.center.create_event("fixture-one", "fixture-unsafe-intake", {
+                "schema": "notify.event.v1", "project": "fixture", "recipient": "fixture",
+                "kind": "notification", "severity": "notice", "title": "Fixture",
+                "body": "Fixture", "dedup_key": "fixture-unsafe-intake",
+            })
+        self.assertEqual(before, counts())
+
+    def test_untrustworthy_receipt_key_table_preserves_reads_and_refuses_writes(self):
+        # A non-PK TEXT affinity column can hold duplicate keys or BLOBs;
+        # declared type alone is not proof of exact absence.
+        with self.center._connection:
+            self.center._connection.execute(f"DROP TABLE {TABLE}")
+            self.center._connection.execute(f"CREATE TABLE {TABLE}(idempotency_key TEXT, unexpected TEXT)")
+            self.center._connection.executemany(f"INSERT INTO {TABLE}(idempotency_key) VALUES(?)",
+                                               [("fixture-held-key",), ("fixture-held-key",),
+                                                (b"fixture-nontext-key",)])
+        self.center._connection.close()
+        self.center = NotificationCenter(self.database, TOKENS, default_quiet_hours=[],
+                                         require_existing_store=True)
+        self.assertIsNotNone(self.center.get_incident(self.incident_id))
+        counts = lambda: tuple(self.center._connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                               for table in ("events", "audit_events", "deliveries", TABLE))
+        before = counts()
+        for key in ("fixture-held-key", "fixture-nontext-key", "fixture-absent-key"):
+            status, result = self.request(gate=None, key=key)
+            self.assertEqual(500, status, result)
+            self.assertNotIn("event_id", result)
+            self.assertEqual(before, counts())
+        import sqlite3
+        with self.assertRaises(sqlite3.OperationalError):
+            self.center.create_event("fixture-one", "fixture-unsafe-intake", {
+                "schema": "notify.event.v1", "project": "fixture", "recipient": "fixture",
+                "kind": "notification", "severity": "notice", "title": "Fixture",
+                "body": "Fixture", "dedup_key": "fixture-unsafe-intake",
+            })
+        self.assertEqual(before, counts())
+
     def test_default_off_bootstrap_with_incompatible_receipt_table(self):
         with self.center._connection:
             self.center._connection.execute(f"DROP TABLE {TABLE}")

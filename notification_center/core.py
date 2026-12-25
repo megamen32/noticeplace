@@ -2743,37 +2743,28 @@ class NotificationCenter:
         parent_event_id = str(event.get("parent_event_id") or "")[:128] or None
         parent_incident_id = str(event.get("parent_incident_id") or "")[:128] or None
         ingress = {str(key): str(value)[:512] for key, value in (request_meta or {}).items() if str(key) in {"peer_ip", "source_ip", "proxy_ip", "forwarded_for"}}
-        with self._lock, self._connection:
-            payload_json = json.dumps(dict(event), ensure_ascii=False, sort_keys=True)
-            consumer_id = str(scope.get("consumer_id") or "") or self._builtin_profile_for_event(event)
-            self._begin_receipt_writer_snapshot()
+        payload_json = json.dumps(dict(event), ensure_ascii=False, sort_keys=True)
+        consumer_id = str(scope.get("consumer_id") or "") or self._builtin_profile_for_event(event)
+        # Existing SQLite events need no writer reservation. Keep guard,
+        # lookup and response in one read snapshot; absent rows are rechecked
+        # under the writer reservation below. Mesh retains its own context.
+        with self._lock:
+            if isinstance(self._connection, sqlite3.Connection):
+                with self._receipt_lookup_snapshot():
+                    self._reject_bound_progress_key(idempotency_key)
+                    previous = self._connection.execute("SELECT event_id, incident_id, payload_json, payload_sha256 FROM events WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
+                    if previous is not None:
+                        return self._existing_create_event_reply(previous, payload_json, scope, _onboarding_consumer_id)
+                if self._connection.in_transaction:
+                    # An outer SQLite transaction belongs to its caller. Do
+                    # not attempt a fresh write whose reservation/rollback we
+                    # cannot own, or prematurely commit that outer transaction.
+                    raise sqlite3.OperationalError("new event requires its own writer transaction")
+        with self._lock, self._create_event_writer_context():
             self._reject_bound_progress_key(idempotency_key)
             previous = self._connection.execute("SELECT event_id, incident_id, payload_json, payload_sha256 FROM events WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
             if previous is not None:
-                matches = (previous['payload_sha256'] == hashlib.sha256(payload_json.encode()).hexdigest()
-                           if previous['payload_sha256'] else previous['payload_json'] == payload_json)
-                if not matches:
-                    raise IdempotencyConflict("Idempotency-Key was already used with different event content")
-                previous_incident = self.get_incident(str(previous["incident_id"]))
-                if _onboarding_consumer_id and previous_incident["consumer_id"] != _onboarding_consumer_id:
-                    raise IdempotencyConflict("Idempotency-Key belongs to a different consumer")
-                initial = self._connection.execute(
-                    "SELECT id FROM deliveries WHERE incident_id = ? AND channel NOT LIKE 'gptadmin.agent:%' ORDER BY created_at, id LIMIT 1",
-                    (previous["incident_id"],),
-                ).fetchone()
-                previous_event = json.loads(previous["payload_json"])
-                previous_job = self._effective_agent_job(previous_event, scope) if isinstance(previous_event, dict) else ""
-                agent_delivery = self._connection.execute(
-                    "SELECT id FROM deliveries WHERE delivery_key = ?",
-                    (f"{previous['incident_id']}:gptadmin.agent:{previous_job}:event:{previous['event_id']}",),
-                ).fetchone() if previous_job else None
-                if previous_job == HEALTH_DIAGNOSIS_AGENT_JOB:
-                    agent_delivery = self._connection.execute(
-                        "SELECT id FROM deliveries WHERE delivery_key = ?",
-                        (f"{previous['incident_id']}:gptadmin.agent:{previous_job}:incident",),
-                    ).fetchone() or agent_delivery
-                previous_incident = self.get_incident(previous["incident_id"])
-                return {"event_id": previous["event_id"], "incident_id": previous["incident_id"], "state": previous_incident["state"], "deduplicated": False, "idempotent": True, "initial_delivery_id": initial["id"] if initial else None, "agent_job_delivery_id": agent_delivery["id"] if agent_delivery else None, "notifications_muted": bool(previous_incident.get("notifications_muted"))}
+                return self._existing_create_event_reply(previous, payload_json, scope, _onboarding_consumer_id)
             project, recipient, dedup_key = str(event["project"]), str(event["recipient"]), str(event["dedup_key"])
             if correlation_id and self._connection.execute(
                     "SELECT 1 FROM incident_discard_tombstones WHERE project=? AND recipient=? AND IFNULL(consumer_id,'')=IFNULL(?,'') AND dedup_key=? AND correlation_id=? LIMIT 1",
@@ -3015,6 +3006,33 @@ class NotificationCenter:
                 return str(row['id'])
             return self._schedule_delivery(incident_id, 'telegram.main', 'card-refresh:' + uuid.uuid4().hex, due,
                                            refresh_target)
+
+    def _existing_create_event_reply(self, previous, payload_json, scope, _onboarding_consumer_id):
+        """Read-only projection of an existing legacy event inside its admission snapshot."""
+        matches = (previous['payload_sha256'] == hashlib.sha256(payload_json.encode()).hexdigest()
+                   if previous['payload_sha256'] else previous['payload_json'] == payload_json)
+        if not matches:
+            raise IdempotencyConflict("Idempotency-Key was already used with different event content")
+        previous_incident = self.get_incident(str(previous["incident_id"]))
+        if _onboarding_consumer_id and previous_incident["consumer_id"] != _onboarding_consumer_id:
+            raise IdempotencyConflict("Idempotency-Key belongs to a different consumer")
+        initial = self._connection.execute(
+            "SELECT id FROM deliveries WHERE incident_id = ? AND channel NOT LIKE 'gptadmin.agent:%' ORDER BY created_at, id LIMIT 1",
+            (previous["incident_id"],),
+        ).fetchone()
+        previous_event = json.loads(previous["payload_json"])
+        previous_job = self._effective_agent_job(previous_event, scope) if isinstance(previous_event, dict) else ""
+        agent_delivery = self._connection.execute(
+            "SELECT id FROM deliveries WHERE delivery_key = ?",
+            (f"{previous['incident_id']}:gptadmin.agent:{previous_job}:event:{previous['event_id']}",),
+        ).fetchone() if previous_job else None
+        if previous_job == HEALTH_DIAGNOSIS_AGENT_JOB:
+            agent_delivery = self._connection.execute(
+                "SELECT id FROM deliveries WHERE delivery_key = ?",
+                (f"{previous['incident_id']}:gptadmin.agent:{previous_job}:incident",),
+            ).fetchone() or agent_delivery
+        previous_incident = self.get_incident(previous["incident_id"])
+        return {"event_id": previous["event_id"], "incident_id": previous["incident_id"], "state": previous_incident["state"], "deduplicated": False, "idempotent": True, "initial_delivery_id": initial["id"] if initial else None, "agent_job_delivery_id": agent_delivery["id"] if agent_delivery else None, "notifications_muted": bool(previous_incident.get("notifications_muted"))}
 
     def _builtin_profile_for_event(self, event: Mapping[str, Any]) -> str:
         """Resolve a legacy event to the ordinary built-in mode profile."""
@@ -5591,6 +5609,16 @@ class NotificationCenter:
         # lazily (on its first write), too late for admission/readback checks.
         if isinstance(self._connection, sqlite3.Connection) and not self._connection.in_transaction:
             self._connection.execute("BEGIN IMMEDIATE")
+
+    @contextmanager
+    def _create_event_writer_context(self):
+        # Recheck ownership after re-acquiring the lock. Never let a sqlite
+        # context manager commit or roll back someone else's transaction.
+        if isinstance(self._connection, sqlite3.Connection) and self._connection.in_transaction:
+            raise sqlite3.OperationalError("new event requires its own writer transaction")
+        with self._connection:
+            self._begin_receipt_writer_snapshot()
+            yield
 
     @contextmanager
     def _receipt_lookup_snapshot(self):

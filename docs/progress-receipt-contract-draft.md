@@ -20,6 +20,22 @@ ordinary same-bundle behavior is unchanged; there is no historical backfill.
 Missing, inconsistent or orphaned bound receipts are held rather than replayed.
 A missing old-store schema does not impede ordinary legacy operations; enabling
 new authenticated writes requires the versioned table and exact marker schema.
+An incompatible existing schema is not the same as a missing legacy schema:
+ordinary startup and unrelated reads remain available, but keyed writes fail
+closed when their unbound status cannot be established from the marker and
+receipt key shape. In particular, a wrong marker type or untrustworthy receipt
+key column cannot safely authorize keyed intake. This is intentionally a
+degraded write-admission state, not evidence that the store's writers are ready.
+Do not rewrite or discard such a schema to restore writes automatically.
+Maintenance/HA verification must distinguish read availability from successful
+write admission before feature activation.
+
+For SQLite generic event intake, a committed legacy duplicate is read in one
+snapshot without taking the writer reservation. Fresh keys recheck the guard
+and row under a new writer reservation before insertion. Existing retries may
+use a caller-owned SQLite snapshot without ending its transaction; fresh keys
+in an externally owned transaction fail before admission. Mesh retains its
+existing writer-transaction behavior.
 The synthetic suite covers disposable SQLite, in-memory HTTP and a mocked
 MeshConnection wire oracle, including injected transaction rollback.
 
