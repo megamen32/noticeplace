@@ -70,3 +70,51 @@ never route public traffic to it. Readiness is not permission to send real notif
 only the newly owned runtime on rollback; if any writes were accepted,
 the old service must not restart from a stale database copy. Coordinate
 the authoritative state and rollback with the storage owner.
+
+
+### Host phone bridge against the authoritative API (opt-in)
+
+This source provides the internal POST routes `/v1/internal/phone-line`
+(status/claim/renew/release) and `/v1/internal/phone-sms-receipts`
+(report/pending/projected). Status is the **durable line reservation** state,
+not proof of physical telephone readiness. The host bridge retains its existing
+local PBX, AgentCall socket, phone idle checks and SMS spool projection; it never
+opens a second NoticePlace database when configured for remote mode.
+
+- Set `NOTIFY_PHONE_MESH_TOKEN_FILE` on the authoritative API to an absolute
+  protected file supplied by the operator. The resolved regular file must be
+  service/root-owned and not group-writable, world-accessible or executable;
+  use mode 0400/0600, or 0440/0640 with an assigned service group. Kubernetes
+  projected Secret symlinks are supported, but their target permissions apply. Set `NOTIFY_PHONE_MESH_HOST` to the
+  exact bridge hostname (the current projection owner is
+  `roomhacker-server-100`). The API grants only these two route groups to that
+  dedicated bearer. No setting means routes are disabled. The token must not be
+  the health, MCP, or generic configured producer bearer.
+- Set `NOTIFY_PHONE_MESH_API_URL` on the host bridge to the private API's
+  authenticated HTTPS origin (or an operator-owned authenticated loopback
+  gateway with a literal loopback address). Set `NOTIFY_PHONE_MESH_TOKEN_FILE`
+  there to the corresponding protected credential file. Never put the bearer in
+  the URL, logs, source, or a request body. No redirects, ambient proxy, raw SQL,
+  shared database mount or fallback are used. Partial remote configuration
+  fails closed.
+- The K3s/API owner must verify the sole authoritative store, the protected
+  narrow ingress, the imported receipt and lease state, and the active
+  `s21-operator-lease` writer's binding to the same authority before the host
+  bridge owner enables remote mode. The bridge conservatively budgets an exact holder's
+  remaining lease from request start and rechecks immediately before native
+  dispatch (Linux suspend-aware clock); this does not replace the physical
+  provider/S21 single-path ownership fence. No user-space deadline can fence
+  an arbitrary pause between the final check and the physical effect; clock
+  jumps on the writer can also invalidate a time lease. Activation requires
+  proof that the physical phone path and the independent operator lease have
+  one authoritative owner. Do not start the old mesh store or use its
+  stale local copy to make the phone appear ready. Do not test by dialing or
+  sending an SMS. Verify authenticated reservation status and synthetic
+  receipt handling; actual local phone readiness remains separate.
+- Rollout order: deploy the API with the above bindings, verify it with
+  synthetic fixtures and a read-only status check, then configure the existing
+  host bridge through its operator. If the route is unavailable, the bridge
+  must not dial, acquire an alternate store, or discard unknown SMS receipts.
+  For rollback leave the incompatible bridge stopped rather than re-enable the
+  old writer. The standalone (no remote settings) path still uses its existing
+  explicitly configured store.

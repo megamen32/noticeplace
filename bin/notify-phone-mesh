@@ -24,36 +24,35 @@ import uuid
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from notification_center.agentcall_phone import _unix_request
-from notification_center.core import NotificationCenter
+from notification_center.core import NotificationCenter, ValidationError
 from notification_center.mesh_phone import read_frame
+from notification_center.phone_mesh_api import PhoneMeshStore, RemotePhoneMeshStore, read_token_file, claim_deadline, claim_fresh, lease_clock
 
 
 class PhoneControl:
     def __init__(self):
-        self.center=NotificationCenter(os.environ['NOTIFY_CENTER_DB'],{})
+        api_url=os.environ.get('NOTIFY_PHONE_MESH_API_URL','')
+        api_token_file=os.environ.get('NOTIFY_PHONE_MESH_TOKEN_FILE','')
+        self.center=None
+        if api_url or api_token_file:
+            # Explicit remote mode never falls back to the old mesh socket or
+            # a local database, even when authority is unavailable.
+            self.store=RemotePhoneMeshStore(api_url,read_token_file(api_token_file))
+        else:
+            self.center=NotificationCenter(os.environ['NOTIFY_CENTER_DB'],{})
+            self.store=PhoneMeshStore(self.center,socket.gethostname())
         self.socket=os.environ.get('AGENTCALL_PHONE_SOCKET','/run/agentcall/control.sock')
         self.holder=None
         self.preparing=False
         self.release_after=0.0
         self.lock=threading.Lock()
-        with self.center._lock,self.center._connection:
-            self.center._connection.execute('CREATE TABLE IF NOT EXISTS gsm2sip_mesh_receipts '
-                '(id TEXT PRIMARY KEY,event TEXT NOT NULL,projected INTEGER NOT NULL DEFAULT 0,updated_at REAL NOT NULL)')
-
     def sms_report(self,value):
-        receipt=str(uuid.UUID(value['id']))
-        event=value['event']
-        if event not in {'submitted','delivered','failed','undelivered'}:
+        if not isinstance(value,dict) or not {'id','event'} <= set(value):
             raise ValueError('invalid SMS report')
-        with self.center._lock,self.center._connection:
-            existing=self.center._connection.execute('SELECT event FROM gsm2sip_mesh_receipts WHERE id=?',(receipt,)).fetchone()
-            if existing:
-                if existing['event']==event:return {'ok':True}
-                if existing['event']!='submitted':return {'ok':False}
-            self.center._connection.execute('INSERT INTO gsm2sip_mesh_receipts(id,event,updated_at) VALUES(?,?,?) '
-                'ON CONFLICT(id) DO UPDATE SET event=excluded.event,projected=0,updated_at=excluded.updated_at',
-                (receipt,event,time.time()))
-        return {'ok':True}
+        try:
+            return self.store.sms('report',str(uuid.UUID(value['id'])),value['event'])
+        except (TypeError,AttributeError,ValidationError) as error:
+            raise ValueError('invalid SMS report') from error
 
     def project_sms_reports(self):
         # The existing AutoFind receipt path has one owner on100. Standbys
@@ -61,12 +60,10 @@ class PhoneControl:
         if socket.gethostname()!='roomhacker-server-100':return
         sys.path.insert(0,'/usr/local/lib/autosell-gsm2sip')
         original=importlib.import_module('gsm2sip_report_agi')
-        with self.center._lock:
-            rows=self.center._connection.execute('SELECT id,event FROM gsm2sip_mesh_receipts WHERE projected=0 ORDER BY updated_at LIMIT 8').fetchall()
+        rows=self.store.sms('pending')['reports']
         for row in rows:
             if original.persist_report(row['id'],row['event']):
-                with self.center._lock,self.center._connection:
-                    self.center._connection.execute('UPDATE gsm2sip_mesh_receipts SET projected=1 WHERE id=? AND event=?', (row['id'],row['event']))
+                self.store.sms('projected',row['id'],row['event'])
 
     def replay_sms_reports(self):
         directory=Path('/var/spool/asterisk/noticeplace-mesh-reports')
@@ -94,24 +91,25 @@ class PhoneControl:
 
     def status(self):
         registered,active=self.pbx_status()
-        with self.center._lock:
-            lease=self.center._connection.execute('SELECT holder,expires_at FROM runtime_leases WHERE name=?',('phone-line',)).fetchone()
-            operator=self.center.get_runtime_setting('s21-operator-lease')
-        busy=lease is not None and lease['expires_at']>time.time()
-        if operator:
-            busy=busy or json.loads(operator)['expires_at']>time.time()
-        native=False
-        try:
-            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as probe:
-                probe.settimeout(.5);probe.connect(self.socket);native=True
-        except OSError:pass
-        # Connect/close sends no control frame and never originates a call.
-        ready=native and registered and active==0 and not busy and self.phone_idle(require_local_peer=True)
+        busy=self.store.line('status')['busy']
+        with self.lock:
+            busy=busy or self.holder is not None or self.preparing
+        ready=registered and active==0 and not busy and self.native_ready() and self.phone_idle(require_local_peer=True)
         status={'ready':ready}
         endpoint=os.environ.get('NOTICEPLACE_PHONE_PUBLIC_SIP_ENDPOINT')
         if ready and endpoint:
             status['sip_endpoint']=endpoint
         return status
+
+    def native_ready(self):
+        # Connect/close sends no control frame and never originates a call.
+        try:
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as probe:
+                probe.settimeout(.5)
+                probe.connect(self.socket)
+                return True
+        except OSError:
+            return False
 
     @staticmethod
     def phone_idle(*,require_local_peer=False):
@@ -176,13 +174,12 @@ class PhoneControl:
             _,active=self.pbx_status()
             try:
                 if active==0 and not preparing and time.time()>=release_after and self.phone_idle():
-                    with self.center._lock,self.center._connection:
-                        self.center._connection.execute('DELETE FROM runtime_leases WHERE name=? AND holder=?',('phone-line',holder))
+                    self.store.line('release',holder)
                     with self.lock:
                         if self.holder==holder:self.holder=None
                 else:
-                    self.center.claim_runtime_lease('phone-line',holder,120)
-            except sqlite3.Error:
+                    self.store.line('renew',holder)
+            except (sqlite3.Error,OSError):
                 # Keep the original holder and uncertain provider outcome.
                 pass
 
@@ -191,18 +188,29 @@ class PhoneControl:
         if not isinstance(value,dict) or not isinstance(value.get('message'),str) or not value['message'].strip():
             return b'{"ok":false,"admitted":false,"error":"invalid phone request"}'
         holder=socket.gethostname()+':'+str(uuid.uuid4())
-        with self.center._lock,self.center._connection:
-            operator=self.center.get_runtime_setting('s21-operator-lease')
-            busy=operator and json.loads(operator)['expires_at']>time.time()
-            if busy or not self.center.claim_runtime_lease('phone-line',holder,120):
-                return json.dumps({'ok':False,'admitted':False,'error':'Телефон занят; новый звонок не принят.'},ensure_ascii=False).encode()
-        # Persist the reservation before the real native control boundary.
+        # No call can be admitted on an unknown claim result. Hold the local
+        # admission lock across the bounded request and retain local occupancy
+        # even if a later renew cannot reach authority.
+        denied=json.dumps({'ok':False,'admitted':False,'error':'Телефон занят; новый звонок не принят.'},ensure_ascii=False).encode()
         with self.lock:
+            if self.holder or self.preparing:
+                return denied
+            started=lease_clock()
+            deadline=claim_deadline(self.store.line('claim',holder),holder,started)
+            if not claim_fresh(deadline,lease_clock()):
+                return denied
             self.holder=holder
             self.preparing=True
             self.release_after=time.time()+120
         try:
-            result=_unix_request(self.socket,body,float(os.environ.get('AGENTCALL_PHONE_TIMEOUT_SECONDS','30')))
+            timeout=float(os.environ.get('AGENTCALL_PHONE_TIMEOUT_SECONDS','30'))
+            # Recheck immediately before the native boundary, including any
+            # queue/suspend/local-preparation time after response parsing.
+            if not claim_fresh(deadline,lease_clock()):
+                with self.lock:
+                    if self.holder==holder:self.holder=None
+                return denied
+            result=_unix_request(self.socket,body,timeout)
             parsed=json.loads(result)
             with self.lock:
                 self.release_after=time.time()+(15 if parsed.get('ok') is True else 120)

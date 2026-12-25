@@ -2940,6 +2940,12 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
         raise RuntimeError("NOTIFY_MCP_TOKEN must be configured")
     health_workflow = HealthWorkflow(center, os.environ.get("TELEGRAM_CALLBACK_SECRET", "").strip() or None)
 
+    from .phone_mesh_api import LINE_PATH, SMS_PATH, dispatch as phone_mesh_dispatch, configured_bridge
+    bridge_tokens = {} if passive or observer or producer_only else configured_bridge(
+        os.environ.get("NOTIFY_PHONE_MESH_TOKEN_FILE", ""),
+        os.environ.get("NOTIFY_PHONE_MESH_HOST", ""),
+        {health_token, configured_mcp_token, *center._tokens},
+    )
     downloads = BoundedSemaphore(source_slots)
 
     class ApiHandler(BaseHTTPRequestHandler):
@@ -3239,6 +3245,12 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                     return
                 token = _bearer(self)
                 body = _json_body(self)
+                if self.path in {LINE_PATH, SMS_PATH}:
+                    if not bridge_tokens:
+                        self._reply(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                        return
+                    self._reply(HTTPStatus.OK, phone_mesh_dispatch(center, self.path, body, token, bridge_tokens))
+                    return
                 if self.path == "/v1/events":
                     key = self.headers.get("Idempotency-Key") or ""
                     if body.get("action") == "resolve":
