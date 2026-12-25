@@ -1311,8 +1311,11 @@ class DeliveryWorker:
             and str(incident.get('kind') or '') == 'incident'
             and str(incident['severity']) in {'critical','emergency'}
             and self._automatic_calls_enabled()):
+            from .incident_call_chain import chain_plan
+            plan=chain_plan(incident_id,self._matrix_call,self._telegram_call)
+            options={'fenced_plan':plan} if plan is not None else {}
             self._center.schedule_incident_call_chain_if_active(
-                incident_id, time.time() + self._phone_delay_seconds(str(incident['severity'])))
+                incident_id,time.time()+self._phone_delay_seconds(str(incident['severity'])),**options)
         if (
             not self._incident_call_order
             and
@@ -1602,16 +1605,29 @@ class DeliveryWorker:
                 return
             elif (str(delivery['channel']) in {'matrix.call','telegram.call'}
                   and call_chain_metadata(delivery)):
-                from .incident_call_chain import safe_missed
+                from .incident_call_chain import IncidentCallSender, fallback_evidence
                 adapter = self._matrix_call if delivery['channel']=='matrix.call' else self._telegram_call
                 if adapter is None: raise RuntimeError('incident call adapter is unavailable')
                 if not self._center.reserve_delivery_send(str(delivery['id']),float(delivery['claimed_at']),int(delivery['attempt'])):
                     return
                 call_reserved = True
-                result = adapter.send(payload,str(delivery['delivery_key']))
+                reserved=self._center.reserved_call_delivery(
+                    str(delivery['id']),float(delivery['claimed_at']),int(delivery['attempt']))
+                if reserved is None: return
+                if isinstance(adapter,IncidentCallSender):
+                    exact_payload=(self._center.delivery_payload(reserved)
+                                   if 'fenced_plan' in (call_chain_metadata(reserved) or {}) else payload)
+                    result=adapter.send_reserved(exact_payload,reserved)
+                elif 'fenced_plan' in (call_chain_metadata(reserved) or {}):
+                    result={'answered':None,'uncertain':True,'error':'fenced_route_pin_mismatch'}
+                else:
+                    result=adapter.send(payload,str(delivery['delivery_key']))
                 if isinstance(result, Mapping) and result.get('answered') is True and result.get('actor'):
                     outcome,reason='sent',None
-                elif safe_missed(result): outcome,reason='failed','Звонок завершён без ответа'
+                elif fallback_evidence(reserved,result):
+                    reason=('Подтверждено отсутствие допущенного звонка' if result.get('outcome')=='closed_without_admission'
+                            else 'Звонок завершён без ответа')
+                    outcome='failed'
                 else: outcome,reason='uncertain','Результат звонка неизвестен; повтор и переход к другому каналу остановлены'
                 self._center.complete_delivery(delivery['id'],outcome,reason,
                     claimed_at=delivery.get('claimed_at'),attempt=delivery.get('attempt'),result=result)
@@ -1872,6 +1888,10 @@ class DeliveryWorker:
             channels = [channel for channel in channels if not channel.startswith('gptadmin.agent:')]
         for delivery in self._center.reconciliation_pending_deliveries(limit, channels):
             channel = str(delivery["channel"])
+            if channel in {'matrix.call','telegram.call'} and 'fenced_plan' in (call_chain_metadata(delivery) or {}):
+                # The synchronous fenced attempt never reopens a lost write;
+                # no generic account adapter may reconcile another route.
+                continue
             adapter = adapters.get(channel)
             if adapter is None and channel.startswith("matrix."):
                 adapter = self._matrix_call

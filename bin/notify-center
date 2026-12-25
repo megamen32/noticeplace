@@ -177,7 +177,7 @@ def main() -> None:
     matrix_call = matrix_call_from_environment()
     telegram_call = None
     if call_order:
-        from notification_center.incident_call_chain import ORDER, IncidentCallSender
+        from notification_center.incident_call_chain import ORDER, IncidentCallSender, routes_from_environment
         if call_order != ORDER: raise RuntimeError('INCIDENT_CALL_ORDER must be Matrix, Telegram, phone')
         urls = [os.environ.get('MATRIX_CALL_URL',''), os.environ.get('TELEGRAM_CALL_URL','')]
         tokens = [os.environ.get('MATRIX_CALL_TOKEN',''), os.environ.get('TELEGRAM_CALL_TOKEN','')]
@@ -185,7 +185,9 @@ def main() -> None:
             raise RuntimeError('all incident call adapters must be configured')
         timeout = float(os.environ.get('INCIDENT_CALL_TIMEOUT_SECONDS','450'))
         if not 440 <= timeout <= 600: raise RuntimeError('invalid incident call timeout')
-        matrix_call, telegram_call = [IncidentCallSender(url,token,timeout) for url,token in zip(urls,tokens)]
+        routes=routes_from_environment(urls)
+        matrix_call, telegram_call = [IncidentCallSender(url,token,timeout,fenced_route=route)
+                                     for url,token,route in zip(urls,tokens,routes)]
     if role == "combined" and isinstance(android_phone, AgentCallPhoneAdapter):
         threading.Thread(target=android_phone.watch_voice_acknowledgements,
                          args=(center,), name="voice-ack", daemon=True).start()

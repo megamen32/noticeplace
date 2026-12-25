@@ -3599,11 +3599,11 @@ class NotificationCenter:
                 return None
             return self._schedule_delivery(incident_id, channel, "escalation", due_epoch)
 
-    def schedule_incident_call_chain_if_active(self, incident_id: str, due_epoch: float) -> str | None:
+    def schedule_incident_call_chain_if_active(self, incident_id: str, due_epoch: float, fenced_plan=None) -> str | None:
         """Materialize only Matrix; successors need their predecessor's receipt."""
         from .incident_call_chain import start
         with self._lock, self._connection:
-            return start(self, incident_id, due_epoch)
+            return start(self, incident_id, due_epoch, fenced_plan)
 
     def schedule_telegram_repeat_if_active(self, incident_id: str, sequence: int, due_epoch: float) -> str | None:
         """Persist one uniquely keyed critical repeat unless the incident is closed."""
@@ -3806,6 +3806,14 @@ class NotificationCenter:
                 return self._reserve_problem_call(dict(row), now)
             return True
 
+    def reserved_call_delivery(self, delivery_id: str, claimed_at: float, attempt: int) -> dict[str, Any] | None:
+        """Read only the exact durable sending lease and its immutable call plan."""
+        with self._lock:
+            row=self._connection.execute(
+                "SELECT * FROM deliveries WHERE id=? AND status='sending' AND claimed_at=? AND attempt=?",
+                (delivery_id,claimed_at,attempt)).fetchone()
+            return dict(row) if row is not None and str(row['channel']).endswith('.call') else None
+
     def _call_problem_key(self, row: Mapping[str, Any]) -> str:
         incident_id = str(row["incident_id"])
         original = self._health_original_event(incident_id) or {}
@@ -4005,11 +4013,37 @@ class NotificationCenter:
                 raise ValidationError("delivery not found")
             if reconciliation and str(row["status"]) != RECONCILIATION_PENDING:
                 return
-            from .incident_call_chain import metadata, receipt_projection, advance
+            from .incident_call_chain import metadata, receipt_projection, advance, fallback_evidence
             chain = metadata(row)
             if chain is not None and str(row['status']) not in {'claimed','sending',RECONCILIATION_PENDING}:
                 return
+            if (chain is not None and 'fenced_plan' in chain and row['channel'] in {'matrix.call','telegram.call'}
+                    and reconciliation):
+                return
+            if (chain is not None and 'fenced_plan' in chain and row['channel'] in {'matrix.call','telegram.call'}
+                    and row['status']=='sending' and outcome=='retry'):
+                # A reserved versioned call may already have reached UserIO.
+                # A generic retry must never reopen its admission or close.
+                outcome=RECONCILIATION_PENDING
+                result={'answered':None,'uncertain':True,'status':'unknown','error':'fenced_retry_blocked'}
+                safe_error='Результат звонка неизвестен; повтор остановлен'
             bounded_result = receipt_projection(result) if chain is not None else result
+            if (chain is not None and 'fenced_plan' in chain and row['channel'] in {'matrix.call','telegram.call'}
+                    and isinstance(bounded_result, Mapping) and bounded_result.get('receipt_type')
+                    and (row['status']!='sending' or claimed_at is None or attempt is None or reconciliation)):
+                # A versioned receipt only belongs to the exact newly reserved
+                # sending lease. Neither unreserved work nor crash readback may
+                # consume it or create another channel.
+                return
+            if (chain is not None and 'fenced_plan' in chain and row['channel'] in {'matrix.call','telegram.call'}
+                    and outcome=='failed' and row['status']=='sending'
+                    and isinstance(result,Mapping) and (result.get('receipt_type') or result.get('safe_to_fallback') is True)
+                    and not fallback_evidence(row,result)):
+                # Validate the raw proof before the lossy diagnostic projection;
+                # projection must not convert an invalid receipt into authority.
+                outcome=RECONCILIATION_PENDING
+                bounded_result={'answered':None,'uncertain':True,'status':'unknown','error':'invalid_fenced_receipt'}
+                safe_error='Результат звонка не подтверждён'
             direct_diagnosis = (str(row['channel']) == 'gptadmin.agent:health-diagnosis'
                                 and isinstance(bounded_result, Mapping)
                                 and bounded_result.get('route_id') == 'noticeplace-direct-health-diagnosis')

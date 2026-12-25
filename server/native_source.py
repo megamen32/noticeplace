@@ -9,7 +9,7 @@ import tarfile
 
 MANIFEST = 'server/native.sha256'
 MODULES = '''__init__ admin admin_http agent_job_helper agentcall_phone android_phone
-api_rollout consumer_lifecycle consumer_onboarding core delivery_retry exmanager_notice_transport
+api_rollout consumer_lifecycle consumer_onboarding core delivery_retry exmanager_notice_transport fenced_call_client
 gptadmin_agent gptadmin_phone health_session_lifecycle health_workflow herder_action_owner
 herder_policy_client historical_discard history_compaction http_api human_request_original
 human_request_progress incident_call_chain incident_card incident_classifier incident_lifecycle
