@@ -200,6 +200,121 @@ class ProgressReceiptContractFixture(unittest.TestCase):
         self.assertEqual(first["event_id"], repeated["event_id"])
         self.assertEqual(409, self.request()[0])
 
+    def test_two_center_legacy_lookup_cannot_return_concurrent_bound_receipt(self):
+        legacy = self.center
+        other = NotificationCenter(self.database, TOKENS, default_quiet_hours=[],
+                                   bootstrap_store=False, require_existing_store=True)
+        guard = legacy._reject_bound_progress_key
+        fired = False
+
+        def interleaved(key):
+            nonlocal fired
+            guard(key)
+            if not fired and key == "fixture-progress-http":
+                fired = True
+                self.center = other
+                try:
+                    status, payload = self.request()
+                    self.assertEqual(200, status, payload)
+                finally:
+                    self.center = legacy
+
+        try:
+            before = self.counts()
+            with patch.object(legacy, "_reject_bound_progress_key", side_effect=interleaved):
+                status, result = self.request(token="fixture-two", gate=None)
+            self.assertTrue(fired)
+            self.assertEqual(409, status, result)
+            self.assertNotIn("event_id", result)
+            self.assertEqual((before[0]+1, before[1]+1, before[2], before[3]+1), self.counts())
+        finally:
+            self.center = legacy
+            other._connection.close()
+
+    def test_all_legacy_key_lookup_seams_hold_sqlite_snapshot(self):
+        observed = []
+        guard = self.center._reject_bound_progress_key
+
+        def checked(key):
+            observed.append((key, self.center._connection.in_transaction))
+            guard(key)
+
+        with patch.object(self.center, "_reject_bound_progress_key", side_effect=checked):
+            self.assertEqual(200, self.request(gate=None)[0])
+            self.center.record_health_update(self.incident_id, "fixture-legacy-update", "health.fixture",
+                                             {"step": "fixture"}, actor="fixture-label")
+            self.center.create_event("fixture-one", "fixture-legacy-intake", {
+                "schema": "notify.event.v1", "project": "fixture", "recipient": "fixture",
+                "kind": "notification", "severity": "notice", "title": "Fixture",
+                "body": "Fixture", "dedup_key": "fixture-legacy-other",
+            })
+        self.assertGreaterEqual(len(observed), 4)
+        self.assertTrue(all(active for _, active in observed), observed)
+
+    def test_default_off_bootstrap_with_incompatible_receipt_table(self):
+        with self.center._connection:
+            self.center._connection.execute(f"DROP TABLE {TABLE}")
+            self.center._connection.execute(f"CREATE TABLE {TABLE}(idempotency_key TEXT PRIMARY KEY, unexpected TEXT)")
+        self.center._connection.close()
+        self.center = NotificationCenter(self.database, TOKENS, default_quiet_hours=[],
+                                         require_existing_store=True)
+        self.assertIsNotNone(self.center.get_incident(self.incident_id))
+        self.assertEqual(500, self.request()[0])
+        self.assertEqual(200, self.request(gate=None)[0])
+        with self.center._connection:
+            self.center._connection.execute(f"INSERT INTO {TABLE}(idempotency_key) VALUES('fixture-held-key')")
+        status, result = self.request(gate=None, key="fixture-held-key")
+        self.assertEqual(409, status, result)
+        self.assertNotIn("event_id", result)
+
+    def test_exact_bound_retry_at_whitespace_truncation_boundary(self):
+        body = dict(PROGRESS, step="a" * 127 + " " + "z")
+        status, first = self.request(body=body)
+        self.assertEqual(200, status, first)
+        self.reattach()
+        before = self.counts()
+        status, repeated = self.request(body=body)
+        self.assertEqual(200, status, repeated)
+        self.assertEqual(first["payload"], repeated["payload"])
+        self.assertEqual(first["event_id"], repeated["event_id"])
+        self.assertEqual(before, self.counts())
+
+    def test_bound_receipt_survives_ordinary_legacy_prose_compaction(self):
+        from notification_center.history_compaction import compact_event_details, ARCHIVED
+        status, first = self.request()
+        self.assertEqual(200, status, first)
+        with self.center._connection:
+            self.center._connection.execute("UPDATE incidents SET state='resolved',updated_at=0,resolved_at=0 WHERE id=?", (self.incident_id,))
+            self.center._connection.execute("UPDATE events SET created_at=0 WHERE incident_id=?", (self.incident_id,))
+            self.center._connection.execute("UPDATE deliveries SET status='cancelled' WHERE incident_id=?", (self.incident_id,))
+            self.center._connection.execute("UPDATE human_requests SET state='cancelled',task_control_state='clear' WHERE incident_id=?", (self.incident_id,))
+        before = self.counts()
+        result = compact_event_details(self.center._connection, cutoff=1)
+        self.assertGreater(result["compacted"], 0)
+        legacy = self.center._connection.execute("SELECT payload_json FROM events WHERE idempotency_key='fixture-intake'").fetchone()
+        self.assertEqual(ARCHIVED, json.loads(legacy[0])["body"])
+        status, repeated = self.request()
+        self.assertEqual(200, status, repeated)
+        self.assertEqual(first["payload"], repeated["payload"])
+        self.assertEqual(first["event_id"], repeated["event_id"])
+        self.assertEqual(before, self.counts())
+
+    def test_missing_or_corrupt_bound_payload_hash_never_replays(self):
+        self.assertEqual(200, self.request()[0])
+        before = self.counts()
+        row = self.center._connection.execute(
+            "SELECT payload_sha256 FROM events WHERE idempotency_key=?", ("fixture-progress-http",)).fetchone()
+        self.assertTrue(row[0])
+        for bad in (None, "0" * 64):
+            with self.subTest(bad=bad), self.center._connection:
+                self.center._connection.execute(
+                    "UPDATE events SET payload_sha256=? WHERE idempotency_key=?", (bad, "fixture-progress-http"))
+            status, result = self.request()
+            self.assertEqual(409, status, result)
+            self.assertNotIn("event_id", result)
+            self.assertEqual(409, self.request(gate=None)[0])
+            self.assertEqual(before, self.counts())
+
     def test_default_off_legacy_unbound_same_bundle_is_unchanged(self):
         before = self.counts()
         status, first = self.request(gate=None)
