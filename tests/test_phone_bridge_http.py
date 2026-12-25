@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler, Request
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from notification_center.core import NotificationCenter
 from notification_center.http_api import build_handler
@@ -69,6 +69,14 @@ class PhoneBridgeHttpTests(unittest.TestCase):
         except HTTPError as reply:
             return reply.code, json.load(reply)
 
+    def assert_claim(self, holder):
+        status, receipt = self.request(LINE, {"op": "claim", "holder": holder})
+        self.assertEqual(status, 200)
+        self.assertIs(receipt["ok"], True)
+        self.assertEqual(receipt["holder"], holder)
+        self.assertGreater(receipt["remaining_seconds"], 0)
+        self.assertLessEqual(receipt["remaining_seconds"], 120)
+
     def test_strict_scope_and_fenced_leases(self):
         for token in ("fixture-producer", "fixture-health", "fixture-mcp", "unknown"):
             self.assertEqual(self.request(LINE, {"op": "claim", "holder": HOLDER}, token)[0], 401)
@@ -80,8 +88,7 @@ class PhoneBridgeHttpTests(unittest.TestCase):
         self.center.set_runtime_setting("s21-operator-lease", json.dumps({"expires_at": 0}))
         # A refused claim is a terminal response. Delayed exact replay cannot grant it.
         self.assertEqual(self.request(LINE, {"op": "claim", "holder": HOLDER}), (200, {"ok": False}))
-        self.assertEqual(self.request(LINE, {"op": "claim", "holder": OTHER}),
-                         (200, {"ok": True}))
+        self.assert_claim(OTHER)
         self.assertEqual(self.request(LINE, {"op": "status"}), (200, {"ok": True, "busy": True}))
         self.assertEqual(self.request(LINE, {"op": "release", "holder": OTHER}),
                          (200, {"ok": True}))
@@ -198,13 +205,12 @@ class PhoneBridgeHttpTests(unittest.TestCase):
             self.assertEqual(operator_busy(raw, 3), expected)
 
     def test_expired_holder_cannot_renew_or_reacquire(self):
-        self.assertEqual(self.request(LINE, {"op": "claim", "holder": HOLDER}), (200, {"ok": True}))
+        self.assert_claim(HOLDER)
         with self.center._lock, self.center._connection:
             self.center._connection.execute("UPDATE runtime_leases SET expires_at=0 WHERE name='phone-line'")
         self.assertEqual(self.request(LINE, {"op": "renew", "holder": HOLDER}), (200, {"ok": False}))
         self.assertEqual(self.request(LINE, {"op": "claim", "holder": HOLDER}), (200, {"ok": False}))
-        self.assertEqual(self.request(LINE, {"op": "claim", "holder": OTHER}),
-                         (200, {"ok": True}))
+        self.assert_claim(OTHER)
         self.assertEqual(self.request(LINE, {"op": "release", "holder": HOLDER}), (200, {"ok": False}))
         self.assertEqual(self.request(LINE, {"op": "status"}), (200, {"ok": True, "busy": True}))
 
