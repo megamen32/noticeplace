@@ -12,6 +12,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
+from .fenced_call_client import (FencedRoute, expected_request_id, routes_from_environment,
+    valid_pin, verified_close, verified_missed, no_redirect_runner, send_fenced, unknown)
 
 ORDER = ('matrix.call', 'telegram.call', 'android.phone.call')
 DESTINATION_FIELDS = ('account_ref', 'room_id', 'target', 'participants')
@@ -68,22 +70,6 @@ def scoped_destination(payload):
     return {key: destination.get(key) for key in DESTINATION_FIELDS}
 
 
-def expected_request_id(incident_id, delivery_key=''):
-    """Return the request id UserIO derives for the sent NoticePlace call.
-
-    The identity of a call is its incident and its delivery key. UserIO
-    hashes both whenever a delivery key is present, so the receipt of another
-    delivery never carries the id of this one.
-    """
-    incident_id = str(incident_id or '')
-    delivery_key = str(delivery_key or '')
-    request_id = 'noticeplace:' + incident_id
-    if delivery_key or not 16 <= len(request_id) <= 128:
-        identity = json.dumps([incident_id, delivery_key], ensure_ascii=False)
-        request_id = 'noticeplace:' + hashlib.sha256(identity.encode()).hexdigest()
-    return request_id
-
-
 def destination_mismatch(destination, receipt, expected_request_id=None):
     """Return why a call receipt does not belong to the requested destination.
 
@@ -130,13 +116,44 @@ def safe_missed(receipt):
             and receipt.get('uncertain') is not True)
 
 
+def _valid_plan(plan):
+    return (isinstance(plan,dict) and set(plan)==set(ORDER[:2])
+            and all(valid_pin(pin) for pin in plan.values()))
+
+
+def chain_plan(incident_id,matrix,telegram):
+    configured=[isinstance(adapter,IncidentCallSender) and adapter.fenced_route is not None
+                for adapter in (matrix,telegram)]
+    if not any(configured): return None
+    if not all(configured) or matrix.fenced_route.channel!='matrix' or telegram.fenced_route.channel!='telegram':
+        raise ValueError('incomplete fenced incident call chain')
+    return {channel:adapter.fenced_route.pin(incident_id,f'{incident_id}:{channel}:voice-chain:{index}')
+            for index,(channel,adapter) in enumerate(zip(ORDER,(matrix,telegram)))}
+
+
+def fallback_evidence(row, receipt):
+    chain=metadata(row)
+    if chain is None or not isinstance(receipt,Mapping): return False
+    if 'fenced_plan' in chain:
+        plan=chain['fenced_plan']
+        if not _valid_plan(plan): return False
+        pin=plan.get(row['channel'])
+        if pin is not None:
+            channel=row['channel'].split('.',1)[0]
+            return verified_close(receipt,channel,pin) or verified_missed(receipt,channel,pin)
+    # Do not reinterpret a historical bare-409 classification or an unpinned
+    # versioned receipt as a proven failed rung.
+    if receipt.get('http_status')==409 or receipt.get('receipt_type'): return False
+    return safe_missed(receipt)
+
+
 def receipt_projection(value):
     """Bound strings without truncating the serialized proof into invalid JSON."""
     if not isinstance(value, Mapping): return {}
     result = {k: value[k] for k in ('ok','answered','acknowledged','safe_to_fallback','ended','uncertain')
               if k in value and (type(value[k]) is bool or value[k] is None)}
     for key in ('actor','status','call_id','callId','channel','target','error',
-                'account_ref','room_id','request_id'):
+                'account_ref','room_id','request_id','receipt_type','store_generation','outcome'):
         if isinstance(value.get(key), str): result[key] = value[key][:256]
     http_status=value.get('http_status')
     if type(http_status) is int and 100 <= http_status <= 599:
@@ -184,20 +201,8 @@ def _safe_error_metadata(value):
     return result
 
 
-TELEGRAM_RELAY_REQUIRED = 'existing account-bound Telegram relay required'
-
-
-def _exact_telegram_relay_refusal(body):
-    """Recognize the single original error field, not sanitized diagnostics."""
-    try:
-        fields = json.loads(body.decode('utf-8'), object_pairs_hook=list)
-    except (UnicodeDecodeError, ValueError):
-        return False
-    return fields == [('error', TELEGRAM_RELAY_REQUIRED)]
-
-
-def _http_error_receipt(error, *, telegram_pre_admission=False):
-    """Retain bounded HTTP diagnostics; classify only proven pre-admission."""
+def _http_error_receipt(error):
+    """Retain bounded HTTP diagnostics without treating a bare refusal as a close."""
     receipt={'answered':None,'uncertain':True,'status':'unknown','error':'HTTPError'}
     code=getattr(error,'code',None)
     if type(code) is int and 100 <= code <= 599: receipt['http_status']=code
@@ -209,12 +214,6 @@ def _http_error_receipt(error, *, telegram_pre_admission=False):
     if not isinstance(raw,bytes): raw=bytes(raw or b'')
     truncated=len(raw)>HTTP_ERROR_BODY_LIMIT
     body=raw[:HTTP_ERROR_BODY_LIMIT]
-    if (telegram_pre_admission and code == 409 and not truncated
-            and _exact_telegram_relay_refusal(body)):
-        return {'answered': False, 'ended': True, 'safe_to_fallback': True,
-                'status': 'not_admitted', 'channel': 'telegram', 'http_status': 409,
-                'error': TELEGRAM_RELAY_REQUIRED,
-                'response_metadata': {'error': TELEGRAM_RELAY_REQUIRED}}
     metadata={}
     if not truncated:
         try:
@@ -231,17 +230,20 @@ def _http_error_receipt(error, *, telegram_pre_admission=False):
     return receipt
 
 
-def start(center, incident_id, due_at):
+def start(center, incident_id, due_at, fenced_plan=None):
     incident = center.get_incident(incident_id)
     if incident is None or incident['state'] not in ('open','snoozed'): return None
-    root = incident_id + ':voice-chain'
+    chain={'root':incident_id+':voice-chain','index':0}
+    if fenced_plan is not None and center.incident_matrix_destination(incident_id) is None:
+        if not _valid_plan(fenced_plan): raise ValueError('invalid fenced call chain plan')
+        chain['fenced_plan']=fenced_plan
     return center._schedule_delivery(incident_id, ORDER[0], 'voice-chain:0', due_at,
-        {'incident_call_chain': {'root': root, 'index': 0}})
+        {'incident_call_chain':chain})
 
 
 def advance(center, row, outcome, receipt, now):
     chain = metadata(row)
-    if chain is None or outcome != 'failed' or not safe_missed(receipt): return
+    if chain is None or outcome != 'failed' or not fallback_evidence(row,receipt): return
     if row['state'] not in ('open','snoozed') or chain['index'] == len(ORDER)-1: return
     index = chain['index'] + 1
     successor = ORDER[index]
@@ -252,8 +254,10 @@ def advance(center, row, outcome, receipt, now):
         center._audit(str(row['incident_id']), 'chain_advance_denied', 'policy',
                       {'channel': successor, 'reason': 'matrix_only_policy'})
         return
+    next_chain={'root': chain['root'], 'index': index, 'previous': str(row['id'])}
+    if 'fenced_plan' in chain: next_chain['fenced_plan']=chain['fenced_plan']
     center._schedule_delivery(str(row['incident_id']), successor, f'voice-chain:{index}', now,
-        {'incident_call_chain': {'root': chain['root'], 'index': index, 'previous': str(row['id'])}})
+        {'incident_call_chain':next_chain})
 
 
 def continuation(center, row, budget):
@@ -266,21 +270,48 @@ def continuation(center, row, budget):
     if prior is None or prior['incident_id'] != row['incident_id'] or prior['status'] != 'failed': return False
     previous = metadata(prior)
     if (previous is None or previous['root'] != chain['root']
-        or previous['index'] + 1 != chain['index']): return False
+        or previous['index'] + 1 != chain['index']
+        or previous.get('fenced_plan') != chain.get('fenced_plan')): return False
     try: receipt = json.loads(prior['result_json'] or '{}')
     except (ValueError, TypeError): return False
-    return safe_missed(receipt)
+    return fallback_evidence(prior,receipt)
 
 
 class IncidentCallSender:
     """Use the existing UserIO account-bound NoticePlace endpoint, once."""
-    def __init__(self, url, token, timeout=450, runner=urllib.request.urlopen):
+    def __init__(self, url, token, timeout=450, runner=urllib.request.urlopen, *,
+                 fenced_route=None,fenced_runner=None):
         # UserIO's extended Telegram setup/teardown can take535s. The outer
         # HTTP wait must retain that receipt instead of timing out at450s.
         timeout = max(timeout, 550) if urllib.parse.urlsplit(url).path.endswith('/calls/telegram/noticeplace') else timeout
         self.url, self.token, self.timeout, self.runner = url, token, timeout, runner
+        if fenced_route is not None and (not isinstance(fenced_route,FencedRoute) or fenced_route.legacy_url!=url):
+            raise ValueError('invalid fenced call configuration')
+        self.fenced_route=fenced_route
+        self.fenced_runner=fenced_runner or (no_redirect_runner() if fenced_route is not None else None)
+
+    def send_reserved(self,payload,row):
+        """Use the pinned protocol only for a newly reserved durable ordered rung."""
+        chain=metadata(row)
+        if chain is None: return unknown('invalid_call_chain')
+        if 'fenced_plan' not in chain:
+            return self.send(payload,str(row['delivery_key']))
+        plan=chain['fenced_plan']
+        route=self.fenced_route
+        if (not _valid_plan(plan) or route is None or route.channel+'.call'!=row['channel']
+                or payload.get('destination') is not None or row['status']!='sending'):
+            return unknown('fenced_route_pin_mismatch')
+        incident=payload['incident']
+        if str(incident['id'])!=str(row['incident_id']): return unknown('fenced_route_pin_mismatch')
+        body={k:str(incident.get(k) or '') for k in ('title','body','project','severity')}
+        body.update(incident_id=str(incident['id']),delivery_key=str(row['delivery_key']))
+        return send_fenced(route,plan[row['channel']],body,self.token,self.timeout,self.fenced_runner)
 
     def send(self, payload, delivery_key=None):
+        # A misconfigured legacy sender must not hit a versioned endpoint
+        # without the durable plan/claim (nor treat its errors as legacy).
+        if '/noticeplace/fenced-v1' in urllib.parse.urlsplit(self.url).path:
+            return unknown('fenced_route_not_pinned')
         incident = payload['incident']
         body = {k: str(incident.get(k) or '') for k in ('title','body','project','severity')}
         body['incident_id'] = str(incident['id'])
@@ -306,18 +337,7 @@ class IncidentCallSender:
         except urllib.error.HTTPError as error:
             if error.code in {401,403,404}:
                 return {'answered':False,'ended':True,'safe_to_fallback':True,'status':'unavailable'}
-            endpoint = urllib.parse.urlsplit(self.url)
-            # The reserved, unscoped Telegram rung uses UserIO's account-bound
-            # relay check before a new call record or worker is admitted. Never
-            # treat another endpoint, redirected error, or arbitrary 409 as proof.
-            telegram_pre_admission = (
-                destination is None
-                and delivery_key == f"{body['incident_id']}:telegram.call:voice-chain:1"
-                and endpoint.path == '/v1/calls/telegram/noticeplace'
-                and not endpoint.query and not endpoint.fragment
-                and error.geturl() == self.url
-            )
-            receipt=_http_error_receipt(error, telegram_pre_admission=telegram_pre_admission)
+            receipt=_http_error_receipt(error)
             # UserIO rejects Matrix admission before creating a call when a
             # different Matrix voice call is already active. That exact 400
             # is a known no-delivery receipt, so continue the ordered chain;

@@ -17,6 +17,8 @@ on:
       - 'tests/test_phone_bridge_review.py'
       - 'tests/test_incident_call_chain.py'
       - 'tests/test_telegram_relay_refusal.py'
+      - 'tests/test_versioned_incident_call_chain.py'
+      - 'tests/test_versioned_fence_binding.py'
       - 'VERSION'
       - 'LICENSE'
 
@@ -44,6 +46,8 @@ jobs:
           export NO_PROXY=127.0.0.1,127.0.0.2,localhost
           export no_proxy="$NO_PROXY"
           python3 -B -m unittest discover -s tests -p test_telegram_relay_refusal.py
+          python3 -B -m unittest discover -s tests -p test_versioned_incident_call_chain.py
+          python3 -B -m unittest discover -s tests -p test_versioned_fence_binding.py
           python3 -B -m unittest discover -s tests -p test_incident_call_chain.py
           python3 -B -m unittest discover -s tests -p test_index_migration_idempotency.py
           python3 -B -m unittest discover -s tests -p test_combined_readiness.py

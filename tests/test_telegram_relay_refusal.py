@@ -1,4 +1,4 @@
-"""Offline regression for one verified pre-admission Telegram refusal.
+"""Offline regression: an exact legacy pre-admission refusal is not a closure.
 
 The runner is a fake HTTP edge. No network, provider, real account or phone is used.
 """
@@ -35,13 +35,14 @@ class TelegramRelayRefusalTests(unittest.TestCase):
         self.assertEqual(len(requests), 1)
         return result
 
-    def test_exact_recorded_refusal_is_not_admitted(self):
+    def test_exact_recorded_refusal_is_unknown_without_a_close(self):
         result = self.send()
-        self.assertTrue(safe_missed(result), result)
-        self.assertEqual(result['status'], 'not_admitted')
-        self.assertEqual(result['channel'], 'telegram')
+        self.assertFalse(safe_missed(result), result)
+        self.assertEqual(result['status'], 'unknown')
+        self.assertIsNone(result['answered'])
+        self.assertTrue(result['uncertain'])
         self.assertEqual(result['http_status'], 409)
-        self.assertEqual(result['error'], REASON)
+        self.assertEqual(result['response_metadata']['error'], REASON)
 
     def test_other_or_ambiguous_responses_never_allow_fallback(self):
         cases = (
@@ -75,7 +76,7 @@ class TelegramRelayRefusalTests(unittest.TestCase):
                 {'incident': INCIDENT}, KEY,
             )
 
-    def test_proven_refusal_advances_only_the_existing_unscoped_chain(self):
+    def test_exact_refusal_does_not_advance_the_existing_unscoped_chain(self):
         result = self.send()
         scheduled = []
 
@@ -94,11 +95,7 @@ class TelegramRelayRefusalTests(unittest.TestCase):
             }}),
         }
         advance(FakeCenter(), row, 'failed', result, 100)
-        self.assertEqual(len(scheduled), 1)
-        self.assertEqual(scheduled[0][:4], (
-            INCIDENT['id'], 'android.phone.call', 'voice-chain:2', 100,
-        ))
-        self.assertEqual(scheduled[0][4]['incident_call_chain']['previous'], row['id'])
+        self.assertEqual(scheduled, [])
 
         class MatrixOnlyCenter(FakeCenter):
             def incident_is_matrix_only(self, incident_id):
