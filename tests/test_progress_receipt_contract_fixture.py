@@ -287,6 +287,25 @@ class ProgressReceiptContractFixture(unittest.TestCase):
         self.assertEqual(first["event_id"], repeated["event_id"])
         self.assertEqual(before, self.counts())
 
+    def test_exact_direct_bound_retry_at_whitespace_truncation_boundary(self):
+        # The HTTP workflow applies its first bounds before reaching core;
+        # direct authenticated core admission must obey the same receipt contract.
+        body = dict(PROGRESS, step="a" * 127 + " " + "z")
+        first = self.center.record_health_progress(
+            self.incident_id, "fixture-label", body, "fixture-direct-bound",
+            receipt_token="fixture-one", receipt_version="v1",
+        )
+        self.reattach()
+        before = self.counts()
+        repeated = self.center.record_health_progress(
+            self.incident_id, "fixture-label", body, "fixture-direct-bound",
+            receipt_token="fixture-one", receipt_version="v1",
+        )
+        self.assertTrue(repeated["idempotent"])
+        self.assertEqual(first["payload"], repeated["payload"])
+        self.assertEqual(first["event_id"], repeated["event_id"])
+        self.assertEqual(before, self.counts())
+
     def test_bound_receipt_survives_ordinary_legacy_prose_compaction(self):
         from notification_center.history_compaction import compact_event_details, ARCHIVED
         status, first = self.request()

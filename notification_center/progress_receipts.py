@@ -69,16 +69,21 @@ def require_schema(connection) -> None:
         raise sqlite3.OperationalError("progress receipt schema is unavailable or incompatible")
 
 
-def initialize(connection) -> None:
-    """Install only a missing table; caller owns the transaction.
-
-    A conflicting existing schema is never dropped, rewritten, or populated.
-    """
+def install_if_missing(connection) -> bool:
+    """Normal bootstrap leaves an incompatible existing feature schema untouched."""
     named = connection.execute(
         "SELECT type FROM sqlite_master WHERE name=?", (TABLE,)
     ).fetchone()
     if named is None:
         connection.execute(_CREATE)
+        require_schema(connection)
+        return True
+    return schema_ready(connection)
+
+
+def initialize(connection) -> None:
+    """Strict explicit migration; never rewrite or populate existing tables."""
+    install_if_missing(connection)
     require_schema(connection)
 
 
@@ -127,6 +132,16 @@ def initialize_marker(connection) -> None:
         raise sqlite3.OperationalError("progress receipt event marker is unavailable")
 
 
+def install_marker_if_missing(connection) -> bool:
+    """Skip an incompatible marker during ordinary bootstrap, not admission."""
+    matches = [row for row in connection.execute("PRAGMA table_info(events)").fetchall()
+               if row[1] == MARKER]
+    if matches:
+        return len(matches) == 1 and tuple(matches[0][index] for index in range(2, 6)) == ("TEXT", 0, None, 0)
+    initialize_marker(connection)
+    return True
+
+
 def require_binding_schema(connection) -> None:
     require_schema(connection)
     if not marker_available(connection):
@@ -149,6 +164,13 @@ def bound_key_exists(connection, key: str) -> bool:
         return False
     if row[0] != "table":
         raise sqlite3.OperationalError("progress receipt schema is incompatible")
+    # An incompatible table may still prove the exact legacy key is absent,
+    # but never assume that a missing/malformed key column means no receipt.
+    key_columns = [column for column in connection.execute(f"PRAGMA table_info({TABLE})").fetchall()
+                   if column[1] == "idempotency_key"]
+    if (len(key_columns) != 1 or str(key_columns[0][2]).upper() != "TEXT"
+            or key_columns[0][4] is not None or key_columns[0][5] != 1):
+        raise sqlite3.OperationalError("progress receipt key schema is incompatible")
     return connection.execute(
         f"SELECT 1 FROM {TABLE} WHERE idempotency_key=?", (key,)
     ).fetchone() is not None

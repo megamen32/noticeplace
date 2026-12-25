@@ -352,11 +352,10 @@ class NotificationCenter:
             initialize_voice_recipients(self)
             initialize(self)
             from .phone_mesh_api import initialize as initialize_phone_mesh
-            from .progress_receipts import initialize as initialize_progress_receipts
             with self._lock, self._connection:
                 initialize_phone_mesh(self._connection)
-                progress_receipts.initialize_marker(self._connection)
-                initialize_progress_receipts(self._connection)
+                if progress_receipts.install_if_missing(self._connection):
+                    progress_receipts.install_marker_if_missing(self._connection)
         from .task_decisions import TaskDecisionStore
         self.task_decisions = TaskDecisionStore(self)
 
@@ -2747,6 +2746,7 @@ class NotificationCenter:
         with self._lock, self._connection:
             payload_json = json.dumps(dict(event), ensure_ascii=False, sort_keys=True)
             consumer_id = str(scope.get("consumer_id") or "") or self._builtin_profile_for_event(event)
+            self._begin_receipt_writer_snapshot()
             self._reject_bound_progress_key(idempotency_key)
             previous = self._connection.execute("SELECT event_id, incident_id, payload_json, payload_sha256 FROM events WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
             if previous is not None:
@@ -5571,6 +5571,7 @@ class NotificationCenter:
         safe_payload = self._health_payload(payload)
         payload_json = json.dumps(safe_payload, ensure_ascii=False, sort_keys=True)
         with self._lock, self._connection:
+            self._begin_receipt_writer_snapshot()
             self._reject_bound_progress_key(idempotency_key)
             previous = self._connection.execute(
                 "SELECT event_id, payload_json FROM events WHERE idempotency_key = ?",
@@ -5584,6 +5585,27 @@ class NotificationCenter:
             return self._insert_health_event_locked(
                 incident_id, idempotency_key, event_type, safe_payload, payload_json, actor, now, useful,
             )
+
+    def _begin_receipt_writer_snapshot(self):
+        # Mesh owns a writer transaction on context entry. SQLite begins
+        # lazily (on its first write), too late for admission/readback checks.
+        if isinstance(self._connection, sqlite3.Connection) and not self._connection.in_transaction:
+            self._connection.execute("BEGIN IMMEDIATE")
+
+    @contextmanager
+    def _receipt_lookup_snapshot(self):
+        """One lookup snapshot, without committing a caller-owned SQLite transaction."""
+        connection = self._connection
+        if isinstance(connection, sqlite3.Connection):
+            if connection.in_transaction:
+                yield
+            else:
+                with connection:
+                    connection.execute("BEGIN")
+                    yield
+        else:
+            with connection:
+                yield
 
     def _reject_bound_progress_key(self, key: str) -> None:
         if progress_receipts.bound_key_exists(self._connection, key):
@@ -5604,6 +5626,12 @@ class NotificationCenter:
             (idempotency_key, event_id, incident_id, payload_json, now, event_type_value, safe_payload.get("producer"), safe_payload.get("plugin"), safe_payload.get("correlation_id"), safe_payload.get("parent_event_id"), safe_payload.get("parent_incident_id"), safe_payload.get("peer_ip"), safe_payload.get("source_ip"), safe_payload.get("proxy_ip"), safe_payload.get("forwarded_for")),
         )
         if receipt_binding is not None:
+            # Hash the original exact bounded structured event bytes (the
+            # same meaning as legacy prose-compaction's original-content hash).
+            self._connection.execute(
+                "UPDATE events SET payload_sha256=? WHERE idempotency_key=? AND event_id=?",
+                (hashlib.sha256(payload_json.encode()).hexdigest(), idempotency_key, event_id),
+            )
             progress_receipts.insert(self._connection, idempotency_key, event_id, receipt_binding)
         audit_payload = dict(safe_payload)
         if useful is not None:
@@ -5752,7 +5780,7 @@ class NotificationCenter:
         safe_step, evidence_refs, safe_fingerprint = self._normalize_health_progress(
             step, evidence_value, fingerprint,
         )
-        with self._lock:
+        with self._lock, self._receipt_lookup_snapshot():
             self._reject_bound_progress_key(idempotency_key)
             existing = self._connection.execute(
                 "SELECT event_id, event_type, payload_json FROM events WHERE idempotency_key = ?",
@@ -5871,6 +5899,14 @@ class NotificationCenter:
                 safe_step, evidence_refs, safe_fingerprint = self._normalize_health_progress(
                     step, evidence_value, fingerprint,
                 )
+                # Bind the exact persisted values. Truncation can leave a
+                # trailing space that the final storage sanitizer removes.
+                canonical = self._health_payload({
+                    "plan_id": safe_plan, "step": safe_step, "evidence_refs": evidence_refs,
+                    "progress_fingerprint": safe_fingerprint,
+                })
+                safe_plan, safe_step = canonical["plan_id"], canonical["step"]
+                evidence_refs, safe_fingerprint = canonical["evidence_refs"], canonical["progress_fingerprint"]
                 binding = progress_receipts.Binding(
                     incident_id, str(incident["project"]), *identity,
                     progress_receipts.commitment(safe_plan, safe_step, evidence_refs, safe_fingerprint, heartbeat, actor),
@@ -5883,13 +5919,17 @@ class NotificationCenter:
                     if tuple(existing[index] for index in range(1, 7)) != tuple(binding):
                         raise IdempotencyConflict("Idempotency-Key belongs to a different progress receipt")
                     event = connection.execute(
-                        "SELECT event_id,incident_id,event_type,payload_json FROM events WHERE idempotency_key=?", (key,),
+                        "SELECT event_id,incident_id,event_type,payload_json,payload_sha256 FROM events WHERE idempotency_key=?", (key,),
                     ).fetchone()
                     if (event is None or event["event_id"] != existing[0] or event["incident_id"] != incident_id
                             or event["event_type"] != HEALTH_UPDATE_EVENT_TYPES["progress"]):
                         raise IdempotencyConflict("progress receipt is unavailable")
+                    raw_payload = event["payload_json"]
+                    if (not isinstance(raw_payload, str) or
+                            event["payload_sha256"] != hashlib.sha256(raw_payload.encode()).hexdigest()):
+                        raise IdempotencyConflict("progress receipt is unavailable")
                     try:
-                        stored = json.loads(event["payload_json"])
+                        stored = json.loads(raw_payload)
                     except (TypeError, ValueError):
                         raise IdempotencyConflict("progress receipt is unavailable") from None
                     if not isinstance(stored, dict):
@@ -7373,6 +7413,7 @@ class NotificationCenter:
         safe_event_type = str(event_type or "").strip()[:128]
         safe_actor = str(actor or "").strip()[:128] or None
         with self._lock, self._connection:
+            self._begin_receipt_writer_snapshot()
             self._reject_bound_progress_key(idempotency_key)
             previous = self._connection.execute(
                 "SELECT event_id, payload_json FROM events WHERE idempotency_key = ?",
