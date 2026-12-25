@@ -26,7 +26,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from notification_center.agentcall_phone import _unix_request
 from notification_center.core import NotificationCenter, ValidationError
 from notification_center.mesh_phone import read_frame
-from notification_center.phone_mesh_api import PhoneMeshStore, RemotePhoneMeshStore, read_token_file
+from notification_center.phone_mesh_api import PhoneMeshStore, RemotePhoneMeshStore, read_token_file, claim_deadline, claim_fresh, lease_clock
 
 
 class PhoneControl:
@@ -47,7 +47,7 @@ class PhoneControl:
         self.release_after=0.0
         self.lock=threading.Lock()
     def sms_report(self,value):
-        if not isinstance(value,dict) or set(value)!={'id','event'}:
+        if not isinstance(value,dict) or not {'id','event'} <= set(value):
             raise ValueError('invalid SMS report')
         try:
             return self.store.sms('report',str(uuid.UUID(value['id'])),value['event'])
@@ -191,14 +191,26 @@ class PhoneControl:
         # No call can be admitted on an unknown claim result. Hold the local
         # admission lock across the bounded request and retain local occupancy
         # even if a later renew cannot reach authority.
+        denied=json.dumps({'ok':False,'admitted':False,'error':'Телефон занят; новый звонок не принят.'},ensure_ascii=False).encode()
         with self.lock:
-            if self.holder or self.preparing or self.store.line('claim',holder)['ok'] is not True:
-                return json.dumps({'ok':False,'admitted':False,'error':'Телефон занят; новый звонок не принят.'},ensure_ascii=False).encode()
+            if self.holder or self.preparing:
+                return denied
+            started=lease_clock()
+            deadline=claim_deadline(self.store.line('claim',holder),holder,started)
+            if not claim_fresh(deadline,lease_clock()):
+                return denied
             self.holder=holder
             self.preparing=True
             self.release_after=time.time()+120
         try:
-            result=_unix_request(self.socket,body,float(os.environ.get('AGENTCALL_PHONE_TIMEOUT_SECONDS','30')))
+            timeout=float(os.environ.get('AGENTCALL_PHONE_TIMEOUT_SECONDS','30'))
+            # Recheck immediately before the native boundary, including any
+            # queue/suspend/local-preparation time after response parsing.
+            if not claim_fresh(deadline,lease_clock()):
+                with self.lock:
+                    if self.holder==holder:self.holder=None
+                return denied
+            result=_unix_request(self.socket,body,timeout)
             parsed=json.loads(result)
             with self.lock:
                 self.release_after=time.time()+(15 if parsed.get('ok') is True else 120)

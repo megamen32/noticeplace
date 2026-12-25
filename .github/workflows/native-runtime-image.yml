@@ -14,6 +14,7 @@ on:
       - 'tests/test_combined_readiness.py'
       - 'tests/test_index_migration_idempotency.py'
       - 'tests/test_phone_bridge_http.py'
+      - 'tests/test_phone_bridge_review.py'
       - 'VERSION'
       - 'LICENSE'
 
@@ -43,6 +44,7 @@ jobs:
           python3 -B -m unittest discover -s tests -p test_index_migration_idempotency.py
           python3 -B -m unittest discover -s tests -p test_combined_readiness.py
           python3 -B -m unittest discover -s tests -p test_phone_bridge_http.py
+          python3 -B -m unittest discover -s tests -p test_phone_bridge_review.py
           python3 -B -m unittest discover -s tests -p test_mesh_phone.py
       - name: Build reviewed source offer and pinned runtime image
         env:

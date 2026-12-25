@@ -82,7 +82,10 @@ local PBX, AgentCall socket, phone idle checks and SMS spool projection; it neve
 opens a second NoticePlace database when configured for remote mode.
 
 - Set `NOTIFY_PHONE_MESH_TOKEN_FILE` on the authoritative API to an absolute
-  protected file supplied by the operator. Set `NOTIFY_PHONE_MESH_HOST` to the
+  protected file supplied by the operator. The resolved regular file must be
+  service/root-owned and not group-writable, world-accessible or executable;
+  use mode 0400/0600, or 0440/0640 with an assigned service group. Kubernetes
+  projected Secret symlinks are supported, but their target permissions apply. Set `NOTIFY_PHONE_MESH_HOST` to the
   exact bridge hostname (the current projection owner is
   `roomhacker-server-100`). The API grants only these two route groups to that
   dedicated bearer. No setting means routes are disabled. The token must not be
@@ -97,7 +100,14 @@ opens a second NoticePlace database when configured for remote mode.
 - The K3s/API owner must verify the sole authoritative store, the protected
   narrow ingress, the imported receipt and lease state, and the active
   `s21-operator-lease` writer's binding to the same authority before the host
-  bridge owner enables remote mode. Do not start the old mesh store or use its
+  bridge owner enables remote mode. The bridge conservatively budgets an exact holder's
+  remaining lease from request start and rechecks immediately before native
+  dispatch (Linux suspend-aware clock); this does not replace the physical
+  provider/S21 single-path ownership fence. No user-space deadline can fence
+  an arbitrary pause between the final check and the physical effect; clock
+  jumps on the writer can also invalidate a time lease. Activation requires
+  proof that the physical phone path and the independent operator lease have
+  one authoritative owner. Do not start the old mesh store or use its
   stale local copy to make the phone appear ready. Do not test by dialing or
   sending an SMS. Verify authenticated reservation status and synthetic
   receipt handling; actual local phone readiness remains separate.

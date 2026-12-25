@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hmac
+import http.client
 import ipaddress
 import json
 import math
@@ -51,8 +52,16 @@ def read_token_file(path: str) -> str:
     # be a regular file, and only bounded token bytes are consumed.
     descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
             raise ValueError("phone mesh token file must be regular")
+        # The resolved descriptor (including projected K8s Secret symlinks)
+        # must be protected. Root or this service owns it; optional group read
+        # is limited to root or a group assigned to the service.
+        if (info.st_uid not in (0, os.geteuid())
+                or info.st_mode & 0o7137
+                or (info.st_mode & 0o040 and info.st_gid not in {0, os.getegid(), *os.getgroups()})):
+            raise ValueError("phone mesh token file permissions are not protected")
         raw = stream.read(514)
     try:
         token = raw.rstrip(b"\r\n").decode("ascii")
@@ -146,6 +155,45 @@ def sms_transition(previous: str | None, event: str) -> tuple[bool, bool]:
     return False, False
 
 
+def claim_receipt(lease, holder: str, now: float):
+    """A positive grant carries its exact holder and bounded remaining TTL."""
+    if lease is None or lease["holder"] != holder:
+        return {"ok": False}
+    remaining = lease["expires_at"] - now
+    if not math.isfinite(remaining) or remaining <= 0:
+        return {"ok": False}
+    return {"ok": True, "holder": holder, "remaining_seconds": min(TTL_SECONDS, remaining)}
+
+
+def lease_clock() -> float:
+    """Elapsed-time clock includes suspend on the Linux bridge."""
+    clock = getattr(time, "CLOCK_BOOTTIME", None)
+    return time.clock_gettime(clock) if clock is not None else time.monotonic()
+
+
+def claim_deadline(receipt, holder: str, started: float) -> float | None:
+    """Only a coherent positive grant can create a native admission deadline.
+
+    Subtract the entire client request duration by anchoring the budget at
+    request start, not when the server response arrives.
+    """
+    if (not isinstance(receipt, dict) or set(receipt) != {"ok", "holder", "remaining_seconds"}
+            or receipt["ok"] is not True or receipt["holder"] != holder):
+        return None
+    remaining = receipt["remaining_seconds"]
+    if type(remaining) not in (int, float) or not math.isfinite(remaining) or not 0 < remaining <= TTL_SECONDS:
+        return None
+    if type(started) not in (int, float) or not math.isfinite(started):
+        return None
+    deadline = started + remaining
+    return deadline if math.isfinite(deadline) else None
+
+
+def claim_fresh(deadline: float | None, now: float) -> bool:
+    # Keep a small margin instead of authorizing at the expiry boundary.
+    return deadline is not None and math.isfinite(now) and now + 1 < deadline
+
+
 class PhoneMeshStore:
     """Only this adapter performs SQL. The remote bridge never constructs it."""
     def __init__(self, center, host: str):
@@ -192,13 +240,18 @@ class PhoneMeshStore:
                     "SELECT accepted FROM phone_mesh_claims WHERE holder=?", (holder,)
                 ).fetchone()
                 if previous is not None:
-                    return {"ok": bool(previous["accepted"]) and owns_live and not operator_busy(operator, now)}
+                    if previous["accepted"] and owns_live and not operator_busy(operator, now):
+                        return claim_receipt(lease, holder, time.time())
+                    return {"ok": False}
                 accepted = not operator_busy(operator, now) and claim(connection, LINE, holder, now, TTL_SECONDS)
                 connection.execute(
                     "INSERT INTO phone_mesh_claims(holder,accepted,created_at) VALUES (?,?,?)",
                     (holder, int(accepted), now)
                 )
-                return {"ok": bool(accepted)}
+                if not accepted:
+                    return {"ok": False}
+                lease, _ = self._read_line(connection)
+                return claim_receipt(lease, holder, time.time())
             if op == "renew":
                 # Never reacquire an expired lease or replace any other holder.
                 if not owns_live:
@@ -295,7 +348,7 @@ class RemotePhoneMeshStore:
                 if response.status != 200 or len(raw) > 65_536:
                     raise OSError("phone mesh API response unavailable")
                 result = json.loads(raw)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, http.client.HTTPException) as error:
             raise OSError("phone mesh API outcome unavailable; request was not replayed") from error
         if not isinstance(result, dict) or type(result.get("ok")) is not bool:
             raise OSError("phone mesh API outcome unavailable; invalid response")

@@ -126,6 +126,20 @@ class PhoneBridgeReview(unittest.TestCase):
         # The API itself remains exact-field only.
         self.assertEqual(self.request(SMS, {"op": "report", "id": RECEIPT, "event": "delivered", "legacy": True})[0], 400)
 
+    def test_pure_claim_receipt_validation(self):
+        from notification_center.phone_mesh_api import claim_deadline, claim_fresh
+        valid = {"ok": True, "holder": HOLDER, "remaining_seconds": 120}
+        self.assertEqual(claim_deadline(valid, HOLDER, 10), 130)
+        for receipt in (None, [], {"ok": True}, {**valid, "holder": OTHER},
+                        {**valid, "ok": 1}, {**valid, "remaining_seconds": True},
+                        {**valid, "remaining_seconds": float("nan")},
+                        {**valid, "remaining_seconds": float("inf")},
+                        {**valid, "remaining_seconds": 121}, {**valid, "remaining_seconds": 0}):
+            self.assertIsNone(claim_deadline(receipt, HOLDER, 10))
+        for now, expected in ((128, True), (129, False), (130, False),
+                              (131, False), (float("nan"), False)):
+            self.assertIs(claim_fresh(130, now), expected)
+
     def test_resolved_token_file_modes(self):
         from notification_center.phone_mesh_api import read_token_file
         # A projected secret symlink is supported, but mode checks apply to the resolved file.
