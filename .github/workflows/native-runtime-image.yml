@@ -5,6 +5,7 @@ on:
       - '.github/workflows/native-runtime-image.yml'
       - 'bin/noticeplace-runtime'
       - 'bin/notify-center'
+      - 'bin/notify-phone-mesh'
       - 'deploy/container/*runtime*'
       - 'notification_center/**'
       - 'mcp/**'
@@ -12,6 +13,7 @@ on:
       - 'tests/test_runtime_container.py'
       - 'tests/test_combined_readiness.py'
       - 'tests/test_index_migration_idempotency.py'
+      - 'tests/test_phone_bridge_http.py'
       - 'VERSION'
       - 'LICENSE'
 
@@ -40,6 +42,8 @@ jobs:
           export no_proxy="$NO_PROXY"
           python3 -B -m unittest discover -s tests -p test_index_migration_idempotency.py
           python3 -B -m unittest discover -s tests -p test_combined_readiness.py
+          python3 -B -m unittest discover -s tests -p test_phone_bridge_http.py
+          python3 -B -m unittest discover -s tests -p test_mesh_phone.py
       - name: Build reviewed source offer and pinned runtime image
         env:
           CANDIDATE: ${{ github.event.pull_request.head.sha }}
