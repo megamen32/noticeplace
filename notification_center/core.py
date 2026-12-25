@@ -13,7 +13,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Collection, Mapping, Sequence
@@ -293,6 +293,7 @@ class NotificationCenter:
         """Open and initialize durable state; raises sqlite errors on storage failures."""
         self._consumer_verifier_grants = self._load_consumer_verifier_grants(consumer_verifier_grants)
         self._store_transport = str(database_path) if str(database_path).startswith("mesh:") else None
+        self._health_sqlite_identity: tuple[Path, int, int] | None = None
         if str(database_path).startswith("mesh:"):
             from .mesh_store import connect
             self._connection = connect(str(database_path))
@@ -303,6 +304,7 @@ class NotificationCenter:
         else:
             path = Path(database_path)
             if require_existing_store:
+                before = path.stat()
                 self._connection = sqlite3.connect(
                     path.as_uri() + "?mode=rw", uri=True, check_same_thread=False)
                 try:
@@ -310,7 +312,14 @@ class NotificationCenter:
                         "SELECT name FROM sqlite_master WHERE type = 'table'")}
                     if not {"events", "incidents", "consumers", "deliveries"}.issubset(tables):
                         raise ValueError("runtime requires an existing SQLite NoticePlace schema")
-                except (ValueError, sqlite3.Error):
+                    opened_path = Path(self._connection.execute("PRAGMA database_list").fetchone()[2])
+                    info = opened_path.stat()
+                    after = path.stat()
+                    identity = (before.st_dev, before.st_ino)
+                    if identity != (info.st_dev, info.st_ino) or identity != (after.st_dev, after.st_ino):
+                        raise ValueError("active SQLite store identity changed during open")
+                    self._health_sqlite_identity = (opened_path, *identity)
+                except (ValueError, OSError, sqlite3.Error):
                     self._connection.close()
                     raise
             else:
@@ -6906,6 +6915,45 @@ class NotificationCenter:
                 (key, str(value), time.time()),
             )
 
+    @staticmethod
+    def _service_delivery_counts(connection: Any) -> dict[str, int]:
+        return {row["status"]: int(row["n"]) for row in connection.execute(
+            "SELECT status,COUNT(*) AS n FROM deliveries WHERE status IN ('queued','claimed','sending',?,'uncertain') GROUP BY status",
+            (RECONCILIATION_PENDING,),
+        ).fetchall()}
+
+    def _verify_health_sqlite_identity(self) -> None:
+        if self._health_sqlite_identity is None:
+            return
+        path, device, inode = self._health_sqlite_identity
+        info = path.stat()
+        if (info.st_dev, info.st_ino) != (device, inode):
+            raise ValueError("active SQLite store identity changed")
+
+    def _readonly_service_probe(self) -> tuple[dict[str, int], dict[str, str]]:
+        """Read the same committed SQLite store when only the writer lock is busy."""
+        if self._health_sqlite_identity is None:
+            raise ValueError("independent health probe requires an existing SQLite runtime")
+        path, _, _ = self._health_sqlite_identity
+        # A closed primary connection cannot be rescued by another reader.
+        # This property checks connection state without issuing SQL.
+        _ = self._connection.in_transaction
+
+        self._verify_health_sqlite_identity()
+        deadline = time.monotonic() + 0.25
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as reader:
+            reader.row_factory = sqlite3.Row
+            reader.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            reader.execute("PRAGMA query_only=ON")
+            opened = reader.execute("PRAGMA database_list").fetchone()
+            if opened is None or Path(opened[2]) != path:
+                raise ValueError("active SQLite store path changed")
+            counts = self._service_delivery_counts(reader)
+            self._verify_health_sqlite_identity()
+            if time.monotonic() >= deadline:
+                raise TimeoutError("SQLite health query deadline exceeded")
+        return counts, _store_observation(False, str(path))
+
     def service_health(self) -> dict[str, Any]:
         """Bounded watchdog probe; historical card audits are not a liveness check.
 
@@ -6916,20 +6964,25 @@ class NotificationCenter:
         storage_ready = False
         active_store = None
         counts = {}
+        storage_probe = "unavailable"
         acquired = self._lock.acquire(timeout=0.25)
         try:
             if acquired:
-                counts = {row['status']: int(row['n']) for row in self._connection.execute(
-                    "SELECT status,COUNT(*) AS n FROM deliveries WHERE status IN ('queued','claimed','sending',?,'uncertain') GROUP BY status",
-                    (RECONCILIATION_PENDING,)
-                ).fetchall()}
+                self._verify_health_sqlite_identity()
+                counts = self._service_delivery_counts(self._connection)
+                self._verify_health_sqlite_identity()
                 if self._store_transport is not None:
                     active_store = _store_observation(True, None)
                 else:
                     row = self._connection.execute("PRAGMA database_list").fetchone()
                     active_store = _store_observation(False, str(row[2]))
                 storage_ready = True
-        except sqlite3.Error:
+                storage_probe = "primary"
+            elif self._health_sqlite_identity is not None:
+                counts, active_store = self._readonly_service_probe()
+                storage_ready = True
+                storage_probe = "sqlite_readonly"
+        except (sqlite3.Error, OSError, ValueError):
             pass
         finally:
             if acquired:
@@ -6942,6 +6995,7 @@ class NotificationCenter:
             'status': 'ok' if service_ready and not attention else 'degraded',
             'service_ready': service_ready, 'storage_ready': storage_ready,
             'dispatcher_ready': dispatcher_ready,
+            'writer_lock_busy': not acquired, 'storage_probe': storage_probe,
             'queued_deliveries': counts.get('queued', 0) if storage_ready else None,
             'claimed_deliveries': counts.get('claimed', 0) if storage_ready else None,
             'sending_deliveries': counts.get('sending', 0) if storage_ready else None,

@@ -56,7 +56,14 @@ For synthetic staging, use an isolated existing initialized DB with no
 provider credentials or real recipients. Check authenticated health, source,
 MCP, role-specific worker behavior, single-owner rejection, and graceful
 restart. Runtime healthcheck is role-aware: combined requires authenticated native
-200/storage/dispatcher readiness; api accepts the native authenticated
+storage, dispatcher and service readiness. Public /health remains HTTP 503
+with explicit positive in-flight or unresolved receipt counts; this attention
+state does not invalidate the combined readiness probe when all service
+readiness flags are true. For an existing standalone SQLite runtime, a busy
+writer lock can use a bounded read-only probe of the same database identity
+and committed state. Health reports that writer lock contention and probe
+source; a missing/replaced database, closed writer, failed query or stale
+dispatcher is not treated as ready. API accepts the native authenticated
 storage-ready response even when its intentionally absent delivery worker
 makes /health 503. Passive is non-authoritative and its readiness check fails;
 never route public traffic to it. Readiness is not permission to send real notifications. Stop

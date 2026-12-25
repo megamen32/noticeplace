@@ -10,6 +10,8 @@ on:
       - 'mcp/**'
       - 'server/**'
       - 'tests/test_runtime_container.py'
+      - 'tests/test_combined_readiness.py'
+      - 'tests/test_index_migration_idempotency.py'
       - 'VERSION'
       - 'LICENSE'
 
@@ -29,6 +31,15 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+      - name: Exercise native SQLite migration and combined readiness regressions
+        run: |
+          set -eu
+          mkdir -p .tmp
+          export TMPDIR="$PWD/.tmp"
+          export NO_PROXY=127.0.0.1,127.0.0.2,localhost
+          export no_proxy="$NO_PROXY"
+          python3 -B -m unittest discover -s tests -p test_index_migration_idempotency.py
+          python3 -B -m unittest discover -s tests -p test_combined_readiness.py
       - name: Build reviewed source offer and pinned runtime image
         env:
           CANDIDATE: ${{ github.event.pull_request.head.sha }}

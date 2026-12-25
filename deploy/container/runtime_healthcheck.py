@@ -17,8 +17,17 @@ def ready(role, status, health):
         return ((status == 200 and health.get("status") == "ok")
                 or (status == 503 and health.get("status") == "degraded"))
     if role == "combined":
-        return (status == 200 and health.get("status") == "ok"
-                and health.get("dispatcher_ready") is True)
+        if (health.get("service_ready") is not True
+                or health.get("dispatcher_ready") is not True):
+            return False
+        if status == 200:
+            return health.get("status") == "ok"
+        # Historical or in-flight receipts still require attention and leave
+        # public /health degraded. They do not invalidate service readiness.
+        attention = (health.get("reconciliation_pending_deliveries"),
+                     health.get("sending_deliveries"))
+        return (status == 503 and health.get("status") == "degraded"
+                and any(type(value) is int and value > 0 for value in attention))
     # A passive or unknown role is not ready to receive authoritative traffic.
     return False
 
