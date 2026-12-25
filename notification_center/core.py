@@ -304,6 +304,7 @@ class NotificationCenter:
         else:
             path = Path(database_path)
             if require_existing_store:
+                before = path.stat()
                 self._connection = sqlite3.connect(
                     path.as_uri() + "?mode=rw", uri=True, check_same_thread=False)
                 try:
@@ -313,7 +314,11 @@ class NotificationCenter:
                         raise ValueError("runtime requires an existing SQLite NoticePlace schema")
                     opened_path = Path(self._connection.execute("PRAGMA database_list").fetchone()[2])
                     info = opened_path.stat()
-                    self._health_sqlite_identity = (opened_path, info.st_dev, info.st_ino)
+                    after = path.stat()
+                    identity = (before.st_dev, before.st_ino)
+                    if identity != (info.st_dev, info.st_ino) or identity != (after.st_dev, after.st_ino):
+                        raise ValueError("active SQLite store identity changed during open")
+                    self._health_sqlite_identity = (opened_path, *identity)
                 except (ValueError, OSError, sqlite3.Error):
                     self._connection.close()
                     raise

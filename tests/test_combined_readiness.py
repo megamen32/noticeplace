@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 from deploy.container.runtime_healthcheck import ready
 from notification_center.core import NotificationCenter
@@ -61,6 +62,29 @@ class CombinedReadinessTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(str(self.db).encode()).hexdigest(),
                          health["active_store"]["path_sha256"])
         self.assertLess(elapsed, 1.5)
+
+    def test_runtime_rejects_replacement_between_connect_and_schema_probe(self):
+        replacement = self.db.with_name("replacement-at-open.sqlite3")
+        other = NotificationCenter(replacement, TOKEN)
+        other._connection.close()
+        real_connect = sqlite3.connect
+        opened = []
+
+        def connect_and_replace(*args, **kwargs):
+            connection = real_connect(*args, **kwargs)
+            opened.append(connection)
+            self.addCleanup(connection.close)
+            # Force the original file open before exchanging the path.
+            connection.execute("SELECT name FROM sqlite_master").fetchall()
+            os.replace(replacement, self.db)
+            return connection
+
+        with patch("notification_center.core.sqlite3.connect", side_effect=connect_and_replace):
+            with self.assertRaisesRegex(ValueError, "SQLite store identity changed"):
+                NotificationCenter(self.db, TOKEN, require_existing_store=True, bootstrap_store=False)
+        self.assertEqual(1, len(opened))
+        with self.assertRaises(sqlite3.ProgrammingError):
+            opened[0].execute("SELECT 1")
 
     def test_replaced_file_and_closed_writer_never_report_healthy(self):
         center = self._center()
