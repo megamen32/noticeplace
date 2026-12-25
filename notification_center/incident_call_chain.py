@@ -184,8 +184,20 @@ def _safe_error_metadata(value):
     return result
 
 
-def _http_error_receipt(error):
-    """Retain bounded HTTP diagnostics while leaving admission outcome uncertain."""
+TELEGRAM_RELAY_REQUIRED = 'existing account-bound Telegram relay required'
+
+
+def _exact_telegram_relay_refusal(body):
+    """Recognize the single original error field, not sanitized diagnostics."""
+    try:
+        fields = json.loads(body.decode('utf-8'), object_pairs_hook=list)
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return fields == [('error', TELEGRAM_RELAY_REQUIRED)]
+
+
+def _http_error_receipt(error, *, telegram_pre_admission=False):
+    """Retain bounded HTTP diagnostics; classify only proven pre-admission."""
     receipt={'answered':None,'uncertain':True,'status':'unknown','error':'HTTPError'}
     code=getattr(error,'code',None)
     if type(code) is int and 100 <= code <= 599: receipt['http_status']=code
@@ -197,6 +209,12 @@ def _http_error_receipt(error):
     if not isinstance(raw,bytes): raw=bytes(raw or b'')
     truncated=len(raw)>HTTP_ERROR_BODY_LIMIT
     body=raw[:HTTP_ERROR_BODY_LIMIT]
+    if (telegram_pre_admission and code == 409 and not truncated
+            and _exact_telegram_relay_refusal(body)):
+        return {'answered': False, 'ended': True, 'safe_to_fallback': True,
+                'status': 'not_admitted', 'channel': 'telegram', 'http_status': 409,
+                'error': TELEGRAM_RELAY_REQUIRED,
+                'response_metadata': {'error': TELEGRAM_RELAY_REQUIRED}}
     metadata={}
     if not truncated:
         try:
@@ -288,7 +306,18 @@ class IncidentCallSender:
         except urllib.error.HTTPError as error:
             if error.code in {401,403,404}:
                 return {'answered':False,'ended':True,'safe_to_fallback':True,'status':'unavailable'}
-            receipt=_http_error_receipt(error)
+            endpoint = urllib.parse.urlsplit(self.url)
+            # The reserved, unscoped Telegram rung uses UserIO's account-bound
+            # relay check before a new call record or worker is admitted. Never
+            # treat another endpoint, redirected error, or arbitrary 409 as proof.
+            telegram_pre_admission = (
+                destination is None
+                and delivery_key == f"{body['incident_id']}:telegram.call:voice-chain:1"
+                and endpoint.path == '/v1/calls/telegram/noticeplace'
+                and not endpoint.query and not endpoint.fragment
+                and error.geturl() == self.url
+            )
+            receipt=_http_error_receipt(error, telegram_pre_admission=telegram_pre_admission)
             # UserIO rejects Matrix admission before creating a call when a
             # different Matrix voice call is already active. That exact 400
             # is a known no-delivery receipt, so continue the ordered chain;
