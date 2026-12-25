@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from notification_center.core import NotificationCenter
 from notification_center.mesh_store import Connection as MeshConnection
-from notification_center.progress_receipts import require_schema, schema_ready
+from notification_center.progress_receipts import marker_available, require_binding_schema, require_schema, schema_ready
 
 TABLE = "health_progress_receipts_v1"
 TOKEN = {"fixture": {"project": "fixture"}}
@@ -20,19 +20,21 @@ class ProgressReceiptSchemaTests(unittest.TestCase):
             db = Path(tmp) / "fixture.sqlite3"
             center = NotificationCenter(db, TOKEN)
             try:
-                self.assertTrue(schema_ready(center._connection))
+                require_binding_schema(center._connection)
                 with center._connection:
                     center._connection.execute(
                         "INSERT INTO events(idempotency_key,event_id,incident_id,payload_json,created_at) "
                         "VALUES('fixture-key','fixture-event','fixture-incident','{}',0)")
                     # Recreate an old release's schema only in this fixture.
                     center._connection.execute(f"DROP TABLE IF EXISTS {TABLE}")
+                    center._connection.execute("ALTER TABLE events DROP COLUMN progress_receipt_version")
             finally:
                 center._connection.close()
             opened = NotificationCenter(db, TOKEN, bootstrap_store=False, require_existing_store=True)
             try:
                 self.assertEqual([], opened._connection.execute(f"PRAGMA table_info({TABLE})").fetchall())
                 self.assertFalse(schema_ready(opened._connection))
+                self.assertFalse(marker_available(opened._connection))
                 with self.assertRaisesRegex(sqlite3.OperationalError, "schema is unavailable"):
                     require_schema(opened._connection)
                 # Existing runtime reads stay available without this future feature.
@@ -45,7 +47,9 @@ class ProgressReceiptSchemaTests(unittest.TestCase):
                 try:
                     columns = migrated._connection.execute(f"PRAGMA table_info({TABLE})").fetchall()
                     self.assertTrue(columns, "normal bootstrap must install the receipt schema")
-                    require_schema(migrated._connection)
+                    require_binding_schema(migrated._connection)
+                    self.assertIsNone(migrated._connection.execute(
+                        "SELECT progress_receipt_version FROM events WHERE idempotency_key='fixture-key'").fetchone()[0])
                     self.assertEqual(0, migrated._connection.execute(f"SELECT COUNT(*) FROM {TABLE}").fetchone()[0])
                     self.assertEqual("fixture-event", migrated._connection.execute(
                         "SELECT event_id FROM events WHERE idempotency_key='fixture-key'").fetchone()[0])
@@ -98,9 +102,10 @@ class ProgressReceiptSchemaTests(unittest.TestCase):
                     "SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall())
 
     def test_mesh_adapter_migration_idempotency_and_rollback(self):
-        from notification_center.progress_receipts import initialize
+        from notification_center.progress_receipts import Binding, initialize, initialize_marker, insert
         with tempfile.TemporaryDirectory() as tmp:
             with sqlite3.connect(Path(tmp) / "fixture.sqlite3", isolation_level=None) as backend:
+                backend.execute("CREATE TABLE events(idempotency_key TEXT PRIMARY KEY,event_id TEXT NOT NULL)")
                 mesh = MeshConnection("/synthetic/unused.sock")
                 wire = []
 
@@ -114,12 +119,25 @@ class ProgressReceiptSchemaTests(unittest.TestCase):
                 with patch.object(mesh, "_request", side_effect=request), patch.object(mesh, "_socket", object()):
                     with self.assertRaisesRegex(RuntimeError, "fixture rollback"):
                         with mesh:
+                            initialize_marker(mesh)
                             initialize(mesh)
                             raise RuntimeError("fixture rollback")
                     self.assertEqual("ROLLBACK", wire[-1])
                     self.assertEqual([], backend.execute(f"PRAGMA table_info({TABLE})").fetchall())
+                    self.assertFalse(marker_available(backend))
                     for _ in range(2):
                         with mesh:
+                            initialize_marker(mesh)
                             initialize(mesh)
                         self.assertEqual("COMMIT", wire[-1])
-                    self.assertTrue(backend.execute(f"PRAGMA table_info({TABLE})").fetchall())
+                    require_binding_schema(backend)
+                    binding = Binding("fixture-i", "fixture-p", "configured", "fixture-principal", "", "a" * 64)
+                    with self.assertRaisesRegex(RuntimeError, "fixture write rollback"):
+                        with mesh:
+                            mesh.execute("INSERT INTO events(idempotency_key,event_id) VALUES(?,?)",
+                                         ("fixture-key", "fixture-event"))
+                            insert(mesh, "fixture-key", "fixture-event", binding)
+                            raise RuntimeError("fixture write rollback")
+                    self.assertEqual("ROLLBACK", wire[-1])
+                    self.assertEqual(0, backend.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+                    self.assertEqual(0, backend.execute(f"SELECT COUNT(*) FROM {TABLE}").fetchone()[0])

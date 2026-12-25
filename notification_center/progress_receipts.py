@@ -1,11 +1,14 @@
 """Private, versioned storage contract for future new-write progress receipts.
 
-This module installs and verifies only the schema. It does not expose a route,
-read historical events, bind identities, or activate receipt processing.
+This module contains only private schema and exact receipt storage operations.
+The authenticated caller owns admission and the transaction.
 """
 from __future__ import annotations
 
 import sqlite3
+import hashlib
+import json
+from typing import NamedTuple
 
 TABLE = "health_progress_receipts_v1"
 _COLUMNS = (
@@ -77,3 +80,98 @@ def initialize(connection) -> None:
     if named is None:
         connection.execute(_CREATE)
     require_schema(connection)
+
+
+class Binding(NamedTuple):
+    incident_id: str
+    project: str
+    principal_kind: str
+    principal_id: str
+    incident_role: str
+    request_sha256: str
+
+
+def stable_principal(scope, *, configured: bool):
+    """Use only the explicit configured identity or the DB-resolved consumer."""
+    identity = scope.get("principal_id" if configured else "consumer_id")
+    role = scope.get("incident_role", "")
+    if not isinstance(identity, str) or not identity.strip() or not isinstance(role, str):
+        return None
+    return ("configured" if configured else "consumer", identity, role)
+
+
+def commitment(plan, step, refs, fingerprint, heartbeat, actor) -> str:
+    material = json.dumps([plan, step, refs, fingerprint, bool(heartbeat), actor],
+                          ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
+MARKER = "progress_receipt_version"
+VERSION = "v1"
+
+
+def marker_available(connection) -> bool:
+    """An old store lacks the column; an unexpected existing shape is unsafe."""
+    matches = [row for row in connection.execute("PRAGMA table_info(events)").fetchall() if row[1] == MARKER]
+    if not matches:
+        return False
+    if len(matches) != 1 or tuple(matches[0][index] for index in range(2, 6)) != ("TEXT", 0, None, 0):
+        raise sqlite3.OperationalError("progress receipt event marker is incompatible")
+    return True
+
+
+def initialize_marker(connection) -> None:
+    if not marker_available(connection):
+        connection.execute(f"ALTER TABLE events ADD COLUMN {MARKER} TEXT")
+    if not marker_available(connection):
+        raise sqlite3.OperationalError("progress receipt event marker is unavailable")
+
+
+def require_binding_schema(connection) -> None:
+    require_schema(connection)
+    if not marker_available(connection):
+        raise sqlite3.OperationalError("progress receipt event marker is unavailable")
+
+
+def event_marker(connection, key: str):
+    if not marker_available(connection):
+        return None
+    row = connection.execute(f"SELECT {MARKER} FROM events WHERE idempotency_key=?", (key,)).fetchone()
+    return row[0] if row is not None else None
+
+
+def bound_key_exists(connection, key: str) -> bool:
+    """Protect bound/orphaned keys; old schema absence needs no failing SQL."""
+    if event_marker(connection, key) is not None:
+        return True
+    row = connection.execute("SELECT type FROM sqlite_master WHERE name=?", (TABLE,)).fetchone()
+    if row is None:
+        return False
+    if row[0] != "table":
+        raise sqlite3.OperationalError("progress receipt schema is incompatible")
+    return connection.execute(
+        f"SELECT 1 FROM {TABLE} WHERE idempotency_key=?", (key,)
+    ).fetchone() is not None
+
+
+def lookup(connection, key: str):
+    """Caller must already have verified the schema and authorization."""
+    return connection.execute(
+        f"SELECT event_id,incident_id,project,principal_kind,principal_id,incident_role,request_sha256 "
+        f"FROM {TABLE} WHERE idempotency_key=?", (key,)
+    ).fetchone()
+
+
+def insert(connection, key: str, event_id: str, binding: Binding) -> None:
+    """Insert a new receipt in the caller's event/audit transaction."""
+    changed = connection.execute(
+        f"UPDATE events SET {MARKER}=? WHERE idempotency_key=? AND event_id=? AND {MARKER} IS NULL",
+        (VERSION, key, event_id),
+    )
+    if changed.rowcount != 1:
+        raise sqlite3.OperationalError("progress receipt event marker was not recorded")
+    connection.execute(
+        f"INSERT INTO {TABLE}(idempotency_key,event_id,incident_id,project,principal_kind,"
+        "principal_id,incident_role,request_sha256) VALUES(?,?,?,?,?,?,?,?)",
+        (key, event_id, *binding),
+    )

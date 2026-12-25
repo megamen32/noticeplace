@@ -1,28 +1,33 @@
 # Draft: exact progress receipt after plan replacement
 
-This is a private source-only regression fixture, not a fix. It exercises the
-HTTP handler in memory against a disposable SQLite database without sockets,
-external notifications, real records or production configuration.
+Source-only candidate, not deployment approval. The socket-free HTTP fixture
+first demonstrated HTTP 400 after reattaching plans and reopening the database,
+even though the same progress request had originally returned 200.
 
-`tests/test_progress_receipt_contract_fixture.py` uses a synthetic configured
-principal. The first progress request returns 200. After another plan bundle
-is attached and the existing database is reopened with `bootstrap_store=False`
-and `require_existing_store=True`, the exact request returns 400 (`unknown
-health plan`). Event, audit and delivery counts remain unchanged at this point.
-The current fixture intentionally fails at the expected 200 assertion.
+The candidate is disabled by default. Only literal
+`NOTIFY_PROGRESS_RECEIPTS_VERSION=v1` enables new authenticated receipt writes.
+Server-side identity comes from explicitly configured principal IDs or DB-resolved
+consumer IDs in separate namespaces, never from the body actor or a bearer-derived
+identity. Existing authorization is checked again inside the writer transaction.
 
-A candidate fix must bind only newly admitted progress requests to the existing
-server-managed principal namespace/identity, project, incident, role and a
-canonical normalized request commitment. Event, receipt and audit must be
-recorded atomically. Readback of an exact bound receipt requires the existing
-incident authorization; it must not grant historical access, infer identity
-from legacy rows or bypass admission for a fresh operation. Acceptance requires
-exact repeat after reopen, rejection of mismatched or unbound requests, and no
-additional event, audit or delivery on repeat.
+New writes bind the exact normalized operation and current incident, project,
+role and principal. The event, nullable server-owned v1 marker, durable receipt
+and audit are committed together. Exact bound retries return the saved result;
+fresh operations still follow the plan gate. A bound key cannot be consumed by
+a legacy writer even when the flag is off. Old rows remain unbound and their
+ordinary same-bundle behavior is unchanged; there is no historical backfill.
 
-The compatibility gate remains open: prove schema installation and detection
-of an unsupported existing-store schema (`bootstrap_store=False`), atomic
-rollback/readback after reopen, and equivalent migration and receipt behavior
-in the replicated HA store. An isolated SQLite fixture does not establish
-replicated-store compatibility or readiness for deployment. No production
-migration, authorization configuration or runtime change is part of this draft.
+Missing, inconsistent or orphaned bound receipts are held rather than replayed.
+A missing old-store schema does not impede ordinary legacy operations; enabling
+new authenticated writes requires the versioned table and exact marker schema.
+The synthetic suite covers disposable SQLite, in-memory HTTP and a mocked
+MeshConnection wire oracle, including injected transaction rollback.
+
+Deployment remains a separate gate: full native artifact verification, an
+isolated replicated HA migration/reopen/rollback exercise, and confirmation
+that all writers support the marker and bound-key refusal before any activation.
+Do not enable on mixed old writers or roll back to an old writer against bound
+records. No retention policy may delete bound key evidence independently of
+its event/marker; that policy must be reviewed before activation. No live
+schema, configuration, permissions, production data or notifications were
+changed during this source-only work.
