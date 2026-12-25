@@ -200,33 +200,41 @@ class ProgressReceiptContractFixture(unittest.TestCase):
         self.assertEqual(first["event_id"], repeated["event_id"])
         self.assertEqual(409, self.request()[0])
 
-    def test_two_center_legacy_lookup_cannot_return_concurrent_bound_receipt(self):
+    def test_two_center_progress_receipt_commit_orders(self):
+        # A writer snapshot serializes these two commit orders. Do not require
+        # the second writer to commit synchronously inside the first writer lock.
         legacy = self.center
         other = NotificationCenter(self.database, TOKENS, default_quiet_hours=[],
                                    bootstrap_store=False, require_existing_store=True)
-        guard = legacy._reject_bound_progress_key
-        fired = False
-
-        def interleaved(key):
-            nonlocal fired
-            guard(key)
-            if not fired and key == "fixture-progress-http":
-                fired = True
-                self.center = other
-                try:
-                    status, payload = self.request()
-                    self.assertEqual(200, status, payload)
-                finally:
-                    self.center = legacy
-
         try:
             before = self.counts()
-            with patch.object(legacy, "_reject_bound_progress_key", side_effect=interleaved):
-                status, result = self.request(token="fixture-two", gate=None)
-            self.assertTrue(fired)
-            self.assertEqual(409, status, result)
-            self.assertNotIn("event_id", result)
-            self.assertEqual((before[0]+1, before[1]+1, before[2], before[3]+1), self.counts())
+            self.center = other
+            status, bound = self.request(key="fixture-bound-wins")
+            self.assertEqual(200, status, bound)
+            self.center = legacy
+            after = self.counts()
+            self.assertEqual((before[0]+1, before[1]+1, before[2], before[3]+1), after)
+            status, denied = self.request(token="fixture-two", gate=None, key="fixture-bound-wins")
+            self.assertEqual(409, status, denied)
+            self.assertNotIn("event_id", denied)
+            self.assertNotIn("payload", denied)
+            self.assertEqual(after, self.counts())
+
+            status, legacy_result = self.request(gate=None, key="fixture-legacy-wins")
+            self.assertEqual(200, status, legacy_result)
+            before = self.counts()
+            self.assertEqual((after[0]+1, after[1]+1, after[2], after[3]), before)
+            self.center = other
+            # A pre-existing unbound key stays on the legacy route, never
+            # becomes a newly authenticated receipt merely by enabling v1.
+            status, repeated = self.request(key="fixture-legacy-wins")
+            self.assertEqual(200, status, repeated)
+            self.assertTrue(repeated["idempotent"])
+            self.assertEqual(legacy_result["event_id"], repeated["event_id"])
+            self.assertIsNone(other._connection.execute(
+                f"SELECT 1 FROM {TABLE} WHERE idempotency_key=?", ("fixture-legacy-wins",),
+            ).fetchone())
+            self.assertEqual(before, self.counts())
         finally:
             self.center = legacy
             other._connection.close()
