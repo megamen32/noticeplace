@@ -34,6 +34,60 @@ _SESSION_NOTICE_SQL = "(channel = 'telegram.main' AND (COALESCE(json_type(COALES
 RECONCILIATION_PENDING = "reconciliation_pending"
 
 
+def _index_sql_signature(sql: str) -> tuple[str, ...] | None:
+    """Compare only the small SQL grammar used by our two migration indexes.
+
+    Fold unquoted ASCII tokens, not quoted values; preserve token boundaries.
+    Unknown syntax is never treated as equivalent. SQLite removes IF NOT
+    EXISTS from its catalog SQL, so accept either spelling of that prefix.
+    """
+    tokens = []
+    pattern = re.compile(r"'(?:''|[^'])*'|[A-Za-z_][A-Za-z_0-9]*|[(),;]|[ \t\r\n\f\v]+")
+    offset = 0
+    for match in pattern.finditer(sql):
+        if match.start() != offset:
+            return None
+        offset = match.end()
+        token = match.group()
+        if not token.isspace():
+            tokens.append(token if token.startswith("'") else token.lower())
+    if offset != len(sql):
+        return None
+    if tokens and tokens[-1] == ";":
+        tokens.pop()
+    prefix = 3 if tokens[:3] == ["create", "unique", "index"] else 2
+    if tokens[:prefix] not in (["create", "index"], ["create", "unique", "index"]):
+        return None
+    if tokens[prefix:prefix + 3] == ["if", "not", "exists"]:
+        del tokens[prefix:prefix + 3]
+    return tuple(tokens)
+
+
+def _ensure_migration_index(connection: Any, name: str, table: str, sql: str) -> None:
+    """Preserve the exact index; replace only a legacy definition on its table.
+
+    The caller owns the migration transaction (also for the mesh adapter).
+    A failed replacement must propagate, so the enclosing transaction rolls
+    back the old index rather than allowing a weakened schema to start.
+    """
+    expected = _index_sql_signature(sql)
+    if expected is None:
+        raise RuntimeError("invalid expected migration index definition")
+    rows = connection.execute(
+        "SELECT type, tbl_name, sql FROM sqlite_master WHERE name = ? COLLATE NOCASE",
+        (name,),
+    ).fetchall()
+    if rows:
+        if (len(rows) != 1 or rows[0]["type"] != "index"
+                or str(rows[0]["tbl_name"]).lower() != table or not isinstance(rows[0]["sql"], str)):
+            raise RuntimeError(f"unexpected schema object for migration index {name}")
+        if _index_sql_signature(rows[0]["sql"]) == expected:
+            return
+        # name is a fixed internal migration identifier, not caller input.
+        connection.execute(f"DROP INDEX {name}")
+    connection.execute(sql)
+
+
 def _store_observation(mesh: bool, sqlite_path: str | None) -> dict[str, str]:
     if mesh:
         return {"kind": "mesh", "identity": "unknown"}
@@ -729,7 +783,6 @@ class NotificationCenter:
                 f"UNION ALL SELECT revision, {archived_columns} FROM consumer_policy_history"
             )
             self._connection.execute("DROP INDEX IF EXISTS incidents_open_dedup")
-            self._connection.execute("DROP INDEX IF EXISTS incidents_open_dedup_scope")
             self._connection.execute("CREATE TABLE IF NOT EXISTS incident_discard_tombstones (incident_id TEXT PRIMARY KEY, project TEXT NOT NULL, recipient TEXT NOT NULL, consumer_id TEXT, dedup_key TEXT NOT NULL, correlation_id TEXT NOT NULL, revision TEXT NOT NULL, actor TEXT NOT NULL, created_at REAL NOT NULL)")
             discard_columns = {str(row['name']) for row in self._connection.execute('PRAGMA table_info(incident_discard_tombstones)')}
             if 'consumer_id' not in discard_columns:
@@ -737,12 +790,15 @@ class NotificationCenter:
                     raise RuntimeError('orphan discard tombstone cannot be migrated safely')
                 self._connection.execute('ALTER TABLE incident_discard_tombstones ADD COLUMN consumer_id TEXT')
                 self._connection.execute('UPDATE incident_discard_tombstones SET consumer_id=(SELECT consumer_id FROM incidents WHERE id=incident_discard_tombstones.incident_id)')
-            self._connection.execute('DROP INDEX IF EXISTS incident_discard_episode')
-            self._connection.execute("CREATE INDEX incident_discard_episode ON incident_discard_tombstones(project,recipient,consumer_id,dedup_key,correlation_id)")
-            self._connection.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS incidents_open_dedup_scope "
+            _ensure_migration_index(
+                self._connection, "incident_discard_episode", "incident_discard_tombstones",
+                "CREATE INDEX incident_discard_episode ON incident_discard_tombstones(project,recipient,consumer_id,dedup_key,correlation_id)",
+            )
+            _ensure_migration_index(
+                self._connection, "incidents_open_dedup_scope", "incidents",
+                "CREATE UNIQUE INDEX incidents_open_dedup_scope "
                 "ON incidents(project, recipient, IFNULL(consumer_id, ''), dedup_key, IFNULL(correlation_id, '')) "
-                "WHERE state NOT IN ('resolved','discarded')"
+                "WHERE state NOT IN ('resolved','discarded')",
             )
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS incidents_health_episode "
