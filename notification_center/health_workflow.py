@@ -534,6 +534,8 @@ class HealthWorkflow:
         progress_fingerprint: str,
         heartbeat_at: float | None = None,
         actor: str,
+        receipt_token: str | None = None,
+        receipt_version: str = "",
     ) -> dict[str, Any]:
         safe_plan_id = _safe_plan_id(plan_id)
         safe_step = _bounded_text(step, 128)
@@ -553,6 +555,8 @@ class HealthWorkflow:
             safe_fingerprint,
             heartbeat_at,
             actor,
+            **({"receipt_token": receipt_token, "receipt_version": receipt_version}
+               if receipt_token is not None else {}),
         )
         # Core storage is authoritative across HTTP and direct callers; do not
         # recompute a first-receipt value in this wrapper.

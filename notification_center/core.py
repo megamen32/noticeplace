@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any, Collection, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
+from . import progress_receipts
+
 
 SEVERITIES = ("debug", "info", "notice", "important", "critical", "emergency")
 CONNECTION_TEST_EVENT = "connection.delivery_test"
@@ -352,6 +354,8 @@ class NotificationCenter:
             from .phone_mesh_api import initialize as initialize_phone_mesh
             with self._lock, self._connection:
                 initialize_phone_mesh(self._connection)
+                if progress_receipts.install_if_missing(self._connection):
+                    progress_receipts.install_marker_if_missing(self._connection)
         from .task_decisions import TaskDecisionStore
         self.task_decisions = TaskDecisionStore(self)
 
@@ -2739,35 +2743,28 @@ class NotificationCenter:
         parent_event_id = str(event.get("parent_event_id") or "")[:128] or None
         parent_incident_id = str(event.get("parent_incident_id") or "")[:128] or None
         ingress = {str(key): str(value)[:512] for key, value in (request_meta or {}).items() if str(key) in {"peer_ip", "source_ip", "proxy_ip", "forwarded_for"}}
-        with self._lock, self._connection:
-            payload_json = json.dumps(dict(event), ensure_ascii=False, sort_keys=True)
-            consumer_id = str(scope.get("consumer_id") or "") or self._builtin_profile_for_event(event)
+        payload_json = json.dumps(dict(event), ensure_ascii=False, sort_keys=True)
+        consumer_id = str(scope.get("consumer_id") or "") or self._builtin_profile_for_event(event)
+        # Existing SQLite events need no writer reservation. Keep guard,
+        # lookup and response in one read snapshot; absent rows are rechecked
+        # under the writer reservation below. Mesh retains its own context.
+        with self._lock:
+            if isinstance(self._connection, sqlite3.Connection):
+                with self._receipt_lookup_snapshot():
+                    self._reject_bound_progress_key(idempotency_key)
+                    previous = self._connection.execute("SELECT event_id, incident_id, payload_json, payload_sha256 FROM events WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
+                    if previous is not None:
+                        return self._existing_create_event_reply(previous, payload_json, scope, _onboarding_consumer_id)
+                if self._connection.in_transaction:
+                    # An outer SQLite transaction belongs to its caller. Do
+                    # not attempt a fresh write whose reservation/rollback we
+                    # cannot own, or prematurely commit that outer transaction.
+                    raise sqlite3.OperationalError("new event requires its own writer transaction")
+        with self._lock, self._create_event_writer_context():
+            self._reject_bound_progress_key(idempotency_key)
             previous = self._connection.execute("SELECT event_id, incident_id, payload_json, payload_sha256 FROM events WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
             if previous is not None:
-                matches = (previous['payload_sha256'] == hashlib.sha256(payload_json.encode()).hexdigest()
-                           if previous['payload_sha256'] else previous['payload_json'] == payload_json)
-                if not matches:
-                    raise IdempotencyConflict("Idempotency-Key was already used with different event content")
-                previous_incident = self.get_incident(str(previous["incident_id"]))
-                if _onboarding_consumer_id and previous_incident["consumer_id"] != _onboarding_consumer_id:
-                    raise IdempotencyConflict("Idempotency-Key belongs to a different consumer")
-                initial = self._connection.execute(
-                    "SELECT id FROM deliveries WHERE incident_id = ? AND channel NOT LIKE 'gptadmin.agent:%' ORDER BY created_at, id LIMIT 1",
-                    (previous["incident_id"],),
-                ).fetchone()
-                previous_event = json.loads(previous["payload_json"])
-                previous_job = self._effective_agent_job(previous_event, scope) if isinstance(previous_event, dict) else ""
-                agent_delivery = self._connection.execute(
-                    "SELECT id FROM deliveries WHERE delivery_key = ?",
-                    (f"{previous['incident_id']}:gptadmin.agent:{previous_job}:event:{previous['event_id']}",),
-                ).fetchone() if previous_job else None
-                if previous_job == HEALTH_DIAGNOSIS_AGENT_JOB:
-                    agent_delivery = self._connection.execute(
-                        "SELECT id FROM deliveries WHERE delivery_key = ?",
-                        (f"{previous['incident_id']}:gptadmin.agent:{previous_job}:incident",),
-                    ).fetchone() or agent_delivery
-                previous_incident = self.get_incident(previous["incident_id"])
-                return {"event_id": previous["event_id"], "incident_id": previous["incident_id"], "state": previous_incident["state"], "deduplicated": False, "idempotent": True, "initial_delivery_id": initial["id"] if initial else None, "agent_job_delivery_id": agent_delivery["id"] if agent_delivery else None, "notifications_muted": bool(previous_incident.get("notifications_muted"))}
+                return self._existing_create_event_reply(previous, payload_json, scope, _onboarding_consumer_id)
             project, recipient, dedup_key = str(event["project"]), str(event["recipient"]), str(event["dedup_key"])
             if correlation_id and self._connection.execute(
                     "SELECT 1 FROM incident_discard_tombstones WHERE project=? AND recipient=? AND IFNULL(consumer_id,'')=IFNULL(?,'') AND dedup_key=? AND correlation_id=? LIMIT 1",
@@ -3009,6 +3006,33 @@ class NotificationCenter:
                 return str(row['id'])
             return self._schedule_delivery(incident_id, 'telegram.main', 'card-refresh:' + uuid.uuid4().hex, due,
                                            refresh_target)
+
+    def _existing_create_event_reply(self, previous, payload_json, scope, _onboarding_consumer_id):
+        """Read-only projection of an existing legacy event inside its admission snapshot."""
+        matches = (previous['payload_sha256'] == hashlib.sha256(payload_json.encode()).hexdigest()
+                   if previous['payload_sha256'] else previous['payload_json'] == payload_json)
+        if not matches:
+            raise IdempotencyConflict("Idempotency-Key was already used with different event content")
+        previous_incident = self.get_incident(str(previous["incident_id"]))
+        if _onboarding_consumer_id and previous_incident["consumer_id"] != _onboarding_consumer_id:
+            raise IdempotencyConflict("Idempotency-Key belongs to a different consumer")
+        initial = self._connection.execute(
+            "SELECT id FROM deliveries WHERE incident_id = ? AND channel NOT LIKE 'gptadmin.agent:%' ORDER BY created_at, id LIMIT 1",
+            (previous["incident_id"],),
+        ).fetchone()
+        previous_event = json.loads(previous["payload_json"])
+        previous_job = self._effective_agent_job(previous_event, scope) if isinstance(previous_event, dict) else ""
+        agent_delivery = self._connection.execute(
+            "SELECT id FROM deliveries WHERE delivery_key = ?",
+            (f"{previous['incident_id']}:gptadmin.agent:{previous_job}:event:{previous['event_id']}",),
+        ).fetchone() if previous_job else None
+        if previous_job == HEALTH_DIAGNOSIS_AGENT_JOB:
+            agent_delivery = self._connection.execute(
+                "SELECT id FROM deliveries WHERE delivery_key = ?",
+                (f"{previous['incident_id']}:gptadmin.agent:{previous_job}:incident",),
+            ).fetchone() or agent_delivery
+        previous_incident = self.get_incident(previous["incident_id"])
+        return {"event_id": previous["event_id"], "incident_id": previous["incident_id"], "state": previous_incident["state"], "deduplicated": False, "idempotent": True, "initial_delivery_id": initial["id"] if initial else None, "agent_job_delivery_id": agent_delivery["id"] if agent_delivery else None, "notifications_muted": bool(previous_incident.get("notifications_muted"))}
 
     def _builtin_profile_for_event(self, event: Mapping[str, Any]) -> str:
         """Resolve a legacy event to the ordinary built-in mode profile."""
@@ -5565,6 +5589,8 @@ class NotificationCenter:
         safe_payload = self._health_payload(payload)
         payload_json = json.dumps(safe_payload, ensure_ascii=False, sort_keys=True)
         with self._lock, self._connection:
+            self._begin_receipt_writer_snapshot()
+            self._reject_bound_progress_key(idempotency_key)
             previous = self._connection.execute(
                 "SELECT event_id, payload_json FROM events WHERE idempotency_key = ?",
                 (idempotency_key,),
@@ -5574,23 +5600,75 @@ class NotificationCenter:
                     raise IdempotencyConflict("Idempotency-Key was already used with different event content")
                 previous_payload = self._health_payload(json.loads(str(previous["payload_json"])) if str(previous["payload_json"]) else {})
                 return {"event_id": previous["event_id"], "incident_id": incident_id, "idempotent": True, "useful": bool(previous_payload.get("useful")) if isinstance(previous_payload, dict) else False, "payload": previous_payload}
-            state = self._connection.execute('SELECT state FROM incidents WHERE id=?', (incident_id,)).fetchone()
-            if state and state['state'] == 'discarded':
-                raise ValidationError('discarded incident is terminal')
-            event_id = f"evt_{uuid.uuid4().hex}"
-            event_type_value = event_type[:128]
-            self._connection.execute(
-                "INSERT INTO events(idempotency_key, event_id, incident_id, payload_json, created_at, event_type, producer, plugin, correlation_id, parent_event_id, parent_incident_id, peer_ip, source_ip, proxy_ip, forwarded_for) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (idempotency_key, event_id, incident_id, payload_json, now, event_type_value, safe_payload.get("producer"), safe_payload.get("plugin"), safe_payload.get("correlation_id"), safe_payload.get("parent_event_id"), safe_payload.get("parent_incident_id"), safe_payload.get("peer_ip"), safe_payload.get("source_ip"), safe_payload.get("proxy_ip"), safe_payload.get("forwarded_for")),
+            return self._insert_health_event_locked(
+                incident_id, idempotency_key, event_type, safe_payload, payload_json, actor, now, useful,
             )
-            audit_payload = dict(safe_payload)
-            if useful is not None:
-                audit_payload["useful"] = useful
-            self._audit(incident_id, event_type_value, actor, audit_payload)
-            result = {"event_id": event_id, "incident_id": incident_id, "idempotent": False, "payload": safe_payload}
-            if useful is not None:
-                result["useful"] = useful
-            return result
+
+    def _begin_receipt_writer_snapshot(self):
+        # Mesh owns a writer transaction on context entry. SQLite begins
+        # lazily (on its first write), too late for admission/readback checks.
+        if isinstance(self._connection, sqlite3.Connection) and not self._connection.in_transaction:
+            self._connection.execute("BEGIN IMMEDIATE")
+
+    @contextmanager
+    def _create_event_writer_context(self):
+        # Recheck ownership after re-acquiring the lock. Never let a sqlite
+        # context manager commit or roll back someone else's transaction.
+        if isinstance(self._connection, sqlite3.Connection) and self._connection.in_transaction:
+            raise sqlite3.OperationalError("new event requires its own writer transaction")
+        with self._connection:
+            self._begin_receipt_writer_snapshot()
+            yield
+
+    @contextmanager
+    def _receipt_lookup_snapshot(self):
+        """One lookup snapshot, without committing a caller-owned SQLite transaction."""
+        connection = self._connection
+        if isinstance(connection, sqlite3.Connection):
+            if connection.in_transaction:
+                yield
+            else:
+                with connection:
+                    connection.execute("BEGIN")
+                    yield
+        else:
+            with connection:
+                yield
+
+    def _reject_bound_progress_key(self, key: str) -> None:
+        if progress_receipts.bound_key_exists(self._connection, key):
+            raise IdempotencyConflict("Idempotency-Key belongs to a bound progress receipt")
+
+    def _insert_health_event_locked(
+        self, incident_id, idempotency_key, event_type, safe_payload, payload_json,
+        actor, now, useful, receipt_binding=None,
+    ):
+        """Insert exactly once inside the caller-owned writer transaction."""
+        state = self._connection.execute('SELECT state FROM incidents WHERE id=?', (incident_id,)).fetchone()
+        if state and state['state'] == 'discarded':
+            raise ValidationError('discarded incident is terminal')
+        event_id = f"evt_{uuid.uuid4().hex}"
+        event_type_value = event_type[:128]
+        self._connection.execute(
+            "INSERT INTO events(idempotency_key, event_id, incident_id, payload_json, created_at, event_type, producer, plugin, correlation_id, parent_event_id, parent_incident_id, peer_ip, source_ip, proxy_ip, forwarded_for) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (idempotency_key, event_id, incident_id, payload_json, now, event_type_value, safe_payload.get("producer"), safe_payload.get("plugin"), safe_payload.get("correlation_id"), safe_payload.get("parent_event_id"), safe_payload.get("parent_incident_id"), safe_payload.get("peer_ip"), safe_payload.get("source_ip"), safe_payload.get("proxy_ip"), safe_payload.get("forwarded_for")),
+        )
+        if receipt_binding is not None:
+            # Hash the original exact bounded structured event bytes (the
+            # same meaning as legacy prose-compaction's original-content hash).
+            self._connection.execute(
+                "UPDATE events SET payload_sha256=? WHERE idempotency_key=? AND event_id=?",
+                (hashlib.sha256(payload_json.encode()).hexdigest(), idempotency_key, event_id),
+            )
+            progress_receipts.insert(self._connection, idempotency_key, event_id, receipt_binding)
+        audit_payload = dict(safe_payload)
+        if useful is not None:
+            audit_payload["useful"] = useful
+        self._audit(incident_id, event_type_value, actor, audit_payload)
+        result = {"event_id": event_id, "incident_id": incident_id, "idempotent": False, "payload": safe_payload}
+        if useful is not None:
+            result["useful"] = useful
+        return result
 
     def record_health_update(self, incident_id: str, idempotency_key: str, event_type: str, payload: Mapping[str, Any], actor: str = "worker") -> dict[str, Any]:
         """Persist a bounded health update in the existing event and audit tables."""
@@ -5689,7 +5767,8 @@ class NotificationCenter:
         """Alias for canonical idempotency-key-first callers."""
         return self.record_health_plan_selection(incident_id, plan_id, actor, idempotency_key)
 
-    def record_health_progress(self, incident_id: str, *args: Any) -> dict[str, Any]:
+    def record_health_progress(self, incident_id: str, *args: Any, receipt_token: str | None = None,
+                               receipt_version: str = "") -> dict[str, Any]:
         """Persist only useful health progress receipts.
 
         Supported call patterns:
@@ -5718,35 +5797,19 @@ class NotificationCenter:
         if not idempotency_key.strip():
             raise ValidationError("Idempotency-Key is required")
         safe_plan = self._health_text(plan_id or "", 64)
-        candidates = self._health_plan_candidates(incident_id)
-        # A repair-first executor has no plan card: its own pinned plan carries
-        # the progress. A card-backed incident keeps the selection gate.
-        repair_first = not candidates and safe_plan in _HEALTH_REPAIR_FIRST_PLAN_IDS
-        if not repair_first:
-            if safe_plan not in candidates:
-                raise ValidationError("unknown health plan")
-            if self._health_selected_plan(incident_id) != safe_plan:
-                raise ValidationError("health progress requires the selected plan")
-        elif self._health_selected_plan(incident_id) not in (None, safe_plan):
-            raise ValidationError("health progress requires the selected plan")
-        safe_step = self._health_text(step or "", 128)
-        safe_evidence = self._health_value(evidence_value or [])
-        if isinstance(safe_evidence, str):
-            evidence_refs = [self._health_text(safe_evidence, 128)] if self._health_text(safe_evidence, 128) else []
-        elif isinstance(safe_evidence, list):
-            evidence_refs = [self._health_text(item, 128) for item in safe_evidence[:10] if self._health_text(item, 128)]
-        else:
-            bounded_evidence = self._health_text(safe_evidence, 128)
-            evidence_refs = [bounded_evidence] if bounded_evidence else []
-        safe_fingerprint = self._health_text(fingerprint or "", 128)
-        has_progress_content = bool(safe_step or evidence_refs or safe_fingerprint)
-        heartbeat_label = safe_step.strip().lower() in {"heartbeat", "keepalive", "heartbeat-only"}
-        heartbeat_only = not evidence_refs and heartbeat_label
-        if not has_progress_content:
-            raise ValidationError("health progress requires a non-empty step, evidence, or fingerprint")
-        if heartbeat_only:
-            raise ValidationError("heartbeat-only health progress is not accepted")
-        with self._lock:
+        if receipt_token is not None and receipt_version == "v1":
+            bound = self._record_bound_health_progress(
+                receipt_token, incident_id, idempotency_key, safe_plan,
+                step, evidence_value, fingerprint, heartbeat, actor,
+            )
+            if bound is not None:
+                return bound
+        self._require_health_progress_plan(incident_id, safe_plan)
+        safe_step, evidence_refs, safe_fingerprint = self._normalize_health_progress(
+            step, evidence_value, fingerprint,
+        )
+        with self._lock, self._receipt_lookup_snapshot():
+            self._reject_bound_progress_key(idempotency_key)
             existing = self._connection.execute(
                 "SELECT event_id, event_type, payload_json FROM events WHERE idempotency_key = ?",
                 (idempotency_key,),
@@ -5775,6 +5838,54 @@ class NotificationCenter:
                 "useful": stored_useful,
                 "useful_progress": stored_useful,
             }
+        payload, useful = self._make_health_progress_payload(
+            incident_id, safe_plan, safe_step, evidence_refs, safe_fingerprint, heartbeat,
+        )
+        result = self._record_health_event(
+            incident_id,
+            idempotency_key,
+            HEALTH_UPDATE_EVENT_TYPES["progress"],
+            payload,
+            actor,
+            useful=useful,
+        )
+        result["useful"] = useful
+        result["useful_progress"] = useful
+        return result
+
+    def _require_health_progress_plan(self, incident_id, safe_plan):
+        candidates = self._health_plan_candidates(incident_id)
+        # A repair-first executor has no plan card: its own pinned plan carries
+        # the progress. A card-backed incident keeps the selection gate.
+        repair_first = not candidates and safe_plan in _HEALTH_REPAIR_FIRST_PLAN_IDS
+        if not repair_first:
+            if safe_plan not in candidates:
+                raise ValidationError("unknown health plan")
+            if self._health_selected_plan(incident_id) != safe_plan:
+                raise ValidationError("health progress requires the selected plan")
+        elif self._health_selected_plan(incident_id) not in (None, safe_plan):
+            raise ValidationError("health progress requires the selected plan")
+    def _normalize_health_progress(self, step, evidence_value, fingerprint):
+        safe_step = self._health_text(step or "", 128)
+        safe_evidence = self._health_value(evidence_value or [])
+        if isinstance(safe_evidence, str):
+            evidence_refs = [self._health_text(safe_evidence, 128)] if self._health_text(safe_evidence, 128) else []
+        elif isinstance(safe_evidence, list):
+            evidence_refs = [self._health_text(item, 128) for item in safe_evidence[:10] if self._health_text(item, 128)]
+        else:
+            bounded_evidence = self._health_text(safe_evidence, 128)
+            evidence_refs = [bounded_evidence] if bounded_evidence else []
+        safe_fingerprint = self._health_text(fingerprint or "", 128)
+        has_progress_content = bool(safe_step or evidence_refs or safe_fingerprint)
+        heartbeat_label = safe_step.strip().lower() in {"heartbeat", "keepalive", "heartbeat-only"}
+        heartbeat_only = not evidence_refs and heartbeat_label
+        if not has_progress_content:
+            raise ValidationError("health progress requires a non-empty step, evidence, or fingerprint")
+        if heartbeat_only:
+            raise ValidationError("heartbeat-only health progress is not accepted")
+        return safe_step, evidence_refs, safe_fingerprint
+
+    def _make_health_progress_payload(self, incident_id, safe_plan, safe_step, evidence_refs, safe_fingerprint, heartbeat):
         useful = self._health_progress_useful(incident_id, safe_plan, safe_step, evidence_refs, safe_fingerprint)
         payload = {
             "plan_id": safe_plan,
@@ -5787,17 +5898,97 @@ class NotificationCenter:
             "useful": useful,
             "useful_progress": useful,
         }
-        result = self._record_health_event(
-            incident_id,
-            idempotency_key,
-            HEALTH_UPDATE_EVENT_TYPES["progress"],
-            payload,
-            actor,
-            useful=useful,
-        )
-        result["useful"] = useful
-        result["useful_progress"] = useful
-        return result
+        return payload, useful
+
+    def _record_bound_health_progress(
+        self, token, incident_id, key, safe_plan, step, evidence_value, fingerprint, heartbeat, actor,
+    ):
+        """New writes only. A durable exact receipt is read in its authority snapshot."""
+        connection = self._connection
+        with self._lock:
+            if isinstance(connection, sqlite3.Connection) and connection.in_transaction:
+                raise sqlite3.OperationalError("progress receipt requires its own transaction")
+            if getattr(connection, "_depth", 0):
+                raise sqlite3.OperationalError("progress receipt requires its own transaction")
+            with connection:
+                # sqlite3's context manager alone does not start a read transaction.
+                if isinstance(connection, sqlite3.Connection):
+                    connection.execute("BEGIN IMMEDIATE")
+                self.authorize_incident(token, incident_id)
+                incident = self.get_incident(incident_id)
+                if incident is None:
+                    raise ValidationError("incident not found")
+                scope = self._scope(token, str(incident["project"]))
+                identity = progress_receipts.stable_principal(scope, configured=token in self._tokens)
+                if identity is None:
+                    self._reject_bound_progress_key(key)
+                    return None  # Legacy unbound behavior, never a new receipt.
+                progress_receipts.require_binding_schema(connection)
+                safe_step, evidence_refs, safe_fingerprint = self._normalize_health_progress(
+                    step, evidence_value, fingerprint,
+                )
+                # Bind the exact persisted values. Truncation can leave a
+                # trailing space that the final storage sanitizer removes.
+                canonical = self._health_payload({
+                    "plan_id": safe_plan, "step": safe_step, "evidence_refs": evidence_refs,
+                    "progress_fingerprint": safe_fingerprint,
+                })
+                safe_plan, safe_step = canonical["plan_id"], canonical["step"]
+                evidence_refs, safe_fingerprint = canonical["evidence_refs"], canonical["progress_fingerprint"]
+                binding = progress_receipts.Binding(
+                    incident_id, str(incident["project"]), *identity,
+                    progress_receipts.commitment(safe_plan, safe_step, evidence_refs, safe_fingerprint, heartbeat, actor),
+                )
+                if progress_receipts.blob_equivalent_exists(connection, key):
+                    raise IdempotencyConflict("progress receipt is unavailable")
+                existing = progress_receipts.lookup(connection, key)
+                marker = progress_receipts.event_marker(connection, key)
+                if existing is not None:
+                    if marker != progress_receipts.VERSION:
+                        raise IdempotencyConflict("progress receipt is unavailable")
+                    if tuple(existing[index] for index in range(1, 7)) != tuple(binding):
+                        raise IdempotencyConflict("Idempotency-Key belongs to a different progress receipt")
+                    event = connection.execute(
+                        "SELECT event_id,incident_id,event_type,payload_json,payload_sha256 FROM events WHERE idempotency_key=?", (key,),
+                    ).fetchone()
+                    if (event is None or event["event_id"] != existing[0] or event["incident_id"] != incident_id
+                            or event["event_type"] != HEALTH_UPDATE_EVENT_TYPES["progress"]):
+                        raise IdempotencyConflict("progress receipt is unavailable")
+                    raw_payload = event["payload_json"]
+                    if (not isinstance(raw_payload, str) or
+                            event["payload_sha256"] != hashlib.sha256(raw_payload.encode()).hexdigest()):
+                        raise IdempotencyConflict("progress receipt is unavailable")
+                    try:
+                        stored = json.loads(raw_payload)
+                    except (TypeError, ValueError):
+                        raise IdempotencyConflict("progress receipt is unavailable") from None
+                    if not isinstance(stored, dict):
+                        raise IdempotencyConflict("progress receipt is unavailable")
+                    # Check the linked event still carries the committed semantics.
+                    if (stored.get("plan_id") != safe_plan or stored.get("step") != safe_step
+                            or stored.get("evidence_refs") != evidence_refs
+                            or stored.get("progress_fingerprint") != safe_fingerprint
+                            or (stored.get("heartbeat") in (True, 1, "true", "True", "1")) != bool(heartbeat)):
+                        raise IdempotencyConflict("progress receipt is unavailable")
+                    useful = stored.get("useful") in (True, 1, "true", "True", "1") or stored.get("useful_progress") in (True, 1, "true", "True", "1")
+                    return {"event_id": event["event_id"], "incident_id": incident_id, "idempotent": True,
+                            "payload": stored, "useful": useful, "useful_progress": useful}
+                if marker is not None:
+                    raise IdempotencyConflict("progress receipt is unavailable")
+                if connection.execute("SELECT 1 FROM events WHERE idempotency_key=?", (key,)).fetchone() is not None:
+                    return None  # An unbound historic key stays on the legacy route.
+                self._require_health_progress_plan(incident_id, safe_plan)
+                payload, useful = self._make_health_progress_payload(
+                    incident_id, safe_plan, safe_step, evidence_refs, safe_fingerprint, heartbeat,
+                )
+                safe_payload = self._health_payload(payload)
+                payload_json = json.dumps(safe_payload, ensure_ascii=False, sort_keys=True)
+                result = self._insert_health_event_locked(
+                    incident_id, key, HEALTH_UPDATE_EVENT_TYPES["progress"],
+                    safe_payload, payload_json, actor, time.time(), useful, receipt_binding=binding,
+                )
+                result["useful_progress"] = useful
+                return result
 
     def record_health_verification(self, incident_id: str, *args: Any) -> dict[str, Any]:
         """Persist an independent source verification receipt.
@@ -7252,6 +7443,8 @@ class NotificationCenter:
         safe_event_type = str(event_type or "").strip()[:128]
         safe_actor = str(actor or "").strip()[:128] or None
         with self._lock, self._connection:
+            self._begin_receipt_writer_snapshot()
+            self._reject_bound_progress_key(idempotency_key)
             previous = self._connection.execute(
                 "SELECT event_id, payload_json FROM events WHERE idempotency_key = ?",
                 (idempotency_key,),

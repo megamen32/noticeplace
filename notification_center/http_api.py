@@ -2959,6 +2959,7 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
     if not producer_only and not configured_mcp_token:
         raise RuntimeError("NOTIFY_MCP_TOKEN must be configured")
     health_workflow = HealthWorkflow(center, os.environ.get("TELEGRAM_CALLBACK_SECRET", "").strip() or None)
+    progress_receipt_version = os.environ.get("NOTIFY_PROGRESS_RECEIPTS_VERSION", "")
 
     from .phone_mesh_api import LINE_PATH, SMS_PATH, dispatch as phone_mesh_dispatch, configured_bridge
     bridge_tokens = {} if passive or observer or producer_only else configured_bridge(
@@ -3554,6 +3555,8 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                             progress_fingerprint=str(body.get("progress_fingerprint") or body.get("fingerprint") or ""),
                             heartbeat_at=float(body["heartbeat_at"]) if body.get("heartbeat_at") is not None else None,
                             actor=actor,
+                            receipt_token=token if progress_receipt_version == "v1" else None,
+                            receipt_version=progress_receipt_version,
                         )
                     elif action == "session":
                         result = center.record_health_agent_session(

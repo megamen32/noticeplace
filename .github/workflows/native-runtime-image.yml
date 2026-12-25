@@ -13,6 +13,8 @@ on:
       - 'tests/test_runtime_container.py'
       - 'tests/test_combined_readiness.py'
       - 'tests/test_index_migration_idempotency.py'
+      - 'tests/test_progress_receipt_schema.py'
+      - 'tests/test_progress_receipt_contract_fixture.py'
       - 'tests/test_phone_bridge_http.py'
       - 'tests/test_phone_bridge_review.py'
       - 'tests/test_incident_call_chain.py'
@@ -50,6 +52,8 @@ jobs:
           python3 -B -m unittest discover -s tests -p test_versioned_fence_binding.py
           python3 -B -m unittest discover -s tests -p test_incident_call_chain.py
           python3 -B -m unittest discover -s tests -p test_index_migration_idempotency.py
+          python3 -B -m unittest discover -s tests -p test_progress_receipt_schema.py
+          python3 -B -m unittest discover -s tests -p test_progress_receipt_contract_fixture.py
           python3 -B -m unittest discover -s tests -p test_combined_readiness.py
           python3 -B -m unittest discover -s tests -p test_phone_bridge_http.py
           python3 -B -m unittest discover -s tests -p test_phone_bridge_review.py
