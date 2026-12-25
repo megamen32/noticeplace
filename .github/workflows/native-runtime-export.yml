@@ -1,0 +1,72 @@
+name: Export native runtime artifact
+on:
+  workflow_dispatch:
+    inputs:
+      source_revision:
+        description: Full merged Notice Place commit SHA (40 lowercase hex)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify immutable merged source and reviewed manifest
+        env:
+          SOURCE_REVISION: ${{ inputs.source_revision }}
+          WORKFLOW_REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$WORKFLOW_REVISION"
+          mkdir -p .tmp/export-source .tmp/export-context .tmp/export
+          export TMPDIR="$PWD/.tmp"
+          python3 -B -m unittest discover -s tests -p test_native_runtime_artifact.py
+          SOURCE_TREE="$(python3 -B scripts/native_runtime_artifact.py source "$SOURCE_REVISION")"
+          git archive "$SOURCE_REVISION" | tar -x -C .tmp/export-source
+          (cd .tmp/export-source && python3 -B server/native_source.py)
+          cp .tmp/export-source/source.tar.gz .tmp/export-context/source.tar.gz
+          cp .tmp/export-source/source.tar.gz .tmp/export/source.tar.gz
+          cp .tmp/export-source/server/native.sha256 .tmp/export/native.sha256
+          printf '%s\n' "$SOURCE_TREE" > .tmp/export-source-tree
+      - name: Build and verify Linux amd64 OCI archive (no push)
+        env:
+          SOURCE_REVISION: ${{ inputs.source_revision }}
+        run: |
+          set -euo pipefail
+          docker buildx version
+          docker buildx create --name noticeplace-export --driver docker-container
+          trap 'docker buildx rm noticeplace-export >/dev/null' EXIT
+          docker buildx build --builder noticeplace-export \
+            --platform linux/amd64 --provenance=false --sbom=false \
+            --build-arg SOURCE_REVISION="$SOURCE_REVISION" \
+            --tag "noticeplace-runtime:$SOURCE_REVISION" \
+            --file .tmp/export-source/deploy/container/Dockerfile.runtime \
+            --output type=oci,dest=.tmp/export/runtime.oci.tar .tmp/export-context
+          python3 -B scripts/native_runtime_artifact.py verify "$SOURCE_REVISION" \
+            "$(cat .tmp/export-source-tree)" .tmp/export/runtime.oci.tar \
+            .tmp/export/source.tar.gz .tmp/export/native.sha256 > .tmp/export/provenance.json
+          (cd .tmp/export && sha256sum runtime.oci.tar source.tar.gz native.sha256 provenance.json > SHA256SUMS)
+          cat .tmp/export/provenance.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: noticeplace-runtime-linux-amd64-${{ inputs.source_revision }}
+          path: |
+            .tmp/export/runtime.oci.tar
+            .tmp/export/source.tar.gz
+            .tmp/export/native.sha256
+            .tmp/export/provenance.json
+            .tmp/export/SHA256SUMS
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
