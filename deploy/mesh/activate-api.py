@@ -70,8 +70,7 @@ def main():
     defaults.update(NOTIFY_CENTER_DB='mesh:/run/noticeplace-mesh/sql.sock',NOTIFY_CENTER_HOST='127.0.0.1',NOTIFY_CENTER_PORT='8091',
         NOTICEPLACE_MESH_HOSTS_JSON=json.dumps(['server-100','server-44','server-88']),NOTICEPLACE_MESH_HOST_ID=host_id,
         NOTICEPLACE_MESH_CORE_SOCKET='/run/noticeplace-mesh-core/core.sock',NOTICEPLACE_MESH_CA='/etc/noticeplace-mesh/ca.pem',
-        NOTICEPLACE_MESH_CERT='/etc/noticeplace-mesh/cert.pem',NOTICEPLACE_MESH_KEY='/etc/noticeplace-mesh/key.pem',
-        NOTICEPLACE_PHONE_PEERS_JSON=json.dumps({'server-100':{'address':'192.168.2.100','port':19094},'server-44':{'address':'192.168.2.5','port':19094},'server-88':{'address':'192.168.2.75','port':19094}}))
+        NOTICEPLACE_MESH_CERT='/etc/noticeplace-mesh/cert.pem',NOTICEPLACE_MESH_KEY='/etc/noticeplace-mesh/key.pem')
     if host_id!='server-100':defaults['NOTIFY_CENTER_AGENT_WORKERS']='0'
     lines=[]
     for key,value in sorted(defaults.items()):

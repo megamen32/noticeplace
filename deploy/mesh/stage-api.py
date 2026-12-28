@@ -54,10 +54,6 @@ def main():
         NOTICEPLACE_MESH_CA='/etc/noticeplace-mesh/ca.pem',
         NOTICEPLACE_MESH_CERT='/etc/noticeplace-mesh/cert.pem',
         NOTICEPLACE_MESH_KEY='/etc/noticeplace-mesh/key.pem',
-        NOTICEPLACE_PHONE_PEERS_JSON=json.dumps({
-          'server-100':{'address':'192.168.2.100','port':19094},
-          'server-44':{'address':'192.168.2.5','port':19094},
-          'server-88':{'address':'192.168.2.75','port':19094}}),
         NOTIFY_CENTER_HOST='127.0.0.1',NOTIFY_CENTER_PORT='8091')
     lines=[]
     for key,value in sorted(environment.items()):

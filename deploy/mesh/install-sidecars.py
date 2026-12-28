@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the owned private phone, voice-routing and operator replicas."""
+"""Install the owned voice-routing and operator replicas."""
 import argparse
 import os
 from pathlib import Path
@@ -30,31 +30,6 @@ def main():
         admin_unit=admin_unit.replace('[Service]', '[Service]\nEnvironment=NOTIFY_ADMIN_PORT='+str(admin_port))
         (units/'notification-center-admin.service').write_text(admin_unit)
         (units/'notification-center-admin-apply@.service').write_bytes(Path('/opt/noticeplace/deploy/notification-center-admin-apply@.service').read_bytes())
-    phone=units/'noticeplace-phone-mesh.service'
-    if phone.exists():raise RuntimeError('existing phone shim requires reconciliation')
-    phone.write_text(f'''[Unit]
-Description=NoticePlace private fenced phone control and durable SMS reports
-After=network-online.target noticeplace-mesh-api.service agentcall-gatewayd.service asterisk.service
-[Service]
-User=root
-Group=asterisk
-EnvironmentFile=/etc/noticeplace-mesh-api.env
-Environment=NOTICEPLACE_PHONE_MESH_ADDRESS={args.address}
-Environment=AGENTCALL_PHONE_SOCKET=/run/agentcall/control.sock
-RuntimeDirectory=noticeplace-phone
-RuntimeDirectoryMode=0750
-ExecStart=/usr/bin/python3 /opt/noticeplace/bin/notify-phone-mesh
-Restart=on-failure
-RestartSec=3
-MemoryHigh=256M
-MemoryMax=512M
-MemorySwapMax=0
-CPUQuota=100%
-TasksMax=128
-UMask=0077
-[Install]
-WantedBy=multi-user.target
-''')
     config=Path('/etc/noticeplace-voice-route.conf')
     if config.exists():raise RuntimeError('existing speech route requires reconciliation')
     config.write_text('''pid /run/noticeplace-voice-route/nginx.pid;
@@ -124,11 +99,11 @@ WantedBy=multi-user.target
 '''.replace('127.0.0.1:8092','127.0.0.1:'+str(admin_port))
     content=content.replace(marker,admin_location+marker)
     edge.write_text(content)
-    subprocess.run(['systemd-analyze','verify',str(phone),str(route)],check=True,timeout=20)
+    subprocess.run(['systemd-analyze','verify',str(route)],check=True,timeout=20)
     subprocess.run(['systemctl','daemon-reload'],check=True,timeout=20)
-    subprocess.run(['systemctl','enable','--now',phone.name,route.name,'notification-center-admin.service'],check=True,timeout=30)
+    subprocess.run(['systemctl','enable','--now',route.name,'notification-center-admin.service'],check=True,timeout=30)
     subprocess.run(['systemctl','restart','noticeplace-mesh-edge.service'],check=True,timeout=20)
-    print('Installed private phone, speech route and operator replica:',args.host)
+    print('Installed speech route and operator replica:',args.host)
 
 
 if __name__=='__main__':main()
