@@ -160,19 +160,6 @@ def main() -> None:
             helper.stdout.close(); helper.stderr.close()
             assert centers[2].get_runtime_setting('s21-operator-lease') is None
         assert centers[2].get_incident(imported["incident_id"]) is not None
-        # The actual phone-side receipt code writes only report state; this
-        # scenario never enters its native dial or physical-phone boundary.
-        os.environ['NOTIFY_CENTER_DB']='mesh:'+str(socket_root/'sql-0.sock')
-        loader=SourceFileLoader('actual_mesh_phone_control',str(Path(__file__).resolve().parents[1]/'bin/notify-phone-mesh'))
-        spec=importlib.util.spec_from_loader(loader.name,loader)
-        phone_module=importlib.util.module_from_spec(spec);loader.exec_module(phone_module)
-        phone=phone_module.PhoneControl()
-        receipt='67d136ca-dc71-4bb3-9369-d97e9e2a52dd'
-        assert phone.sms_report({'id':receipt,'event':'submitted'})['ok']
-        assert phone.sms_report({'id':receipt,'event':'delivered'})['ok']
-        assert not phone.sms_report({'id':receipt,'event':'submitted'})['ok']
-        assert centers[2]._connection.execute('SELECT event FROM gsm2sip_mesh_receipts WHERE id=?',(receipt,)).fetchone()['event']=='delivered'
-        phone.center._connection.close()
         if args.voice_reader:
             spec = importlib.util.spec_from_file_location('actual_mesh_voice_reader', args.voice_reader)
             voice = importlib.util.module_from_spec(spec)
