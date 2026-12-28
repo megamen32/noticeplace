@@ -515,6 +515,48 @@ class ProgressReceiptContractFixture(unittest.TestCase):
         self.assertEqual(first["event_id"], repeated["event_id"])
         self.assertEqual(before, self.counts())
 
+    def test_bound_receipt_survives_retention_apply_and_reopen(self):
+        from notification_center.retention import RetentionWorker
+
+        status, first = self.request()
+        self.assertEqual(200, status, first)
+        self.reattach()
+        connection = self.center._connection
+        with connection:
+            connection.execute("UPDATE incidents SET state='resolved',updated_at=0,resolved_at=0 WHERE id=?", (self.incident_id,))
+            connection.execute("UPDATE audit_events SET created_at=0 WHERE incident_id=?", (self.incident_id,))
+            connection.execute("UPDATE deliveries SET status='cancelled' WHERE incident_id=?", (self.incident_id,))
+            connection.execute("UPDATE human_requests SET state='cancelled',task_control_state='clear' WHERE incident_id=?", (self.incident_id,))
+
+        def evidence():
+            db = self.center._connection
+            event = db.execute(
+                "SELECT event_id, progress_receipt_version, payload_json, payload_sha256 "
+                "FROM events WHERE idempotency_key=?", ("fixture-progress-http",),
+            ).fetchone()
+            receipt = db.execute(
+                f"SELECT * FROM {TABLE} WHERE idempotency_key=?", ("fixture-progress-http",),
+            ).fetchone()
+            return tuple(event), tuple(receipt)
+
+        before = self.counts()
+        original = evidence()
+        self.assertEqual("v1", original[0][1])
+        result = RetentionWorker(connection, retention_days=7).run_batch(now=10 * 86400, dry_run=False)
+        self.assertGreater(result.deleted, 0)
+        self.assertEqual((before[0], before[1] - result.deleted, before[2], before[3]), self.counts())
+        self.reopen()
+        self.assertNotIn("observe", self.center._health_plan_candidates(self.incident_id))
+        self.assertEqual(original, evidence())
+        after_retention = self.counts()
+        status, repeated = self.request()
+        self.assertEqual(200, status, repeated)
+        self.assertTrue(repeated["idempotent"])
+        self.assertEqual(first["event_id"], repeated["event_id"])
+        self.assertEqual(first["payload"], repeated["payload"])
+        self.assertEqual(after_retention, self.counts())
+        self.assertEqual(original, evidence())
+
     def test_missing_or_corrupt_bound_payload_hash_never_replays(self):
         self.assertEqual(200, self.request()[0])
         before = self.counts()
