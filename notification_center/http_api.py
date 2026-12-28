@@ -2961,12 +2961,6 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
     health_workflow = HealthWorkflow(center, os.environ.get("TELEGRAM_CALLBACK_SECRET", "").strip() or None)
     progress_receipt_version = os.environ.get("NOTIFY_PROGRESS_RECEIPTS_VERSION", "")
 
-    from .phone_mesh_api import LINE_PATH, SMS_PATH, dispatch as phone_mesh_dispatch, configured_bridge
-    bridge_tokens = {} if passive or observer or producer_only else configured_bridge(
-        os.environ.get("NOTIFY_PHONE_MESH_TOKEN_FILE", ""),
-        os.environ.get("NOTIFY_PHONE_MESH_HOST", ""),
-        {health_token, configured_mcp_token, *center._tokens},
-    )
     downloads = BoundedSemaphore(source_slots)
 
     class ApiHandler(BaseHTTPRequestHandler):
@@ -3266,12 +3260,6 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                     return
                 token = _bearer(self)
                 body = _json_body(self)
-                if self.path in {LINE_PATH, SMS_PATH}:
-                    if not bridge_tokens:
-                        self._reply(HTTPStatus.NOT_FOUND, {"error": "not found"})
-                        return
-                    self._reply(HTTPStatus.OK, phone_mesh_dispatch(center, self.path, body, token, bridge_tokens))
-                    return
                 if self.path == "/v1/events":
                     key = self.headers.get("Idempotency-Key") or ""
                     if body.get("action") == "resolve":
@@ -3898,14 +3886,6 @@ def android_phone_from_environment() -> AndroidPhoneAdapter | GptAdminPhoneAdapt
     """Build either the direct ADB adapter or the narrow fixed GPTAdmin call path."""
     agentcall_socket = os.environ.get("AGENTCALL_PHONE_SOCKET", "").strip()
     if agentcall_socket:
-        if os.environ.get("NOTICEPLACE_PHONE_PEERS_JSON"):
-            from .mesh_phone import PhoneMeshRequester
-            requester = PhoneMeshRequester(
-                json.loads(os.environ["NOTICEPLACE_PHONE_PEERS_JSON"]),
-                os.environ["NOTICEPLACE_MESH_CORE_SOCKET"], os.environ["NOTICEPLACE_MESH_HOST_ID"],
-                os.environ["NOTICEPLACE_MESH_CA"], os.environ["NOTICEPLACE_MESH_CERT"], os.environ["NOTICEPLACE_MESH_KEY"],
-            )
-            return AgentCallPhoneAdapter(agentcall_socket, float(os.environ.get("AGENTCALL_PHONE_TIMEOUT_SECONDS", "30")), requester=requester)
         return AgentCallPhoneAdapter(agentcall_socket, float(os.environ.get("AGENTCALL_PHONE_TIMEOUT_SECONDS", "30")))
     gptadmin_url = os.environ.get("GPTADMIN_ANDROID_PHONE_CALL_URL", "").strip()
     gptadmin_token = os.environ.get("GPTADMIN_ANDROID_PHONE_CALL_TOKEN", "").strip()
