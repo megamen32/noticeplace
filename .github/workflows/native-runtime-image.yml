@@ -5,7 +5,6 @@ on:
       - '.github/workflows/native-runtime-image.yml'
       - 'bin/noticeplace-runtime'
       - 'bin/notify-center'
-      - 'bin/notify-phone-mesh'
       - 'deploy/container/*runtime*'
       - 'notification_center/**'
       - 'mcp/**'
@@ -15,8 +14,6 @@ on:
       - 'tests/test_index_migration_idempotency.py'
       - 'tests/test_progress_receipt_schema.py'
       - 'tests/test_progress_receipt_contract_fixture.py'
-      - 'tests/test_phone_bridge_http.py'
-      - 'tests/test_phone_bridge_review.py'
       - 'tests/test_incident_call_chain.py'
       - 'tests/test_telegram_relay_refusal.py'
       - 'tests/test_versioned_incident_call_chain.py'
@@ -55,9 +52,6 @@ jobs:
           python3 -B -m unittest discover -s tests -p test_progress_receipt_schema.py
           python3 -B -m unittest discover -s tests -p test_progress_receipt_contract_fixture.py
           python3 -B -m unittest discover -s tests -p test_combined_readiness.py
-          python3 -B -m unittest discover -s tests -p test_phone_bridge_http.py
-          python3 -B -m unittest discover -s tests -p test_phone_bridge_review.py
-          python3 -B -m unittest discover -s tests -p test_mesh_phone.py
       - name: Build reviewed source offer and pinned runtime image
         env:
           CANDIDATE: ${{ github.event.pull_request.head.sha }}

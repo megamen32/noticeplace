@@ -351,11 +351,8 @@ class NotificationCenter:
             from .incident_lifecycle import initialize
             initialize_voice_recipients(self)
             initialize(self)
-            from .phone_mesh_api import initialize as initialize_phone_mesh
-            with self._lock, self._connection:
-                initialize_phone_mesh(self._connection)
-                if progress_receipts.install_if_missing(self._connection):
-                    progress_receipts.install_marker_if_missing(self._connection)
+            if progress_receipts.install_if_missing(self._connection):
+                progress_receipts.install_marker_if_missing(self._connection)
         from .task_decisions import TaskDecisionStore
         self.task_decisions = TaskDecisionStore(self)
 
