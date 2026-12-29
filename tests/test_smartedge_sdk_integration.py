@@ -12,6 +12,7 @@ import threading
 import urllib.request
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
+import pytest
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'python'))
@@ -20,6 +21,8 @@ from notify_center_client import NotificationCenterClient, SourceVerifier
 from notification_center.core import NotificationCenter
 
 INFRA=Path(os.environ.get('SMARTEDGE_SOURCE_DIR','/home/roomhacker/ServersAdministartion/ops/router-health-lite'))
+if not (INFRA/'router-haproxy-source-verifier').is_file():
+    pytest.skip('requires external router-health-lite source verifier program', allow_module_level=True)
 loader=importlib.machinery.SourceFileLoader('smartedge_test',str(INFRA/'router-haproxy-source-verifier'))
 spec=importlib.util.spec_from_loader(loader.name,loader)
 edge=importlib.util.module_from_spec(spec);loader.exec_module(edge)

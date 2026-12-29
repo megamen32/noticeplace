@@ -27,7 +27,7 @@ def herder_launch_contract(body):
                 facts.append(value)
     policy = body.get('incident_session_policy')
     return (body.get('purpose') == 'noticeplace.health-analysis'
-            and body.get('harness') == 'opencode' and body.get('model') == HERDER_MODEL
+            and body.get('harness') == 'opencode' and 'model' not in body
             and all(isinstance(body.get(k), str) and body[k].strip() and len(body[k]) <= limit
                     and not any(ord(c) < 32 or ord(c) == 127 for c in body[k])
                     for k, limit in (('project', 4096), ('cwd', 4096), ('operation_id', 512)))
@@ -293,7 +293,7 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
         launches = [body for path, body in calls if path == '/api/automation/project-launch']
         if diagnostic not in ('pre_request', 'missing_callback'):
             assert len(launches) == 1
-            assert launches[0].get('model') == HERDER_MODEL
+            assert 'model' not in launches[0]
             assert herder_launch_contract(launches[0])
             facts = json.loads(launches[0]['message'].splitlines()[-1])
             assert facts['id'] == created['incident_id']

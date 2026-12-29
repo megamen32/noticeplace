@@ -33,6 +33,7 @@ class LifecycleTests(unittest.TestCase):
             connection = self.center._connection
             connection.execute('UPDATE events SET created_at=0,payload_json=? WHERE idempotency_key=?',
                 (json.dumps({**event,'correlation_id':'older-by-clock','observed_at':300}), 'history-repeat:'+str(index)))
+            connection.commit()
         self.center._connection.execute('DELETE FROM incident_lifecycle')
         self.center._connection.commit()
         connection = self.center._connection
