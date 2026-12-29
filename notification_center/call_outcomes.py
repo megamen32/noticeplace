@@ -120,6 +120,30 @@ def reason(row):
     return 'результат звонка неизвестен'
 
 
+MISSED_SPOKEN, MISSED_WINDOW = 3, 1800
+MISSED_REST = 'Сбой массовый: о других недозвонах полчаса не пишу, сами инциденты приходят как обычно.'
+
+
+def missed_words(text, told_before):
+    """A mass failure must not bring one 'could not call' message per incident."""
+    if told_before >= MISSED_SPOKEN:
+        return None
+    return text + ('\n' + MISSED_REST if told_before == MISSED_SPOKEN - 1 else '')
+
+
+def _tell_missed(center, incident_id, text):
+    now = time.time()
+    for channel in MISSED_CHANNELS:
+        told = center._connection.execute('''SELECT count(DISTINCT incident_id) FROM deliveries WHERE channel=?
+            AND created_at>? AND incident_id<>? AND delivery_key LIKE '%:calls-missed' ''',
+            (channel, now - MISSED_WINDOW, incident_id)).fetchone()[0]
+        words = missed_words(text, told)
+        if words is None:
+            center._audit(incident_id, 'calls_missed_not_told', 'policy', {'told_before': told})
+        else:
+            center._schedule_delivery(incident_id, channel, 'calls-missed', now, {'calls_missed': words})
+
+
 def schedule_missed(center, incident_id):
     rows = center._connection.execute('SELECT * FROM deliveries WHERE incident_id=? AND delivery_key LIKE ?',
                                       (incident_id, '%:voice-chain:%')).fetchall()
@@ -129,9 +153,7 @@ def schedule_missed(center, incident_id):
     reasons = [f'{name}: {reason(attempts[channel])}' for name, channel in
                zip(('Matrix', 'Telegram', 'Телефон'), ORDER)]
     title = center.get_incident(incident_id)['title'][:160]
-    target = {'calls_missed': f'Не дозвонился: {title}\n' + '\n'.join(reasons)}
-    for channel in MISSED_CHANNELS:
-        center._schedule_delivery(incident_id, channel, 'calls-missed', time.time(), target)
+    _tell_missed(center, incident_id, f'Не дозвонился: {title}\n' + '\n'.join(reasons))
 
 
 def schedule_refused(center, row, receipt):
@@ -144,9 +166,7 @@ def schedule_refused(center, row, receipt):
             or center.incident_is_matrix_only(incident_id)):
         return
     title = center.get_incident(incident_id)['title'][:160]
-    target = {'calls_missed': f"Не дозвонился: {title}\nТелефон: {refusal_reason(receipt.get('error'))}"}
-    for channel in MISSED_CHANNELS:
-        center._schedule_delivery(incident_id, channel, 'calls-missed', time.time(), target)
+    _tell_missed(center, incident_id, f"Не дозвонился: {title}\nТелефон: {refusal_reason(receipt.get('error'))}")
 
 
 # Additional *.message adapters can subscribe to the same durable event.

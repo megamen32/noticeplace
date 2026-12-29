@@ -60,7 +60,8 @@ def test_bounds():
     assert transition('healthy', 0, 0) == 'closed'
 
 
-def test_capacity(loop):
+def test_capacity(loop, monkeypatch):
+    monkeypatch.setattr('notification_center.repair_batch.MASS', 99)  # one by one
     center = loop.center
     pulled = worker(center)
     for n in range(3):

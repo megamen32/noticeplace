@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from notification_center.call_outcomes import MISSED_REST
 from notification_center.agentcall_phone import AgentCallPhoneAdapter
 from notification_center.core import NotificationCenter
 from notification_center.http_api import DeliveryWorker, android_phone_from_environment
@@ -204,6 +205,16 @@ class AgentCallPhoneAdapterTests(unittest.TestCase):
                 self.assertEqual("failed", row["status"])
                 self.assertEqual("not_admitted", json.loads(row["result_json"])["status"])
                 self.assertEqual(["Не дозвонился: Заявка\nТелефон: звонки выключены"], missed)
+
+    def test_a_mass_failure_does_not_bring_a_message_per_incident(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            center = NotificationCenter(Path(directory) / "notify.sqlite3",
+                                        {"test": {"project": "test", "max_severity": "emergency"}}, default_quiet_hours=[])
+            told = [self.refused(center, {"ok": False, "admitted": False, "error": "call limit reached"}, f"site-{n}")[1]
+                    for n in range(5)]
+            self.assertEqual([1, 1, 1, 0, 0], [len(missed) for missed in told])
+            self.assertNotIn(MISSED_REST, told[1][0])
+            self.assertTrue(told[2][0].endswith(MISSED_REST))
 
     def test_a_refusal_with_an_unknown_outcome_stays_doubtful(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

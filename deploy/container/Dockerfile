@@ -21,7 +21,7 @@ COPY notification_center/__init__.py notification_center/admin.py notification_c
      notification_center/incident_card.py notification_center/incident_classifier.py notification_center/incident_lifecycle.py \
      notification_center/call_outcomes.py notification_center/fenced_call_client.py notification_center/open_incidents.py \
      notification_center/progress_receipts.py notification_center/reconciliation_policy.py notification_center/repair_loop.py \
-     notification_center/incident_model_policy.py notification_center/repair_pull.py notification_center/repair_pull_http.py notification_center/repair_pull_store.py notification_center/incident_session_policy.py \
+     notification_center/incident_model_policy.py notification_center/repair_batch.py notification_center/repair_pull.py notification_center/repair_pull_http.py notification_center/repair_pull_store.py notification_center/incident_session_policy.py \
      notification_center/incident_skills.py notification_center/instructions.py notification_center/landing.py \
      notification_center/maintenance_clock.py notification_center/maintenance_expiry.py notification_center/mesh_core.py notification_center/phone_line.py \
      notification_center/mesh_store.py notification_center/notification_mute_policy.py notification_center/operator_consumer_policy.py \
