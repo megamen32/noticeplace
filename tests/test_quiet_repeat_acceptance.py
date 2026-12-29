@@ -213,5 +213,3 @@ def test_1000_concurrent_intakes_one_attempt_across_api_restart(sandbox):
     proof.update(http_requests=1000, concurrent_clients=8, unique_idempotency_keys=1000,
                  api_process_restarted=True, durable_claim_preserved=True)
     print('QUIET_REPEAT_PROOF=' + json.dumps(proof, sort_keys=True))
-
-
