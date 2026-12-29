@@ -52,11 +52,13 @@ class MaintenanceClock:
     def _steps(self, center) -> None:
         from .audit_retention import delete_batch
         from .history_compaction import compact_event_details
-        from .incident_lifecycle import expire_verification_requests
+        from .incident_lifecycle import expire_verification_requests, maintain_silent_sources
         from .maintenance_expiry import maintain_expiry
         from .retention import RetentionWorker, close_silent_incidents
         db = center._connection
         expire_verification_requests(center, limit=20)
+        with center._lock:
+            maintain_silent_sources(center, limit=100)
         with center._lock:
             close_silent_incidents(db, batch_size=100)
         with center._lock:

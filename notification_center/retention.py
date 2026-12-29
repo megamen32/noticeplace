@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import time
 from typing import Any
-from .open_incidents import DAY, incident_end, is_one_time_notice
+from .open_incidents import incident_end, is_one_time_notice
 from .reconciliation_policy import RECONCILIATION_TTL_SECONDS
 
 DEFAULT_RETENTION_DAYS = 7
@@ -230,20 +230,25 @@ def close_silent_incidents(connection: Any, *, now: float | None = None, batch_s
                                "ON CONFLICT(key) DO UPDATE SET value='',updated_at=excluded.updated_at", (moment,))
         return 0
     ended = []
-    settings: dict[str, tuple[int, int]] = {}
+    tables = {row[0] for row in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('human_requests','question_phone_calls')")}
+    protected = [
+        "EXISTS (SELECT 1 FROM incident_lifecycle l WHERE l.incident_id=i.id)",
+        "EXISTS (SELECT 1 FROM deliveries d WHERE d.incident_id=i.id AND d.channel LIKE 'gptadmin.agent:%' "
+        "AND d.status IN ('queued','claimed','sending','reconciliation_pending'))",
+    ]
+    if 'human_requests' in tables:
+        protected.append("EXISTS (SELECT 1 FROM human_requests h WHERE h.incident_id=i.id "
+                         "AND lower(COALESCE(h.state,'')) IN ('pending','sending','unknown','uncertain','open'))")
+    if 'question_phone_calls' in tables:
+        protected.append("EXISTS (SELECT 1 FROM question_phone_calls c WHERE c.incident_id=i.id "
+                         "AND lower(COALESCE(c.state,'')) NOT IN ('sent','failed','cancelled','resolved'))")
+    protected_sql = ' OR '.join(protected)
     for row in rows:
-        project = str(row['project'])
-        if project not in settings:
-            settings[project] = (
-                _project_setting(connection, 'incident_silence_days', project, 7, 3650),
-                _project_setting(connection, 'notice_lifetime_hours', project, 24, 87600),
-            )
-        incident_days, notice_hours = settings[project]
-        silence, notice = incident_days * DAY, notice_hours * 3600
         row = dict(row)
         if is_one_time_notice(row['event_type'], row['severity']):
             row['kind'] = 'notice'
-        if incident_end(row, now=moment, incident_silence=silence, notice_lifetime=notice) == 'затихло':
+        if incident_end(row, now=moment) == 'затихло':
             ended.append(row)
     closed = 0
     with connection:
@@ -254,8 +259,8 @@ def close_silent_incidents(connection: Any, *, now: float | None = None, batch_s
                 "UPDATE incidents AS i SET state='closed_silent',resolved_at=?,updated_at=? WHERE i.id=? "
                 "AND i.state IN ('open','acknowledged','snoozed') "
                 "AND i.updated_at IS ? AND i.last_signal_at IS ? "
-                f"AND NOT {_AGENT_ACTIVE}",
-                (moment, moment, row['id'], row['updated_at'], row['last_signal_at'], job_floor))
+                f"AND NOT ({protected_sql})",
+                    (moment, moment, row['id'], row['updated_at'], row['last_signal_at']))
             if result.rowcount == 1:
                 closed += 1
                 connection.execute(

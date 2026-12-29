@@ -23,9 +23,9 @@ from notification_center.retention import close_silent_incidents
 
 def test_silence_closes_old_incident_but_never_emergency_or_running_agent():
     old = {"state": "open", "severity": "critical", "updated_at": 10, "kind": "incident"}
-    assert incident_end(old, now=10 + 8 * 86400) == "затихло"
-    assert incident_end({**old, "severity": "emergency"}, now=10 + 8 * 86400) is None
-    assert incident_end({**old, "agent_running": True}, now=10 + 8 * 86400) is None
+    assert incident_end(old, now=10 + 14 * 86400) == "затихло"
+    assert incident_end({**old, "severity": "emergency"}, now=10 + 14 * 86400) == "затихло"
+    assert incident_end({**old, "agent_running": True}, now=10 + 14 * 86400) is None
 
 
 def test_one_time_notice_expires_and_healthy_closes_immediately():
@@ -63,12 +63,12 @@ def test_closure_is_bounded_and_does_not_touch_delivery_rows():
                    ((str(i), "incident", "emergency" if i < 10 else "critical", "open", 1, 1, "demo")
                     for i in range(30000)))
     db.execute("INSERT INTO incident_lifecycle VALUES ('10','running','session-10')")
-    assert close_silent_incidents(db, now=1 + 8 * 86400, batch_size=100) <= 100
-    assert db.execute("SELECT count(*) FROM incidents WHERE state='closed_silent'").fetchone()[0] == 97
+    assert close_silent_incidents(db, now=1 + 15 * 86400, batch_size=100) <= 100
+    assert db.execute("SELECT count(*) FROM incidents WHERE state='closed_silent'").fetchone()[0] == 99
     assert db.execute("SELECT count(*) FROM deliveries").fetchone()[0] == 1
     for _ in range(299):
-        close_silent_incidents(db, now=1 + 8 * 86400, batch_size=100)
-    assert db.execute("SELECT count(*) FROM incidents WHERE state='open'").fetchone()[0] == 11
+        close_silent_incidents(db, now=1 + 15 * 86400, batch_size=100)
+    assert db.execute("SELECT count(*) FROM incidents WHERE state='open'").fetchone()[0] == 1
 
 
 def test_one_time_notice_matches_whole_name_parts_and_never_critical():
@@ -133,7 +133,7 @@ def test_dashboard_folds_long_quiet_critical_with_plain_note():
     assert 'Диск полон' in folded and 'давно не повторялось' in folded
 
 
-def test_critical_one_time_name_is_not_closed_after_a_day():
+def test_critical_one_time_name_uses_critical_age_not_notice_age():
     db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
     db.executescript("""
@@ -145,5 +145,5 @@ def test_critical_one_time_name_is_not_closed_after_a_day():
       INSERT INTO incidents VALUES ('u','incident','notice','open',1,1,'demo',NULL,'urban.traffic',NULL);
       INSERT INTO incidents VALUES ('n','incident','notice','open',1,1,'demo',NULL,'user.ban',NULL);
     """)
-    assert close_silent_incidents(db, now=1 + 2 * 86400) == 1
-    assert [r[0] for r in db.execute("SELECT id FROM incidents WHERE state='closed_silent'")] == ['n']
+    assert close_silent_incidents(db, now=1 + 2 * 86400) == 2
+    assert [r[0] for r in db.execute("SELECT id FROM incidents WHERE state='closed_silent' ORDER BY id")] == ['n', 'u']

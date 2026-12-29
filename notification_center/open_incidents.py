@@ -9,6 +9,15 @@ from typing import Any, Mapping, Sequence
 DAY = 86400.0
 DEFAULT_INCIDENT_SILENCE = 7 * DAY
 DEFAULT_NOTICE_LIFETIME = DAY
+SEVERITY_SILENCE_SECONDS = {
+    "debug": DAY, "info": DAY, "notice": DAY,
+    "important": 3 * DAY, "critical": 14 * DAY, "emergency": 14 * DAY,
+}
+
+
+def incident_silence_seconds(severity: Any) -> float:
+    """Return the age after which an unowned incident may close silently."""
+    return SEVERITY_SILENCE_SECONDS.get(str(severity or "").lower(), DAY)
 
 
 def incident_end(incident: Mapping[str, Any], *, now: float,
@@ -19,12 +28,10 @@ def incident_end(incident: Mapping[str, Any], *, now: float,
         return None
     if str(incident.get("source_health") or "").lower() == "healthy":
         return "resolved"
-    if incident.get("agent_running") or str(incident.get("severity") or "").lower() == "emergency":
+    if incident.get("agent_running"):
         return None
     last_signal = _last_signal(incident) or float(now)
-    one_time = (str(incident.get("kind") or "").lower() != "incident"
-                and str(incident.get("severity") or "").lower() not in URGENT)
-    lifetime = float(notice_lifetime if one_time else incident_silence)
+    lifetime = incident_silence_seconds(incident.get("severity"))
     return "затихло" if float(now) - last_signal >= lifetime else None
 
 

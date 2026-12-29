@@ -24,6 +24,7 @@ PROBLEM_TYPE_ALIASES = {
 # JSON-escaped bytes; leave ample room for columns and the response envelope.
 MIGRATION_PAGE_BYTES = 1024 * 1024
 VERIFICATION_TTL_SECONDS = 300
+SILENT_SOURCE_AFTER_SECONDS = 6 * 3600
 MEASUREMENT_CLOCK_SKEW_SECONDS = 5
 MAX_TIMESTAMP_SECONDS = 253402300799  # End of year 9999; safely convertible to float.
 
@@ -208,6 +209,65 @@ def expire_verification_requests(center, *, now=None, limit=20):
                 center._audit(row['incident_id'],'health.verification_expired','server-clock',
                               dict(request_id=old['request_id'],generation=old['generation']))
     return report
+
+
+def _silent_source_count(center, source_id, project, recipient, now):
+    return int(center._connection.execute("""SELECT count(*) FROM incident_lifecycle l
+      JOIN incidents i ON i.id=l.incident_id
+      WHERE i.project=? AND i.recipient=? AND i.state IN ('open','acknowledged','snoozed')
+        AND l.source_id=? AND l.verification_due IS NOT NULL
+        AND l.verification_due <= ? - ?
+        AND l.verification_state IN ('due','unknown','degraded','recovering')""",
+        (project, recipient, source_id, now, SILENT_SOURCE_AFTER_SECONDS)).fetchone()[0])
+
+
+def maintain_silent_sources(center, *, now=None, limit=100):
+    """Open one no-call incident per silent source and close recovered alerts."""
+    now = time.time() if now is None else float(now)
+    if not finite_timestamp(now) or not 1 <= limit <= 1000:
+        raise ValueError('bounded timestamp and limit required')
+    with center._lock, center._connection:
+        groups = center._connection.execute("""SELECT l.source_id,i.project,i.recipient,count(*) AS alarms
+          FROM incident_lifecycle l JOIN incidents i ON i.id=l.incident_id
+          WHERE i.state IN ('open','acknowledged','snoozed') AND l.source_id<>''
+            AND l.verification_due IS NOT NULL AND l.verification_due<=?-?
+            AND l.verification_state IN ('due','unknown','degraded','recovering')
+          GROUP BY l.source_id,i.project,i.recipient ORDER BY min(l.verification_due) LIMIT ?""",
+          (now, SILENT_SOURCE_AFTER_SECONDS, limit)).fetchall()
+        active = {(str(row['source_id']), str(row['project']), str(row['recipient'])): int(row['alarms']) for row in groups}
+        opened = 0
+        for (source_id, project, recipient), alarms in active.items():
+            dedup_key = f'source-check-silent:{source_id}'
+            current = center._connection.execute(
+                "SELECT id FROM incidents WHERE project=? AND recipient=? AND event_type='health.source_silent' "
+                "AND producer='noticeplace' AND dedup_key=? AND state NOT IN ('resolved','discarded','closed_silent')",
+                (project, recipient, dedup_key)).fetchone()
+            if current:
+                center._connection.execute('UPDATE incidents SET body=? WHERE id=?',
+                                           (f'Ожидают проверки: {alarms}', current['id']))
+                continue
+            incident_id = 'inc_' + uuid.uuid4().hex
+            title = f'Источник {source_id} перестал отвечать на проверки'
+            center._connection.execute("""INSERT INTO incidents
+              (id,project,recipient,kind,severity,title,body,operator_note,dedup_key,collapse_key,
+               state,occurrences,created_at,updated_at,last_signal_at,event_type,producer)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+              (incident_id, project, recipient, 'notice', 'notice', title,
+               f'Ожидают проверки: {alarms}', None, dedup_key, None, 'open', 1,
+               now, now, now, 'health.source_silent', 'noticeplace'))
+            center._audit(incident_id, 'incident_created', 'source-monitor',
+                          {'source_id': source_id, 'alarms': alarms})
+            opened += 1
+        alerts = center._connection.execute("""SELECT id,project,recipient,dedup_key FROM incidents
+          WHERE event_type='health.source_silent' AND producer='noticeplace'
+            AND state IN ('open','acknowledged','snoozed') LIMIT ?""", (limit,)).fetchall()
+        closed = 0
+        for alert in alerts:
+            source_id = str(alert['dedup_key']).removeprefix('source-check-silent:')
+            if not _silent_source_count(center, source_id, alert['project'], alert['recipient'], now):
+                center._transition(str(alert['id']), 'resolved', 'source-monitor')
+                closed += 1
+    return {'opened': opened, 'closed': closed, 'sources': len(active)}
 
 
 def _migration_rows(center, columns, source, cursor, size, params=(), after=0):
@@ -852,4 +912,7 @@ def _accept_check(center, token, incident_id, key, body, row, encoded):
     center._connection.execute('INSERT INTO incident_check_receipts VALUES (?,?,?,?)',(key,row['request_id'],encoded,json.dumps(result,sort_keys=True)))
     if previous_receipt.get('result', {}).get('observed_state') != state:
         center._audit(incident_id,'health.source_check',principal(center,token),{**result,'evidence_refs':center._health_value(body.get('evidence_refs') or [])})
+    # A source answer must remove its own silence alarm without waiting for the
+    # next maintenance tick. The helper is bounded and reuses the same lock.
+    maintain_silent_sources(center, now=now, limit=100)
     return result
