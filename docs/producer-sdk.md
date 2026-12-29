@@ -11,7 +11,8 @@ when Notice Place requests verification. Run it periodically even when the
 queue drains. Set `QUEUE` to the queue directory, `CENTER` to the API origin,
 `SIGNAL_TOKEN` to the producer credential and `CHECK_TOKEN` to the verifier
 credential authorized for `depth` in project `queue`. Keep `.checks` persistent.
-Use the same `EPISODE` for one outage and change it for the next. The executor
+Set `EPISODE` to the Unix timestamp of the first failure and keep it for
+the whole outage so repeated reports have identical content. The executor
 reports work finished; only a fresh check can confirm recovery.
 
 For operators: set `NOTIFY_HERDER_ORIGIN` to Herder's exact HTTP(S) origin

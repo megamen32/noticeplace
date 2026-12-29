@@ -69,13 +69,14 @@ def loop(tmp_path, monkeypatch):
             case.doCleanups()
 
 
-def test_repair_same_session(loop):
+@pytest.mark.parametrize('states', [('degraded','healthy'), ('degraded',)*3])
+def test_repair_same_session(loop, states):
     case, calls, origin = loop
     center = case.center
     worker = DeliveryWorker(center, None, agent_jobs={'health-diagnosis': DirectHealthDiagnosisAdapter()})
     with center._connection:
         center._schedule_delivery(case.inc, 'gptadmin.agent:health-diagnosis', 'incident', time.time(), center._health_agent_delivery_target())
-    for n, state in enumerate(('degraded', 'healthy')):
+    for n, state in enumerate(states):
         delivery, = center.claim_due_deliveries(channel_group='agent')
         worker.deliver(delivery)
         receipt = json.loads(center._connection.execute('SELECT result_json FROM deliveries WHERE id=?', (delivery['id'],)).fetchone()[0])
@@ -88,10 +89,21 @@ def test_repair_same_session(loop):
         request = center.record_work_finished('agent', case.inc, f'finish:{n}', dict(attempt_id=str(n), session_id='session', harness='opencode'))
         assert center.get_incident(case.inc)['state'] == 'open'
         center.record_source_check('source', case.inc, f'check:{n}', dict(request_id=request['request_id'], generation=request['generation'], observed_state=state, evidence_refs=['connection refused']))
-    assert center.get_incident(case.inc)['state'] == 'resolved'
+    if states[-1] == 'healthy':
+        assert center.get_incident(case.inc)['state'] == 'resolved'
+    else:
+        from unittest.mock import Mock
+        assert center.get_incident(case.inc)['state'] == 'open'
+        sink = Mock(spec=['send'])
+        sink.send.return_value = {'message_id': 1, 'chat_id': 'fixture'}
+        notice, = center.claim_due_deliveries(channel_group='message')
+        DeliveryWorker(center, sink).deliver(notice)
+        sink.send.assert_called_once()
+        assert not center.claim_due_deliveries()
     assert sum(path.endswith('/project-launch') for path, _ in calls) == 1
-    resume, = [b for path, b in calls if path == '/api/sessions/opencode/session/resume']
-    assert 'connection refused' in resume['message']
+    resumes = [b for path, b in calls if path == '/api/sessions/opencode/session/resume']
+    assert len(resumes) == len(states)-1
+    assert all('connection refused' in b['message'] for b in resumes)
 
 
 def test_no_redirect_or_other_origin(loop):
@@ -149,3 +161,33 @@ def test_timeout_without_finish(loop):
         expire_verification_requests(center, now=time.time()+7201)
     assert center._connection.execute("SELECT count(*) FROM deliveries WHERE delivery_key LIKE '%:repair.limit'").fetchone()[0] == 1
     assert center.get_incident(case.inc)['state'] == 'open'
+
+
+def test_no_check_does_not_close_on_success(loop):
+    case, _, _ = loop
+    center = case.center
+    event = {k: v for k, v in case.event.items() if k in ('schema', 'project', 'kind', 'severity', 'title', 'recipient')}
+    incident = center.create_event('source', 'untyped', dict(event, dedup_key='untyped'))['incident_id']
+    with center._connection:
+        key = center._schedule_delivery(incident, 'gptadmin.agent:health-diagnosis', 'incident', time.time())
+    delivery, = center.claim_due_deliveries(delivery_id=key)
+    worker = DeliveryWorker(center, None, agent_jobs={'health-diagnosis': DirectHealthDiagnosisAdapter()})
+    worker.deliver(delivery)
+    center.complete_delivery(key, 'sent', reconciliation=True, result={'status': 'succeeded'})
+    current = center.get_incident(incident)
+    assert current['state'] == 'open' and 'нет проверки' in current['repair_note']
+
+
+def test_herder_options_appear_on_one_card(loop):
+    from notification_center.incident_card import render
+    case, _, _ = loop
+    center = case.center
+    with center._connection:
+        key = center._schedule_delivery(case.inc, 'gptadmin.agent:health-diagnosis', 'incident', time.time())
+        center._connection.execute("UPDATE deliveries SET status='sent',result_json=? WHERE id=?",
+            (json.dumps({'result': {'next_steps': ['Откатить изменение', 'Заменить очередь']}}), key))
+    for n in range(3):
+        case.check(case.finish(str(n)), 'degraded')
+    notice, = center.claim_due_deliveries(channel_group='message')
+    text, _ = render(center.delivery_payload(notice))
+    assert 'Откатить изменение' in text and 'Заменить очередь' in text
