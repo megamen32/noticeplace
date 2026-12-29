@@ -75,8 +75,33 @@ def bridge_error(error):
     return type(error).__name__
 
 
+PHONE_CHANNELS = (ORDER[-1], 'phone.call')
+# What the phone gate answers when it refuses before dialling.
+PHONE_REFUSALS = (
+    ('switched off', 'звонки выключены'),
+    ('not connected', 'телефон не на связи'),
+    ('another call', 'линия занята'),
+    ('already been called', 'об этом уже звонили'),
+    ('since the previous call', 'слишком много звонков подряд'),
+    ('call limit', 'слишком много звонков подряд'),
+)
+
+
+def refusal_receipt(channel, error):
+    """The receipt of a call that was refused before anything was dialled."""
+    return {'answered': False, 'ended': True, 'safe_to_fallback': True, 'status': 'not_admitted',
+            'channel': channel.rsplit('.', 1)[0], 'error': _safe_diagnostic_text(str(error)[:512]) or 'refused'}
+
+
+def refusal_reason(error):
+    text = str(error or '').lower()
+    return next((words for key, words in PHONE_REFUSALS if key in text), 'телефон отказался звонить')
+
+
 def reason(row):
     receipt = receipt_of(row)
+    if row['channel'] in PHONE_CHANNELS and receipt.get('status') == 'not_admitted':
+        return refusal_reason(receipt.get('error'))
     if receipt.get('status') == 'not_admitted':
         if 'active' in receipt.get('error',''):
             return 'линия занята'
@@ -105,6 +130,21 @@ def schedule_missed(center, incident_id):
                zip(('Matrix', 'Telegram', 'Телефон'), ORDER)]
     title = center.get_incident(incident_id)['title'][:160]
     target = {'calls_missed': f'Не дозвонился: {title}\n' + '\n'.join(reasons)}
+    for channel in MISSED_CHANNELS:
+        center._schedule_delivery(incident_id, channel, 'calls-missed', time.time(), target)
+
+
+def schedule_refused(center, row, receipt):
+    """A phone step outside a chain was refused: say so in a message of its own.
+
+    Runs inside the transaction that records the refusal, so neither exists
+    without the other."""
+    incident_id = str(row['incident_id'])
+    if (receipt.get('status') != 'not_admitted' or row['channel'] not in PHONE_CHANNELS
+            or center.incident_is_matrix_only(incident_id)):
+        return
+    title = center.get_incident(incident_id)['title'][:160]
+    target = {'calls_missed': f"Не дозвонился: {title}\nТелефон: {refusal_reason(receipt.get('error'))}"}
     for channel in MISSED_CHANNELS:
         center._schedule_delivery(incident_id, channel, 'calls-missed', time.time(), target)
 

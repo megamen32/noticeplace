@@ -4169,6 +4169,9 @@ class NotificationCenter:
                 advance(self, row, outcome, bounded_result, now)
             elif (outcome in {"failed", "retry"} and schedule_failure_neighbours
                   and str(row["state"]) in DELIVERABLE_STATES and not _is_session_notice(row)):
+                if outcome == "failed" and isinstance(result, Mapping):
+                    from .call_outcomes import schedule_refused
+                    schedule_refused(self, row, result)
                 self._schedule_failure_neighbours(row, now)
             if chain is None and outcome == "sent" and row["policy_step_id"] is not None and str(row["state"]) in DELIVERABLE_STATES:
                 try:

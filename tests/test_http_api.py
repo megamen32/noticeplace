@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+import time
 import unittest
 import os
 from unittest import mock
@@ -1028,6 +1029,11 @@ class HttpApiTests(unittest.TestCase):
                 Authorization="Bearer mcp-token",
             )
             local = STDIO_TOOLS["run_and_notify"]["handler"]({"command": "true", "cwd": self.tempdir.name, "log_mode": "none", "wait_seconds": 0, "hard_timeout": "1s"})
+            # The jobs outlive the call and write into the folder that tearDown removes.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and any(
+                    job.get("state") != "finished" for job in STDIO_TOOLS["list_jobs"]["handler"]({"limit": 2})["jobs"]):
+                time.sleep(0.02)
 
         self.assertEqual(200, status)
         self.assertTrue(response["result"]["structuredContent"]["ok"])
