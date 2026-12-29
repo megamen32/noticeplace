@@ -29,7 +29,7 @@ def call_chain_max_age_seconds(center):
         value = float(center.get_runtime_setting('call_chain_max_age_seconds',
                     os.getenv('CALL_CHAIN_MAX_AGE_SECONDS', '3600')))
         return value if math.isfinite(value) and value > 0 else 3600
-    except (TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError):
         return 3600
 
 
