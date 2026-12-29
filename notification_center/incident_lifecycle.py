@@ -581,7 +581,7 @@ def finish(center, token, incident_id, key, body):
             if not key_row:
                 center._connection.execute('INSERT INTO incident_finish_keys VALUES (?,?,?,?)',(key,incident_id,body['attempt_id'],encoded))
             return json.loads(previous['result_json'])
-        if center.get_incident(incident_id)['state'] in ('resolved', 'discarded'):
+        if center.get_incident(incident_id)['state'] in ('resolved', 'discarded', 'closed_silent'):
             previous_late = center._connection.execute(
                 'SELECT * FROM incident_late_finish_keys WHERE incident_id=? AND attempt_id=?',
                 (incident_id, body['attempt_id'])).fetchone()

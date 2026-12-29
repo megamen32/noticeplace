@@ -21,11 +21,9 @@ def incident_end(incident: Mapping[str, Any], *, now: float,
         return "resolved"
     if incident.get("agent_running") or str(incident.get("severity") or "").lower() == "emergency":
         return None
-    try:
-        last_signal = float(incident.get("updated_at") or incident.get("created_at") or now)
-    except (TypeError, ValueError):
-        last_signal = float(now)
-    one_time = str(incident.get("kind") or "").lower() != "incident"
+    last_signal = _last_signal(incident) or float(now)
+    one_time = (str(incident.get("kind") or "").lower() != "incident"
+                and str(incident.get("severity") or "").lower() not in URGENT)
     lifetime = float(notice_lifetime if one_time else incident_silence)
     return "затихло" if float(now) - last_signal >= lifetime else None
 
@@ -68,8 +66,9 @@ def broken_window_seconds(connection: Any) -> float:
 
 
 def _last_signal(row: Mapping[str, Any]) -> float:
+    """Time of the last producer signal; rows older than the column fall back."""
     try:
-        return float(row.get("updated_at") or row.get("created_at") or 0)
+        return float(row.get("last_signal_at") or row.get("updated_at") or row.get("created_at") or 0)
     except (TypeError, ValueError):
         return 0.0
 
@@ -95,7 +94,7 @@ def project_open_incidents(rows: Sequence[Mapping[str, Any]], *, now: float | No
         if count > 1:
             repeated.append({"title": str(items[0].get("title") or key)[:600], "count": count,
                              "first_at": min(float(item.get("created_at") or 0) for item in items),
-                             "last_at": max(float(item.get("updated_at") or 0) for item in items)})
+                             "last_at": max(_last_signal(item) for item in items)})
         else:
             others.append(items[0])
     others = quiet + [item for item in others if str(item.get('severity') or '').lower() not in URGENT]
@@ -103,53 +102,56 @@ def project_open_incidents(rows: Sequence[Mapping[str, Any]], *, now: float | No
             "folded_count": len(others), "folded": others[:PAGE]}
 
 
-_COLUMNS = "project,kind,title,severity,state,created_at,updated_at,resolved_at,occurrences,id"
+_COLUMNS = "project,kind,title,severity,state,created_at,updated_at,last_signal_at,resolved_at,occurrences,id"
 _OPEN = "state IN ('open','acknowledged','snoozed')"
+_SIGNAL = "COALESCE(last_signal_at,updated_at)"
+_WEEK = "kind='incident' AND state!='discarded' AND updated_at BETWEEN ? AND ?"
 
 
 def console_overview(center, *, now):
     weekly = os.getenv('NOTICEPLACE_WEEKLY_SUMMARY') == '1'
-    since = now - 7 * DAY
     with center._lock:
         db = center._read_connection
         window = broken_window_seconds(db)
         fresh = [dict(row) for row in db.execute(
             f"SELECT {_COLUMNS} FROM incidents WHERE {_OPEN} AND severity IN ('critical','emergency') "
-            "AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?", (now - window, PAGE)).fetchall()]
+            f"AND {_SIGNAL} >= ? ORDER BY {_SIGNAL} DESC LIMIT ?", (now - window, PAGE)).fetchall()]
         page = [dict(row) for row in db.execute(
             f"SELECT {_COLUMNS} FROM incidents WHERE {_OPEN} ORDER BY updated_at DESC LIMIT ?",
             (2 * PAGE,)).fetchall()]
         total = int(db.execute(f"SELECT count(*) FROM incidents WHERE {_OPEN}").fetchone()[0])
-        week_rows = [dict(row) for row in db.execute(
-            f"SELECT {_COLUMNS} FROM incidents WHERE NOT ({_OPEN}) AND updated_at >= ? "
-            "ORDER BY updated_at DESC LIMIT ?", (since, 5 * PAGE)).fetchall()] if weekly else []
+        week = week_aggregates(db, since=now - 7 * DAY, now=now) if weekly else None
         seen = set()
-        rows = [row for row in fresh + page + week_rows if not (row['id'] in seen or seen.add(row['id']))]
-        counts = {}
-        if weekly and rows:
-            marks = ','.join('?' for _ in rows)
-            counts = {r[0]: r[1] for r in db.execute(
-                f'SELECT incident_id,count(*) FROM events WHERE incident_id IN ({marks}) '
-                'AND created_at BETWEEN ? AND ? GROUP BY incident_id',
-                (*[row['id'] for row in rows], since, now)).fetchall()}
+        rows = [row for row in fresh + page if not (row['id'] in seen or seen.add(row['id']))]
     overview = project_open_incidents(rows, now=now, broken_window=window)
-    loaded_open = sum(1 for row in rows if row['state'] in OPEN_STATES)
-    overview['folded_count'] += max(0, total - loaded_open)
-    if weekly:
-        for row in rows:
-            row['week_count'] = counts.get(row['id'], 0)
-    return {'open_incident_overview': overview, 'owner_week': owner_week(rows, now=now)}
+    overview['folded_count'] += max(0, total - len(rows))
+    return {'open_incident_overview': overview, 'owner_week': owner_week(week) if week else None}
 
 
-def owner_week(rows, *, now):
-    if os.getenv('NOTICEPLACE_WEEKLY_SUMMARY') != '1':
-        return None
-    recent = [r for r in rows if r['kind'] == 'incident' and r['state'] != 'discarded'
-              and now - 7 * DAY <= r['updated_at'] <= now]
-    repeated = project_open_incidents([dict(r, state='open', occurrences=r.get('week_count', 1))
-                                       for r in recent if r.get('week_count', 1)])['repeated']
-    return {'repeated': repeated[:5],
-            'repair_minutes': [round((r['resolved_at'] - r['created_at']) / 60, 1)
-                               for r in recent if r['state'] == 'resolved' and r['resolved_at']
-                               and now - 7 * DAY <= r['resolved_at'] <= now],
-            'unrepaired': list(dict.fromkeys(r['title'] for r in recent if r['state'] != 'resolved'))}
+def week_aggregates(db, *, since, now):
+    """Whole-week figures by aggregate queries; only the title lists are bounded."""
+    window = (since, now)
+    repaired = db.execute(
+        f"SELECT count(*), avg(resolved_at-created_at) FROM incidents WHERE {_WEEK} AND state='resolved' "
+        "AND resolved_at BETWEEN ? AND ?", (*window, *window)).fetchone()
+    unrepaired = db.execute(
+        f"SELECT count(DISTINCT title) FROM incidents WHERE {_WEEK} AND state!='resolved'", window).fetchone()[0]
+    titles = [row[0] for row in db.execute(
+        f"SELECT title FROM incidents WHERE {_WEEK} AND state!='resolved' GROUP BY title "
+        "ORDER BY max(updated_at) DESC LIMIT ?", (*window, PAGE)).fetchall()]
+    causes = [dict(row) for row in db.execute(
+        f"SELECT i.title, min(i.created_at) AS created_at, max(i.updated_at) AS updated_at, count(*) AS occurrences "
+        "FROM incidents i JOIN events e ON e.incident_id=i.id WHERE i.kind='incident' AND i.state!='discarded' "
+        "AND i.updated_at BETWEEN ? AND ? "
+        "AND e.created_at BETWEEN ? AND ? GROUP BY i.title", (*window, *window)).fetchall()]
+    return {'resolved': (int(repaired[0]), repaired[1]), 'unrepaired': (int(unrepaired), titles), 'causes': causes}
+
+
+def owner_week(week):
+    """Pure projection of the weekly aggregates for the owner console."""
+    count, average = week['resolved']
+    unrepaired_count, titles = week['unrepaired']
+    repeated = project_open_incidents([dict(row, state='open') for row in week['causes']])['repeated']
+    return {'repeated': repeated[:5], 'resolved_count': count,
+            'average_repair_minutes': round(float(average) / 60, 1) if count and average is not None else None,
+            'unrepaired_count': unrepaired_count, 'unrepaired': titles}

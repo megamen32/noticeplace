@@ -52,21 +52,18 @@ def receipt_of(row):
 
 def resume_pending(center):
     # Only the latest reserved rung can spend this problem's budget.
+    # An older chain gets no next rung, but its attempt stays on query-only
+    # readback until a confirmed receipt or the day limit ends it.
     now = time.time()
     delay = delay_seconds(center)
     rows = center._connection.execute('''SELECT d.*, i.state FROM call_problem_budgets b
         JOIN deliveries d ON d.id=b.last_delivery_id JOIN incidents i ON i.id=d.incident_id
-        WHERE i.state='open' AND d.status='reconciliation_pending' AND d.updated_at<=?
+        WHERE i.state='open' AND d.status='reconciliation_pending' AND d.updated_at<=? AND d.updated_at>?
         AND d.delivery_key LIKE '%:voice-chain:%'
         AND NOT EXISTS (SELECT 1 FROM deliveries n WHERE n.delivery_key=d.incident_id||':telegram.message:calls-missed')
-        ''', (now-delay,)).fetchall()
+        ''', (now-delay, now-call_chain_max_age_seconds(center))).fetchall()
     from .incident_call_chain import advance
     for row in rows:
-        if not call_chain_is_fresh(float(row['updated_at']), now, call_chain_max_age_seconds(center)):
-            center.complete_delivery(str(row['id']), 'failed', 'Call chain exceeded its maximum age',
-                reconciliation=True, schedule_failure_neighbours=False,
-                result={**receipt_of(row), 'outcome': 'unconfirmed'})
-            continue
         advance(center, row, row['status'], receipt_of(row), now)
 
 

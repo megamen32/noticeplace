@@ -655,13 +655,13 @@ def _incident_overview(snapshot: dict[str, Any]) -> str:
         for r in overview.get('folded', []))
     weekly = ''
     if week := snapshot.get('owner_week'):
-        repairs = week['repair_minutes']
-        duration = f'В среднем на устранение уходило {sum(repairs)/len(repairs):.1f} мин.' if repairs else ''
+        average = week['average_repair_minutes']
+        duration = f'В среднем на устранение уходило {average:.1f} мин.' if average is not None else ''
         causes = ', '.join(f'{r["title"]} ({r["count"]})' for r in week['repeated']) or 'нет'
         outstanding = ', '.join(str(t) for t in week['unrepaired'][:10]) or 'нет'
         weekly = (f'<h2>За последние семь дней</h2><p>Частые причины: {html.escape(causes)}.</p>'
-                  f'<p>Устранено: {len(repairs)}. {duration}</p>'
-                  f'<p>Без подтверждения исправления ({len(week["unrepaired"])}): {html.escape(outstanding)}</p>')
+                  f'<p>Устранено: {week["resolved_count"]}. {duration}</p>'
+                  f'<p>Без подтверждения исправления ({week["unrepaired_count"]}): {html.escape(outstanding)}</p>')
     return f'<section class="card" id="incident-overview" style="overflow-wrap:anywhere"><h2>Сейчас сломано</h2><ul>{broken_rows}</ul><h2>Повторяется</h2><ul>{repeat_rows}</ul><details><summary>Остальное — {folded_count}</summary><ul>{folded_rows}</ul></details>{weekly}</section>'
 
 
