@@ -1,0 +1,20 @@
+{
+  "center": "https://alerts.example.org",
+  "project": "operations",
+  "group": "edge",
+  "state_dir": "./state",
+  "token_file": "./secrets/producer",
+  "verifier_file": "./secrets/verifier",
+  "telegram_token_file": "./secrets/bot",
+  "chat_id": "REPLACE_WITH_CHAT_ID",
+  "targets": {
+    "Sign-in": {"role":"signin", "url":"https://login.example.org/ready"},
+    "Coordinator": {"url":"https://jobs.example.org/", "redirect":"https://login.example.org/start"},
+    "Vault": {"url":"https://vault.example.org/health"},
+    "Messaging": {"url":"https://messages.example.org/health"},
+    "Orders": {"url":"https://orders.example.org/health"},
+    "API": {"url":"https://api.example.org/ready", "status":204},
+    "Worker A": {"node":"worker-a", "url":"https://cluster.example.org:6443", "token_file":"./secrets/node-reader", "ca_file":"./secrets/ca.crt"},
+    "Worker B": {"node":"worker-b", "url":"https://cluster.example.org:6443", "token_file":"./secrets/node-reader", "ca_file":"./secrets/ca.crt"}
+  }
+}
