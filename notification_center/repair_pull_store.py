@@ -282,7 +282,16 @@ def report(center, worker, job_id: str, body: Mapping[str, Any], now: float | No
         if parsed['outcome'] == 'off_watch':
             _validate_off_watch(center, row)
         repeated = lease['report_json'] is not None
-        if repeated and lease['report_json'] != stored:
+        prior = lease['report_json']
+        if repeated:
+            try:
+                prior_report = json.loads(prior)
+            except (TypeError, json.JSONDecodeError):
+                prior_report = None
+            if isinstance(prior_report, dict) and 'covers_all' not in prior_report:
+                prior_report['covers_all'] = False
+                prior = json.dumps(prior_report, sort_keys=True, ensure_ascii=False)
+        if repeated and prior != stored:
             raise LeaseLost('a different report was already recorded')
         if not repeated:
             _running(db, row, lease, now)
@@ -402,9 +411,16 @@ def _dismiss_repair_question(center, incident_id: str, job_id: str, now: float) 
         db.execute("UPDATE deliveries SET status='cancelled', last_error=?, updated_at=? WHERE id=?",
                    ('off watch selected', now, row['id']))
         return
-    if row['status'] == 'sending':
-        db.execute("UPDATE deliveries SET last_error=?, updated_at=? WHERE id=? AND status='sending'",
-                   ('off watch selected:' + job_id, now, row['id']))
+    if row['status'] in ('sending', 'reconciliation_pending'):
+        try:
+            target = json.loads(row['target_json'] or '{}')
+        except json.JSONDecodeError:
+            target = {}
+        if not isinstance(target, dict):
+            target = {}
+        target['repair_question_clear_job_id'] = job_id
+        db.execute("UPDATE deliveries SET target_json=?, updated_at=? WHERE id=? AND status=?",
+                   (json.dumps(target, sort_keys=True), now, row['id'], row['status']))
         return
     try:
         receipt = json.loads(row['result_json'] or '{}')

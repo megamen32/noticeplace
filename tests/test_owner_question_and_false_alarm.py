@@ -14,7 +14,8 @@ from notification_center.incident_lifecycle import expire_verification_requests
 from notification_center.telegram_interactions import TelegramInteractionPoller
 from test_repair_pull_http import SESSION, api, diagnosed, incident  # noqa: F401  (fixture)
 
-OPTIONS = [{'id': 'restore', 'title': 'Восстановить сервис'}, {'id': 'retire', 'title': 'Снять с наблюдения'}]
+OPTIONS = [{'id': 'restore', 'title': 'Восстановить сервис'},
+           {'id': 'retire', 'title': 'Снять с наблюдения', 'off_watch': True}]
 
 
 def questions(center, inc):
@@ -70,7 +71,7 @@ def test_off_watch_edits_the_separate_question_without_buttons(api):
         center._connection.execute(
             'UPDATE deliveries SET status="sent", result_json=? WHERE id=?',
             (json.dumps({'chat_id': '-1001', 'message_id': 18}), question['id']))
-    center.select_health_plan(inc, 'owner-choice', 'retire', 'telegram:42')
+    center.select_health_plan(inc, 'owner-choice', 'retire', 'telegram:42', trusted=True)
     repair = call('/v1/repair-jobs/claim', {'request_key': 'off-question'})[1]['job']
     status, report = call(f"/v1/repair-jobs/{repair['job_id']}/report", {
         'request_key': 'off-question', 'outcome': 'off_watch', 'summary': 'Снял с наблюдения',

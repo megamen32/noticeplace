@@ -3581,6 +3581,8 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                             raise AuthorizationError("executor credentials cannot schedule legacy remediation for a source-managed incident")
                     key = self.headers.get("Idempotency-Key") or ""
                     actor = str(body.get("actor") or "api")
+                    owner_token = bool(scope.get("owner_token") is True or scope.get("owner_authorized") is True
+                                       or scope.get("role") == "owner")
                     if action == "work-finished":
                         result = center.record_work_finished(token, incident_id, key, body)
                     elif action == "check-result":
@@ -3617,7 +3619,10 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                             except (ValidationError, IdempotencyConflict):
                                 result["auto_selected_plan"] = ""
                     elif action == "select":
-                        result = health_workflow.select_plan(incident_id, key, str(body.get("plan_id") or ""), actor)
+                        result = health_workflow.select_plan(
+                            incident_id, key, str(body.get("plan_id") or ""), actor,
+                            trusted_source="owner_token" if owner_token else None,
+                        )
                     elif action == "progress":
                         result = health_workflow.record_progress(
                             incident_id,

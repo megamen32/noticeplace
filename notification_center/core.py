@@ -4121,7 +4121,11 @@ class NotificationCenter:
             ).fetchone()
             if row is None:
                 raise ValidationError("delivery not found")
-            pending_question_clear = str(row["last_error"] or "").startswith("off watch selected:")
+            try:
+                delivery_target = json.loads(row["target_json"] or "{}")
+            except json.JSONDecodeError:
+                delivery_target = {}
+            pending_question_clear = delivery_target.get("repair_question_clear_job_id")
             if reconciliation and str(row["status"]) != RECONCILIATION_PENDING:
                 return
             from .incident_call_chain import metadata, receipt_projection, advance, fallback_evidence
@@ -4202,7 +4206,7 @@ class NotificationCenter:
                 else:
                     self._connection.execute("UPDATE deliveries SET status = ?, last_error = ?, result_json = COALESCE(?, result_json), updated_at = ? WHERE id = ?", (outcome, safe_error, result_json, now, delivery_id))
             if pending_question_clear and outcome == "sent" and isinstance(result, Mapping) and result.get("chat_id") and result.get("message_id"):
-                repair_job_id = str(row["last_error"])[len("off watch selected:"):]
+                repair_job_id = str(pending_question_clear)
                 self._schedule_delivery(
                     str(row["incident_id"]), "telegram.main", f"repair.question.clear:{repair_job_id}", now,
                     {"incident_card": {"chat_id": str(result["chat_id"]), "message_id": int(result["message_id"])},
@@ -5791,7 +5795,7 @@ class NotificationCenter:
         """Persist a bounded health update in the existing event and audit tables."""
         return self._record_health_event(incident_id, idempotency_key, event_type, payload, actor, useful=payload.get("useful_progress") if isinstance(payload, Mapping) else None)
 
-    def record_health_plan_selection(self, incident_id: str, plan_id: str, actor: str, idempotency_key: str, *, trusted: bool = False) -> dict[str, Any]:
+    def record_health_plan_selection(self, incident_id: str, plan_id: str, actor: str, idempotency_key: str, *, trusted: bool = False, trusted_source: str | None = None) -> dict[str, Any]:
         """Persist one choice and queue one bounded remediation request."""
         with self._lock:
             safe_plan = self._health_text(plan_id, 64)
@@ -5824,12 +5828,13 @@ class NotificationCenter:
                     )
                     if selection.rowcount != 1:
                         raise ValidationError("health plan selection requires an active incident")
+                    selection_source = trusted_source if trusted_source in {'telegram_button', 'owner_token'} else ('telegram_button' if trusted else None)
                     result = self._record_health_event(
                         incident_id,
                         idempotency_key,
                         HEALTH_UPDATE_EVENT_TYPES["plan_selection"],
                         {"plan_id": safe_plan, "actor": actor,
-                         "trusted_source": "telegram_button" if trusted else None,
+                          "trusted_source": selection_source,
                          "execution": plan_details["execution"]},
                         actor,
                         useful=True,
@@ -5882,9 +5887,9 @@ class NotificationCenter:
             result["remediation_delivery_id"] = remediation_delivery_id
             return result
 
-    def select_health_plan(self, incident_id: str, idempotency_key: str, plan_id: str, actor: str, *, trusted: bool = False) -> dict[str, Any]:
+    def select_health_plan(self, incident_id: str, idempotency_key: str, plan_id: str, actor: str, *, trusted: bool = False, trusted_source: str | None = None) -> dict[str, Any]:
         """Alias for canonical idempotency-key-first callers."""
-        return self.record_health_plan_selection(incident_id, plan_id, actor, idempotency_key, trusted=trusted)
+        return self.record_health_plan_selection(incident_id, plan_id, actor, idempotency_key, trusted=trusted, trusted_source=trusted_source)
 
     def record_health_progress(self, incident_id: str, *args: Any, receipt_token: str | None = None,
                                receipt_version: str = "") -> dict[str, Any]:
@@ -7114,10 +7119,10 @@ class NotificationCenter:
             payload['native_progress'] = json.loads(incident['native_projection_json'])
         owner_id = self.telegram_card_owner(str(incident['id']))
         with self._lock:
-            members = self._connection.execute('SELECT id,title,state,severity FROM incidents WHERE id=? OR telegram_card_owner_id=? ORDER BY created_at',
+            members = self._connection.execute('SELECT id,title,state,severity,operator_note FROM incidents WHERE id=? OR telegram_card_owner_id=? ORDER BY created_at',
                                                (owner_id, owner_id)).fetchall()
         payload['group_members'] = [{'id': m['id'], 'title': m['title'], 'state': m['state'],
-                                    'severity': m['severity'],
+                                     'severity': m['severity'], 'operator_note': m['operator_note'],
                                     'host_id': (self._health_original_event(m['id']) or {}).get('host_id'),
                                     'session': self.latest_agent_session(m['id'])} for m in members]
         payload['human_questions'] = [question for member in members

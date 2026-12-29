@@ -239,7 +239,10 @@ def render(payload: Mapping[str, Any], codec: Any = None) -> tuple[str, dict[str
         text += f'\n\nПохожих инцидентов: {len(members)}. Каждый проверяется отдельно.'
         for member in members[:8]:
             label = sanitize_bounded_text(member.get('host_id') or member.get('title'), 80)
-            member_status = ' — восстановлен' if member.get('state') == 'resolved' else (' — ✅ прочитано; проверяется' if member.get('state') == 'acknowledged' else ' — проверяется')
+            member_status = (' — снят с наблюдения' if str(member.get('operator_note') or '').startswith('Снято с наблюдения')
+                             else ' — восстановлен' if member.get('state') == 'resolved'
+                             else ' — ✅ прочитано; проверяется' if member.get('state') == 'acknowledged'
+                             else ' — проверяется')
             text += '\n• ' + label + member_status
             member_url = session_url(member.get('session'))
             text += '\n' + (member_url or 'https://notify.bezrabotnyi.com/admin/?history=' + urllib.parse.quote(str(member['id'])))

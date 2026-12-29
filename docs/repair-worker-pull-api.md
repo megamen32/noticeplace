@@ -2,7 +2,7 @@
 
 Notice Place keeps the queue of agent jobs (`gptadmin.agent:health-diagnosis`
 and `gptadmin.agent:health-remediation`). It never calls the worker. One
-outside worker (Agent Herder) pulls jobs with three calls. Every call is
+outside worker pulls jobs with three calls. Every call is
 `POST`, JSON in and out, `Authorization: Bearer <worker token>`.
 
 Token: `python3 -m notification_center.repair_pull_store --worker agent-herder --project <name> [--project ...]`
@@ -64,9 +64,10 @@ incident. First remove it from the source, then end the incident:
 `python3 -m notification_center.off_watch --incident <id> --actor owner:<where they said it>`. The card says that it was
 taken off watch; nothing claims a recovery.
 
-`np-repair` must send `outcome: "off_watch"` after the owner has removed the
-host from its source monitor. The selected option in the diagnosis report must
-carry `"off_watch": true`; the repair report must send the same selected plan
-and `outcome: "off_watch"`. For a mass-repair job it must also send
-`"covers_all": true` only when the summary covers every named host; otherwise
-omit it (or send `false`) and only the lead incident is closed.
+`np-repair` must put `"off_watch": true` on the option in the diagnosis report
+that is allowed to stop monitoring. After the owner selects that option, its
+repair job report must send `"outcome": "off_watch"` (the selected plan is
+already carried by the claimed job; do not invent a different plan field).
+For a mass-repair job it must send `"covers_all": true` only when the summary
+covers every named host; otherwise omit it (or send `false`) and only the lead
+incident is closed.
