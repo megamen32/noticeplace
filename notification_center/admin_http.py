@@ -731,7 +731,7 @@ def _dashboard(snapshot: dict[str, Any], csrf: str) -> str:
     question_phone = snapshot.get('question_phone') or {}
     actor_choices = snapshot.get('question_phone_actors') or []
     actor_options = '<option value="">Select an already approved Telegram account</option>' + ''.join(
-        f'<option value="{html.escape(value)}{" selected" if value == question_phone.get("actor") else ""}>{html.escape(value)}</option>'
+        f'<option value="{html.escape(value)}"{" selected" if value == question_phone.get("actor") else ""}>{html.escape(value)}</option>'
         for value in actor_choices)
     question_weekdays = ','.join(str(day) for day in question_phone.get('weekdays') or [0, 1, 2, 3, 4])
     question_enabled = question_phone.get('enabled') is True

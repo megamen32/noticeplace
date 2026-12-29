@@ -144,6 +144,8 @@ class AdminConsoleTests(unittest.TestCase):
         status, page = self._request('GET', '/admin/')
         self.assertEqual(200, status)
         self.assertIn('Личные звонки с вопросами'.encode(), page)
+        self.assertIn(b'<option value="telegram:42">', page)
+        self.assertIn(b'name="enabled" value="false"', page)
         csrf = re.search(rb'name="csrf" value="([^"]+)"', page).group(1).decode()
         form = {'csrf': csrf, 'enabled': 'true', 'timezone': 'Europe/Moscow', 'weekdays': '0,1,2,3,4',
                 'start': '13:00', 'end': '20:00', 'actor': 'telegram:42', 'consent': 'yes'}

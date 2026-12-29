@@ -61,9 +61,15 @@ def worker_iteration(worker: DeliveryWorker, channel_group: str, max_workers: in
             inflight.add(completion_future)
             capacity -= 1
         questions = getattr(worker, 'question_calls', None)
-        if channel_group == 'call' and questions is not None and questions.has_due():
+        question_due = (channel_group == 'call' and questions is not None
+                        and capacity > 0 and questions.has_due())
+        question_turn = getattr(worker, '_question_turn', False)
+        if question_due and (max_workers > 1 or question_turn):
             inflight.add(executor.submit(questions.run_once))
             capacity -= 1
+            worker._question_turn = False
+        elif question_due:
+            worker._question_turn = True
         if capacity > 0:
             for delivery in worker.claim_due(limit=capacity, channel_group=channel_group):
                 inflight.add(executor.submit(worker.deliver, delivery))
