@@ -1022,13 +1022,17 @@ class NotificationCenter:
         scope = self._tokens.get(token)
         if scope is None:
             token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-            row = (self._read_connection if readonly else self._connection).execute(
-                "SELECT id, project, max_severity FROM consumers WHERE token_hash=? "
-                "UNION ALL SELECT c.id, c.project, c.max_severity FROM consumer_token_replacements r "
-                "JOIN consumers c ON c.id=r.consumer_id AND c.token_fingerprint=r.base_fingerprint "
-                "WHERE r.token_hash=? LIMIT 1",
-                (token_hash, token_hash),
-            ).fetchone()
+            connection = self._read_connection if readonly else self._connection
+            # Two threads on one connection spoil each other's cached statement:
+            # a valid event was refused with a false "invalid bearer token".
+            with self._lock if connection is self._connection else nullcontext():
+                row = connection.execute(
+                    "SELECT id, project, max_severity FROM consumers WHERE token_hash=? "
+                    "UNION ALL SELECT c.id, c.project, c.max_severity FROM consumer_token_replacements r "
+                    "JOIN consumers c ON c.id=r.consumer_id AND c.token_fingerprint=r.base_fingerprint "
+                    "WHERE r.token_hash=? LIMIT 1",
+                    (token_hash, token_hash),
+                ).fetchone()
             if row is None:
                 raise AuthorizationError("invalid bearer token")
             scope = {"project": row["project"], "max_severity": row["max_severity"], "consumer_id": row["id"]}
