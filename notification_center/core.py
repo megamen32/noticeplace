@@ -4018,7 +4018,7 @@ class NotificationCenter:
             "AND incident_id IN (SELECT id FROM incidents WHERE id=? OR telegram_card_owner_id=?)",
             (now, now, CARD_RECEIPT_PENDING, owner_id, owner_id))
 
-    def complete_delivery(self, delivery_id: str, outcome: str, error: str | None = None, retry_after_seconds: float = 30, claimed_at: float | None = None, attempt: int | None = None, result: Mapping[str, Any] | None = None, schedule_failure_neighbours: bool = True, reconciliation: bool = False, expected_result_json: str | None = None) -> None:
+    def complete_delivery(self, delivery_id: str, outcome: str, error: str | None = None, retry_after_seconds: float = 30, claimed_at: float | None = None, attempt: int | None = None, result: Mapping[str, Any] | None = None, schedule_failure_neighbours: bool = True, reconciliation: bool = False, expected_result_json: str | None = None, terminal_reconciliation: bool = False) -> None:
         """Mark one claim sent, cancelled, or safely queued for a future retry."""
         if outcome not in ("sent", "failed", "cancelled", "retry", "uncertain", RECONCILIATION_PENDING, "superseded"):
             raise ValidationError("delivery outcome must be sent, failed, cancelled, retry, reconciliation_pending, or superseded")
@@ -4042,7 +4042,7 @@ class NotificationCenter:
             if chain is not None and str(row['status']) not in {'claimed','sending',RECONCILIATION_PENDING}:
                 return
             if (chain is not None and 'fenced_plan' in chain and row['channel'] in {'matrix.call','telegram.call'}
-                    and reconciliation):
+                    and reconciliation and not terminal_reconciliation):
                 return
             if (chain is not None and 'fenced_plan' in chain and row['channel'] in {'matrix.call','telegram.call'}
                     and row['status']=='sending' and outcome=='retry'):
@@ -4093,7 +4093,7 @@ class NotificationCenter:
                 return
             if attempt is not None and int(row["attempt"] or 0) != int(attempt):
                 return
-            if outcome in ("sent", "failed", "retry") and str(row["state"]) not in DELIVERABLE_STATES and not _is_session_notice(row) and not (str(row["channel"]).startswith("gptadmin.agent:") and row["state"] == "acknowledged") and not (outcome in {"sent", "failed"} and (row["status"] == "sending" or (reconciliation and direct_diagnosis))):
+            if outcome in ("sent", "failed", "retry") and str(row["state"]) not in DELIVERABLE_STATES and not _is_session_notice(row) and not (str(row["channel"]).startswith("gptadmin.agent:") and row["state"] == "acknowledged") and not (outcome in {"sent", "failed"} and (row["status"] == "sending" or (reconciliation and direct_diagnosis) or (terminal_reconciliation and reconciliation and outcome == "failed"))):
                 outcome = "cancelled"
                 safe_error = safe_error or "incident is no longer active"
             if outcome == "retry":
@@ -4118,7 +4118,7 @@ class NotificationCenter:
                                          (str(result['chat_id']), int(result['message_id']), row['incident_id']))
                 if row['state'] in {'resolved', 'acknowledged'} and not result.get('coalesced') and not _is_session_notice(row):
                     self.queue_incident_card_refresh(str(row['incident_id']), now)
-            if chain is not None:
+            if chain is not None and not terminal_reconciliation:
                 advance(self, row, outcome, bounded_result, now)
             elif (outcome in {"failed", "retry"} and schedule_failure_neighbours
                   and str(row["state"]) in DELIVERABLE_STATES and not _is_session_notice(row)):
