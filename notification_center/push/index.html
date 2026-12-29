@@ -39,7 +39,7 @@ async function refresh(){
   $('devices').textContent=devices.length?'':'Пока нет подключённых устройств.';
   for(const device of devices){
     const row=document.createElement('div'), remove=document.createElement('button');
-    row.textContent=(device.id===current()?'Это устройство':'Устройство '+device.id.slice(0,5))+' · '+new Date(device.created_at*1000).toLocaleString('ru');
+    row.textContent=(device.id===current()?'Это устройство':(device.name||'Устройство '+device.id.slice(0,5)))+' · '+new Date(device.created_at*1000).toLocaleString('ru');
     remove.textContent='Удалить';
     remove.onclick=async()=>{try{
       await api('subscriptions','DELETE',{id:device.id});

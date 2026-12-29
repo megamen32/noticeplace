@@ -1,5 +1,6 @@
 """Same-origin SSO console bridge. The owner credential stays on the server."""
 import http.client
+from urllib.parse import urlsplit
 from pathlib import Path
 from .admin import parse_environment
 
@@ -22,7 +23,12 @@ def serve(handler, store, csrf):
         if not token:
             status, data = (200, b'{"enabled":false}') if path == 'config' else (503, b'{}')
         else:
-            conn = http.client.HTTPConnection('127.0.0.1', int(env.get('NOTIFY_CENTER_PORT', '8091')), timeout=5)
+            base = env.get('NOTIFY_PUSH_API', '').strip() or 'http://127.0.0.1:' + env.get('NOTIFY_CENTER_PORT', '8091')
+            parsed = urlsplit(base)
+            if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password or parsed.path not in ('', '/') or parsed.query or parsed.fragment:
+                return handler.send_error(502)
+            connection = http.client.HTTPSConnection if parsed.scheme == 'https' else http.client.HTTPConnection
+            conn = connection(parsed.hostname, parsed.port, timeout=5)
             try:
                 length = int(handler.headers.get('Content-Length', '0'))
                 if not 0 <= length <= 8192:
