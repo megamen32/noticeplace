@@ -1,0 +1,30 @@
+test_observer_channel_is_unknown_to_legacy_workers (test_diagnosis_once_observer.DiagnosisObserverTests) ... FAIL
+test_worker_finishes_failed_read_attempt_without_launch_failure_neighbours (test_diagnosis_once_observer.DiagnosisObserverTests) ... FAIL
+
+======================================================================
+FAIL: test_observer_channel_is_unknown_to_legacy_workers (test_diagnosis_once_observer.DiagnosisObserverTests)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/tests/test_diagnosis_once_observer.py", line 165, in test_observer_channel_is_unknown_to_legacy_workers
+    self.assertEqual("gptadmin.agent:health-diagnosis-observer-v1", observer["channel"])
+AssertionError: 'gptadmin.agent:health-diagnosis-observer-v1' != 'gptadmin.agent:health-diagnosis'
+- gptadmin.agent:health-diagnosis-observer-v1
+?                                ------------
++ gptadmin.agent:health-diagnosis
+
+
+======================================================================
+FAIL: test_worker_finishes_failed_read_attempt_without_launch_failure_neighbours (test_diagnosis_once_observer.DiagnosisObserverTests)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/tests/test_diagnosis_once_observer.py", line 173, in test_worker_finishes_failed_read_attempt_without_launch_failure_neighbours
+    self.assertEqual("sent", self.rows()[0]["status"])
+AssertionError: 'sent' != 'failed'
+- sent
++ failed
+
+
+----------------------------------------------------------------------
+Ran 2 tests in 16.290s
+
+FAILED (failures=2)

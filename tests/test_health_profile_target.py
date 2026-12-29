@@ -41,9 +41,14 @@ def health_facade(*, stopped=False, stop_after_admission=False, response_text="T
             elif self.path.startswith("/api/sessions/opencode/ses-fixture/progress?"):
                 if fail_observation:
                     return self.reply({"error": "fixture read unavailable"}, 503)
-                self.reply({"session": {"status": session_status}, "fingerprint": "fixture:terminal"})
+                self.reply({"session": {"status": session_status}, "fingerprint": "fixture:terminal",
+                    "nativeSessionId": "ses-fixture", "humanStopHeld": False,
+                    "diagnosis": {"operationId": state.get("operation_id"), "inputId": "in-fixture", "nativeReceiptId": "receipt-fixture",
+                                  "terminal": session_status in {"idle", "completed", "done", "failed", "error", "cancelled"}}})
             elif self.path.startswith("/api/sessions/opencode/ses-fixture/details?"):
-                self.reply({"messages": [{"role": "assistant", "text": response_text}]})
+                self.reply({"messages": [{"role": "assistant", "text": response_text}],
+                    "nativeSessionId": "ses-fixture", "humanStopHeld": False,
+                    "diagnosis": {"operationId": state.get("operation_id"), "inputId": "in-fixture", "nativeReceiptId": "receipt-fixture", "terminal": True}})
             else:
                 self.reply({"error": "unexpected endpoint"}, 404)
 
@@ -54,6 +59,7 @@ def health_facade(*, stopped=False, stop_after_admission=False, response_text="T
                 if self.headers.get("Authorization") != "Bearer fixture-health-launch":
                     return self.reply({"error": "unauthorized"}, 401)
                 state["admitted"] = True
+                state["operation_id"] = body["operation_id"]
                 self.reply({"outcome": "accepted", "operation_id": body["operation_id"],
                     "project": body["project"], "selected_harness": "opencode",
                     "model": "minimax-coding-plan/MiniMax-M4", "mode": "queue",

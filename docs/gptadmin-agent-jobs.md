@@ -36,6 +36,7 @@ The root-owned Notify environment maps the allowed name to one signed route:
 
 ```ini
 NOTIFY_GPTADMIN_AGENT_JOBS_JSON={"repair_100":{"url":"https://gptadmin.example/webhooks/v1/notify-repair-100","hmac_secret":"<dedicated-route-secret>","timeout_seconds":90,"poll_interval_seconds":1}}
+NOTIFY_GPTADMIN_EXPECTED_ORIGIN=https://gptadmin.example
 ```
 
 Notify uses HMAC v2 over method, exact request path, Unix timestamp,
@@ -43,6 +44,51 @@ Notify uses HMAC v2 over method, exact request path, Unix timestamp,
 `/webhook-jobs/{job_id}` until the Hub reports `completed` or `failed`. A crash
 or ambiguous timeout retries the same body and key, so Hub returns the original
 job instead of dispatching a second side effect.
+
+The optional expected-origin setting pins these routes to the public HTTPS
+service address. A stale loopback route, a different host or a different explicit
+port is rejected before job admission. The node's private listener can therefore
+move without changing the configured public route. The setting is operator-owned;
+an incident cannot override it. Keep the existing route paths, HMAC secrets and
+delivery keys when migrating an installation to its public address.
+
+## Constrained diagnostic recovery
+
+A protected `health-diagnosis` profile may explicitly select
+`"execution_mode": "diagnosis_once"` for a diagnostic-only operation. The profile
+controls the permitted work; native automatic-continuation capability is checked
+separately. The default remains `repair`, and the constrained mode is rejected
+for remediation and for continuation of a previous repair session. Event
+telemetry cannot select or downgrade this mode.
+
+This mode starts one read-only diagnostic turn in a fresh native session. It
+observes that exact accepted session through the same configured owner endpoint.
+It does not arm autopilot, resume a session, retry an uncertain admission, or
+claim that the source service was repaired. A lost readback or observation
+deadline retains the original operation and native session identity as pending.
+The existing durable delivery queue schedules bounded read-only observations
+of that same admitted session. Each observation has its own transport key;
+retries reconcile that key before another observation is scheduled. Observers
+never call launch, resume or arm. Missing admission evidence does not authorize
+a replacement session.
+
+Pending observations do not publish a terminal Telegram outcome. A confirmed
+terminal readback records the final diagnostic result once and stops that
+observation chain. Its session link remains available while the diagnosis is
+pending, and a newer session cannot replace the original result's identity.
+
+A bounded diagnostic receipt records `observer_only=true`, `resolved=false`,
+`autopilot_armed=false` and `automatic_continuation=false`, together with the
+capability limitation. Notice Place keeps the incident open. For built-in owner
+incidents, a persisted blocked diagnostic outcome may produce one deduplicated
+Telegram result; it never schedules a telephone escalation. Mute, snooze,
+explicit internal suppression, stale-card and custom-consumer restrictions still
+apply. The displayed session belongs to that recorded result, even if a newer
+session is registered before the message is dispatched.
+
+This is a constrained diagnostic capability, not restoration of automatic
+repair. Restore strict repair mode only after the actual native continuation
+and owner-stop contracts pass their real acceptance checks.
 
 ## Session visibility
 

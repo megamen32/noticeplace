@@ -1,0 +1,42 @@
+test_missing_ledger_readback_stays_pending_without_admission_fallback (test_diagnosis_once_observer.DiagnosisObserverHelperTests) ... ok
+test_observer_keeps_human_stop_without_a_new_signal_or_native_input (test_diagnosis_once_observer.DiagnosisObserverHelperTests) ... ok
+test_observer_reads_exact_accepted_turn_without_launch_callback_or_autopilot (test_diagnosis_once_observer.DiagnosisObserverHelperTests) ... ok
+test_observer_rejects_wrong_protected_mode_and_incident_before_io (test_diagnosis_once_observer.DiagnosisObserverHelperTests) ... ok
+test_forged_observer_target_without_persisted_admission_is_denied (test_diagnosis_once_observer.DiagnosisObserverTests) ... ok
+test_pending_and_terminal_replays_do_not_create_more_rounds_or_cards (test_diagnosis_once_observer.DiagnosisObserverTests) ... ok
+test_pending_restart_terminal_keeps_original_identity_and_one_final_card (test_diagnosis_once_observer.DiagnosisObserverTests) ... ok
+test_terminal_readback_still_obeys_mute (test_diagnosis_once_observer.DiagnosisObserverTests) ... ok
+test_transport_failure_retries_same_observer_key_without_launch_failure_signal (test_diagnosis_once_observer.DiagnosisObserverTests) ... ok
+test_arbitrary_target_and_ordinary_work_stay_quiet (test_diagnosis_once_outcome.DiagnosisOnceOutcomeTests) ... ok
+test_custom_consumer_diagnosis_does_not_escape_to_owner_telegram (test_diagnosis_once_outcome.DiagnosisOnceOutcomeTests) ... ok
+test_diagnostic_detail_survives_generic_projection_bound (test_diagnosis_once_outcome.DiagnosisOnceOutcomeTests) ... ok
+test_explicit_source_suppression_keeps_diagnostic_outcome_quiet (test_diagnosis_once_outcome.DiagnosisOnceOutcomeTests) ... ok
+test_failed_native_diagnosis_is_not_reported_as_success (test_diagnosis_once_outcome.DiagnosisOnceOutcomeTests) ... ok
+test_muted_incident_keeps_result_without_sending (test_diagnosis_once_outcome.DiagnosisOnceOutcomeTests) ... ok
+test_queued_diagnosis_keeps_its_session_when_a_newer_session_starts (test_diagnosis_once_outcome.DiagnosisOnceOutcomeTests) ... ok
+test_running_diagnosis_is_not_described_as_finished (test_diagnosis_once_outcome.DiagnosisOnceOutcomeTests) ... ok
+test_scoped_diagnosis_cannot_use_emergency_shortcut (test_diagnosis_once_outcome.DiagnosisOnceOutcomeTests) ... ok
+test_scoped_diagnosis_cannot_use_pending_question_shortcut (test_diagnosis_once_outcome.DiagnosisOnceOutcomeTests) ... ok
+test_signed_result_becomes_one_honest_notification_without_calls (test_diagnosis_once_outcome.DiagnosisOnceOutcomeTests) ... ok
+test_snooze_and_stale_card_guards_still_apply (test_diagnosis_once_outcome.DiagnosisOnceOutcomeTests) ... ok
+test_unavailable_readback_does_not_claim_session_is_running (test_diagnosis_once_outcome.DiagnosisOnceOutcomeTests) ... ok
+test_unpersisted_diagnosis_cannot_use_emergency_shortcut (test_diagnosis_once_outcome.DiagnosisOnceOutcomeTests) ... ok
+test_untrusted_or_stopped_receipt_cannot_open_quiet_gate (test_diagnosis_once_outcome.DiagnosisOnceOutcomeTests) ... ok
+test_diagnosis_once_cannot_resume_a_previous_repair_session (test_health_profile_target.DiagnosisOnceTests) ... ok
+test_diagnosis_once_is_refused_for_remediation_before_any_io (test_health_profile_target.DiagnosisOnceTests) ... ok
+test_diagnosis_once_keeps_owner_stop_before_admission (test_health_profile_target.DiagnosisOnceTests) ... ok
+test_diagnostic_observer_timeout_keeps_one_accepted_session_without_replay (test_health_profile_target.DiagnosisOnceTests) ... ok
+test_event_cannot_downgrade_the_protected_repair_profile (test_health_profile_target.DiagnosisOnceTests) ... ok
+test_explicit_diagnosis_once_returns_visible_result_without_arming_or_claiming_repair (test_health_profile_target.DiagnosisOnceTests) ... ok
+test_lost_readback_keeps_accepted_session_instead_of_replaying_admission (test_health_profile_target.DiagnosisOnceTests) ... ok
+test_native_failure_is_a_visible_observation_without_replaying_admission (test_health_profile_target.DiagnosisOnceTests) ... ok
+test_unknown_execution_mode_is_refused_before_any_io (test_health_profile_target.DiagnosisOnceTests) ... ok
+test_unstructured_diagnostic_output_is_bounded_and_redacted (test_health_profile_target.DiagnosisOnceTests) ... ok
+test_admission_arm_and_observation_use_one_protected_profile_target (test_health_profile_target.HealthProfileTargetTests) ... ok
+test_owner_stop_after_admission_blocks_arm_on_the_same_target (test_health_profile_target.HealthProfileTargetTests) ... ok
+test_owner_stop_still_prevents_admission (test_health_profile_target.HealthProfileTargetTests) ... ok
+
+----------------------------------------------------------------------
+Ran 37 tests in 8.605s
+
+OK

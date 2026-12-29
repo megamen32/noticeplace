@@ -1,0 +1,82 @@
+test_forged_observer_target_without_persisted_admission_is_denied (test_diagnosis_once_observer.DiagnosisObserverTests) ... FAIL
+test_pending_and_terminal_replays_do_not_create_more_rounds_or_cards (test_diagnosis_once_observer.DiagnosisObserverTests) ... FAIL
+test_pending_restart_terminal_keeps_original_identity_and_one_final_card (test_diagnosis_once_observer.DiagnosisObserverTests) ... FAIL
+test_terminal_readback_still_obeys_mute (test_diagnosis_once_observer.DiagnosisObserverTests) ... FAIL
+test_transport_failure_retries_same_observer_key_without_launch_failure_signal (test_diagnosis_once_observer.DiagnosisObserverTests) ... FAIL
+
+======================================================================
+FAIL: test_forged_observer_target_without_persisted_admission_is_denied (test_diagnosis_once_observer.DiagnosisObserverTests)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/tests/test_diagnosis_once_observer.py", line 132, in test_forged_observer_target_without_persisted_admission_is_denied
+    self.assertIsNone(self.center._schedule_delivery(self.case.incident, "gptadmin.agent:health-diagnosis",
+AssertionError: 'dlv_003dc8d1849d4eb0b318be336aa75564' is not None
+
+======================================================================
+FAIL: test_pending_and_terminal_replays_do_not_create_more_rounds_or_cards (test_diagnosis_once_observer.DiagnosisObserverTests)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/tests/test_diagnosis_once_observer.py", line 94, in test_pending_and_terminal_replays_do_not_create_more_rounds_or_cards
+    observer = self.first_pending()
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/tests/test_diagnosis_once_observer.py", line 60, in first_pending
+    self.assertEqual([], self.case.outcome_rows(), "a pending diagnostic turn is not a terminal Telegram result")
+AssertionError: Lists differ: [] != [{'id': 'dlv_214c083e216140b1b77193e725327[1600 chars]one}]
+
+Second list contains 1 additional elements.
+First extra element 0:
+{'id': 'dlv_214c083e216140b1b77193e725327c39', 'incident_id': 'inc_2a69f70f12d94a378058c2fa00c23720', 'channel': 'telegram.main', 'delivery_key': 'inc_2a69f70f12d94a378058c2fa00c23720:telegram.main:health.outcome:diagnosis-once', 'due_at': 1796841397.4140024, 'status': 'queued', 'attempt': 0, 'claimed_at': None, 'last_error': None, 'created_at': 1796841397.4149988, 'updated_at': 1796841397.4149988, 'result_json': None, 'target_json': '{"health_outcome": {"automatic_continuation": false, "autopilot_armed": false, "awaiting_executor": true, "capability_limitation": "\\u0410\\u0432\\u0442\\u043e\\u043c\\u0430\\u0442\\u0438\\u0447\\u0435\\u0441\\u043a\\u043e\\u0435 \\u043f\\u0440\\u043e\\u0434\\u043e\\u043b\\u0436\\u0435\\u043d\\u0438\\u0435 OpenCode \\u043d\\u0435\\u0434\\u043e\\u0441\\u0442\\u0443\\u043f\\u043d\\u043e; \\u0440\\u0430\\u0437\\u0440\\u0435\\u0448\\u0451\\u043d \\u043e\\u0434\\u0438\\u043d \\u0434\\u0438\\u0430\\u0433\\u043d\\u043e\\u0441\\u0442\\u0438\\u0447\\u0435\\u0441\\u043a\\u0438\\u0439 \\u043f\\u0440\\u043e\\u0445\\u043e\\u0434 \\u0431\\u0435\\u0437 \\u0438\\u0441\\u043f\\u0440\\u0430\\u0432\\u043b\\u0435\\u043d\\u0438\\u0439.", "diagnosis": "", "diagnosis_delivery_id": "dlv_16fe9eabc1b44affbbd7d66b6a691d9b", "evidence_refs": ["fixture:route-check"], "execution_mode": "diagnosis_once", "harness": "opencode", "model": "opencodex/gpt-5.6-sol", "native_status": "running", "notify_user": true, "observer_only": true, "path": "diagnosis-once", "profile": "health-diagnosis", "resolved": false, "session_id": "fixture-session", "status": "diagnosis_blocked"}}', 'policy_step_id': None, 'repeat_number': None}
+
+Diff is 2151 characters long. Set self.maxDiff to None to see it. : a pending diagnostic turn is not a terminal Telegram result
+
+======================================================================
+FAIL: test_pending_restart_terminal_keeps_original_identity_and_one_final_card (test_diagnosis_once_observer.DiagnosisObserverTests)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/tests/test_diagnosis_once_observer.py", line 67, in test_pending_restart_terminal_keeps_original_identity_and_one_final_card
+    observer = self.first_pending()
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/tests/test_diagnosis_once_observer.py", line 60, in first_pending
+    self.assertEqual([], self.case.outcome_rows(), "a pending diagnostic turn is not a terminal Telegram result")
+AssertionError: Lists differ: [] != [{'id': 'dlv_07c48568446d481895c6c71bde3fc[1598 chars]one}]
+
+Second list contains 1 additional elements.
+First extra element 0:
+{'id': 'dlv_07c48568446d481895c6c71bde3fc25c', 'incident_id': 'inc_7f3943239963431d917c23db1330512b', 'channel': 'telegram.main', 'delivery_key': 'inc_7f3943239963431d917c23db1330512b:telegram.main:health.outcome:diagnosis-once', 'due_at': 1796841397.8117862, 'status': 'queued', 'attempt': 0, 'claimed_at': None, 'last_error': None, 'created_at': 1796841397.812877, 'updated_at': 1796841397.812877, 'result_json': None, 'target_json': '{"health_outcome": {"automatic_continuation": false, "autopilot_armed": false, "awaiting_executor": true, "capability_limitation": "\\u0410\\u0432\\u0442\\u043e\\u043c\\u0430\\u0442\\u0438\\u0447\\u0435\\u0441\\u043a\\u043e\\u0435 \\u043f\\u0440\\u043e\\u0434\\u043e\\u043b\\u0436\\u0435\\u043d\\u0438\\u0435 OpenCode \\u043d\\u0435\\u0434\\u043e\\u0441\\u0442\\u0443\\u043f\\u043d\\u043e; \\u0440\\u0430\\u0437\\u0440\\u0435\\u0448\\u0451\\u043d \\u043e\\u0434\\u0438\\u043d \\u0434\\u0438\\u0430\\u0433\\u043d\\u043e\\u0441\\u0442\\u0438\\u0447\\u0435\\u0441\\u043a\\u0438\\u0439 \\u043f\\u0440\\u043e\\u0445\\u043e\\u0434 \\u0431\\u0435\\u0437 \\u0438\\u0441\\u043f\\u0440\\u0430\\u0432\\u043b\\u0435\\u043d\\u0438\\u0439.", "diagnosis": "", "diagnosis_delivery_id": "dlv_b38faca1c8604cd0adc0aaad2374056d", "evidence_refs": ["fixture:route-check"], "execution_mode": "diagnosis_once", "harness": "opencode", "model": "opencodex/gpt-5.6-sol", "native_status": "running", "notify_user": true, "observer_only": true, "path": "diagnosis-once", "profile": "health-diagnosis", "resolved": false, "session_id": "fixture-session", "status": "diagnosis_blocked"}}', 'policy_step_id': None, 'repeat_number': None}
+
+Diff is 2149 characters long. Set self.maxDiff to None to see it. : a pending diagnostic turn is not a terminal Telegram result
+
+======================================================================
+FAIL: test_terminal_readback_still_obeys_mute (test_diagnosis_once_observer.DiagnosisObserverTests)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/tests/test_diagnosis_once_observer.py", line 136, in test_terminal_readback_still_obeys_mute
+    observer = self.first_pending()
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/tests/test_diagnosis_once_observer.py", line 60, in first_pending
+    self.assertEqual([], self.case.outcome_rows(), "a pending diagnostic turn is not a terminal Telegram result")
+AssertionError: Lists differ: [] != [{'id': 'dlv_8b1f7be7f7474f07ae4a3b09853d2[1598 chars]one}]
+
+Second list contains 1 additional elements.
+First extra element 0:
+{'id': 'dlv_8b1f7be7f7474f07ae4a3b09853d21e2', 'incident_id': 'inc_aa2a4b9bf2124ca78e9262978b03663d', 'channel': 'telegram.main', 'delivery_key': 'inc_aa2a4b9bf2124ca78e9262978b03663d:telegram.main:health.outcome:diagnosis-once', 'due_at': 1796841398.1107614, 'status': 'queued', 'attempt': 0, 'claimed_at': None, 'last_error': None, 'created_at': 1796841398.111443, 'updated_at': 1796841398.111443, 'result_json': None, 'target_json': '{"health_outcome": {"automatic_continuation": false, "autopilot_armed": false, "awaiting_executor": true, "capability_limitation": "\\u0410\\u0432\\u0442\\u043e\\u043c\\u0430\\u0442\\u0438\\u0447\\u0435\\u0441\\u043a\\u043e\\u0435 \\u043f\\u0440\\u043e\\u0434\\u043e\\u043b\\u0436\\u0435\\u043d\\u0438\\u0435 OpenCode \\u043d\\u0435\\u0434\\u043e\\u0441\\u0442\\u0443\\u043f\\u043d\\u043e; \\u0440\\u0430\\u0437\\u0440\\u0435\\u0448\\u0451\\u043d \\u043e\\u0434\\u0438\\u043d \\u0434\\u0438\\u0430\\u0433\\u043d\\u043e\\u0441\\u0442\\u0438\\u0447\\u0435\\u0441\\u043a\\u0438\\u0439 \\u043f\\u0440\\u043e\\u0445\\u043e\\u0434 \\u0431\\u0435\\u0437 \\u0438\\u0441\\u043f\\u0440\\u0430\\u0432\\u043b\\u0435\\u043d\\u0438\\u0439.", "diagnosis": "", "diagnosis_delivery_id": "dlv_00fdbbe705e24af6af6d06eebf47c150", "evidence_refs": ["fixture:route-check"], "execution_mode": "diagnosis_once", "harness": "opencode", "model": "opencodex/gpt-5.6-sol", "native_status": "running", "notify_user": true, "observer_only": true, "path": "diagnosis-once", "profile": "health-diagnosis", "resolved": false, "session_id": "fixture-session", "status": "diagnosis_blocked"}}', 'policy_step_id': None, 'repeat_number': None}
+
+Diff is 2149 characters long. Set self.maxDiff to None to see it. : a pending diagnostic turn is not a terminal Telegram result
+
+======================================================================
+FAIL: test_transport_failure_retries_same_observer_key_without_launch_failure_signal (test_diagnosis_once_observer.DiagnosisObserverTests)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/tests/test_diagnosis_once_observer.py", line 115, in test_transport_failure_retries_same_observer_key_without_launch_failure_signal
+    observer = self.first_pending()
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/tests/test_diagnosis_once_observer.py", line 60, in first_pending
+    self.assertEqual([], self.case.outcome_rows(), "a pending diagnostic turn is not a terminal Telegram result")
+AssertionError: Lists differ: [] != [{'id': 'dlv_db0c24f6a4f94c03846cacc70d719[1600 chars]one}]
+
+Second list contains 1 additional elements.
+First extra element 0:
+{'id': 'dlv_db0c24f6a4f94c03846cacc70d719e82', 'incident_id': 'inc_1a2b4333021a4b9d81679dfe0d0a8bee', 'channel': 'telegram.main', 'delivery_key': 'inc_1a2b4333021a4b9d81679dfe0d0a8bee:telegram.main:health.outcome:diagnosis-once', 'due_at': 1796841398.5176063, 'status': 'queued', 'attempt': 0, 'claimed_at': None, 'last_error': None, 'created_at': 1796841398.5182638, 'updated_at': 1796841398.5182638, 'result_json': None, 'target_json': '{"health_outcome": {"automatic_continuation": false, "autopilot_armed": false, "awaiting_executor": true, "capability_limitation": "\\u0410\\u0432\\u0442\\u043e\\u043c\\u0430\\u0442\\u0438\\u0447\\u0435\\u0441\\u043a\\u043e\\u0435 \\u043f\\u0440\\u043e\\u0434\\u043e\\u043b\\u0436\\u0435\\u043d\\u0438\\u0435 OpenCode \\u043d\\u0435\\u0434\\u043e\\u0441\\u0442\\u0443\\u043f\\u043d\\u043e; \\u0440\\u0430\\u0437\\u0440\\u0435\\u0448\\u0451\\u043d \\u043e\\u0434\\u0438\\u043d \\u0434\\u0438\\u0430\\u0433\\u043d\\u043e\\u0441\\u0442\\u0438\\u0447\\u0435\\u0441\\u043a\\u0438\\u0439 \\u043f\\u0440\\u043e\\u0445\\u043e\\u0434 \\u0431\\u0435\\u0437 \\u0438\\u0441\\u043f\\u0440\\u0430\\u0432\\u043b\\u0435\\u043d\\u0438\\u0439.", "diagnosis": "", "diagnosis_delivery_id": "dlv_be4eee0753f4483a8e300164356f8475", "evidence_refs": ["fixture:route-check"], "execution_mode": "diagnosis_once", "harness": "opencode", "model": "opencodex/gpt-5.6-sol", "native_status": "running", "notify_user": true, "observer_only": true, "path": "diagnosis-once", "profile": "health-diagnosis", "resolved": false, "session_id": "fixture-session", "status": "diagnosis_blocked"}}', 'policy_step_id': None, 'repeat_number': None}
+
+Diff is 2151 characters long. Set self.maxDiff to None to see it. : a pending diagnostic turn is not a terminal Telegram result
+
+----------------------------------------------------------------------
+Ran 5 tests in 2.597s
+
+FAILED (failures=5)

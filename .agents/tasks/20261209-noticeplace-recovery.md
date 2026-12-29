@@ -60,3 +60,8 @@ The proposed nginx loopback compatibility change was abandoned after the user's 
 ### Public-origin port review
 
 Two additional RED assertions caught an explicit port zero being treated as the HTTPS default. Explicit ports now retain their identity and invalid port zero is rejected. All six origin tests pass.
+
+
+## 2026-12-09 resumed after access recovery
+
+GPTAdmin/ShellMCP reads are working again. Root filesystem has about36GiB free; earlier cleanup marker is absent, so no replay. Source worktrees preserved. Live NoticePlace remains0.1.25 and both job URLs remain loopback9001; protected public-origin candidate still matches the original live env hash. Updated candidate VERSION to0.1.26 (GitHub tag absent at read) and documented durable GET-only observation of original admitted session. Observer implementation and Herder native bridge integration remain in progress; no candidate/live acceptance, PR, publication or rollout claimed. Full automatic OpenCode continuation remains unsupported.

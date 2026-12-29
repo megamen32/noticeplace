@@ -117,6 +117,17 @@ def render(payload: Mapping[str, Any], codec: Any = None) -> tuple[str, dict[str
     elif state == 'resolved':
         explanation = ('Сигнал ещё активен. Прежний этап закрыт; восстановление не подтверждено.' if status == 'phase_changed'
                        else 'Мониторинг подтвердил восстановление. Инцидент закрыт; действий от вас не требуется.')
+    elif status == 'diagnosis_blocked':
+        native_status = outcome.get('native_status')
+        if outcome.get('awaiting_executor') is True:
+            explanation = ('Диагностика ещё выполняется.' if native_status in {'running', 'busy', 'working'}
+                           else 'Результат диагностики пока не подтверждён.')
+        elif native_status in {'idle', 'completed', 'done'}:
+            explanation = 'Диагностика завершена.'
+        else:
+            explanation = 'Диагностика завершилась без подтверждённого результата.'
+        explanation += ' ' + sanitize_bounded_text(outcome.get('capability_limitation'), 500)
+        explanation += ' Инцидент остаётся открытым. Восстановление не подтверждено.'
     elif outcome.get('observed_state') == 'degraded':
         explanation = 'ИИ завершил этап, но исходный сервис всё ещё в состоянии деградации. Инцидент остаётся открытым; требуется продолжить проверку и исправление.'
     elif status in {'failed', 'interrupted', 'source_blocked', 'human_stopped'} or (status == 'unknown' and not session_url(session)):
@@ -128,10 +139,10 @@ def render(payload: Mapping[str, Any], codec: Any = None) -> tuple[str, dict[str
         explanation = ''
     else:
         explanation = ''
-    if len(members) > 1 and 0 < remaining < len(members):
+    if status != 'diagnosis_blocked' and len(members) > 1 and 0 < remaining < len(members):
         explanation = (f'В группе остаётся открытых инцидентов: {remaining}. '
                        'Проверка и исправление продолжаются; восстановление всей группы ещё не подтверждено.')
-    elif len(members) > 1 and remaining == 0:
+    elif status != 'diagnosis_blocked' and len(members) > 1 and remaining == 0:
         explanation = 'Состояние каждого сервиса и история проверки доступны по отдельным ссылкам ниже.'
     health = payload.get('health_context') or {}
     host = sanitize_bounded_text(health.get('host_id'), 256)
@@ -174,6 +185,8 @@ def render(payload: Mapping[str, Any], codec: Any = None) -> tuple[str, dict[str
         text += '\n\n' + (body if re.search('[А-Яа-яЁё]', body) else 'Данные проверки: ' + body)
     if explanation:
         text += '\n\n' + explanation
+    if status == 'diagnosis_blocked' and outcome.get('diagnosis'):
+        text += '\n\nРезультат диагностики: ' + sanitize_bounded_text(outcome['diagnosis'], 1200)
     if executor:
         text += '\n\nИсполнитель: ' + executor
         model = sanitize_bounded_text(identity.get('model'), 256)
@@ -184,7 +197,7 @@ def render(payload: Mapping[str, Any], codec: Any = None) -> tuple[str, dict[str
             text += '\nРабочий каталог: ' + cwd
     if state == 'acknowledged':
         text += '\nВы прочитали уведомление.'
-        if not informational:
+        if not informational and status != 'diagnosis_blocked':
             text += ' Проверка и исправление продолжаются.'
     progress = payload.get('native_progress')
     if isinstance(progress, Mapping) and state != 'resolved' and not informational:

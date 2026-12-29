@@ -188,7 +188,7 @@ def _diagnosis_once_fields() -> dict[str, Any]:
         "execution_mode": "diagnosis_once", "path": "diagnosis-once",
         "autopilot_armed": False, "automatic_continuation": False,
         "observer_only": True, "resolved": False, "notify_user": True,
-        "capability_limitation": "Автоматическое продолжение OpenCode недоступно; разрешён один диагностический проход без исправлений.",
+        "capability_limitation": "Этот диагностический профиль разрешает один проход без исправлений и автоматического продолжения.",
     }
 
 
@@ -1650,41 +1650,71 @@ def _post_repair_first(
     }
 
 
-def _run_diagnosis_once(profile: dict[str, str], session_id: str, runner: Any, started_at: float) -> dict[str, Any]:
-    """Observe the accepted diagnostic turn; never arm, repair, resume or replay it."""
+def _run_diagnosis_once(profile: dict[str, str], session_id: str, runner: Any, started_at: float,
+                        binding: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Observe only the ledger-proven initial diagnostic turn, across bounded calls."""
     from .health_workflow import sanitize_bounded_text
+
+    identity = dict(binding or {})
+    receipt = {**_diagnosis_once_fields(), "status": "completed", "session_id": session_id,
+               "diagnosis_session_id": session_id, "native_status": "unknown",
+               "operation_id": str(identity.get("operation_id") or "")}
+    for key in ("input_id", "native_receipt_id"):
+        if identity.get(key):
+            receipt[key] = identity[key]
+
+    def confirmed(value: Mapping[str, Any]) -> Mapping[str, Any]:
+        proof = value.get("diagnosis")
+        if (not isinstance(proof, Mapping) or not receipt["operation_id"]
+                or proof.get("operationId") != receipt["operation_id"]
+                or value.get("nativeSessionId") != session_id):
+            raise RuntimeError("diagnosis readback operation binding mismatch")
+        admission = {}
+        for native, local, limit in (("inputId", "input_id", 512), ("nativeReceiptId", "native_receipt_id", 2048)):
+            item = proof.get(native)
+            if (not isinstance(item, str) or not item or len(item) > limit
+                    or any(ord(char) < 32 for char in item)
+                    or (receipt.get(local) and receipt[local] != item)):
+                raise RuntimeError("diagnosis readback admission binding mismatch")
+            admission[local] = item
+        receipt.update(admission)
+        return proof
 
     deadline = time.monotonic() + _profile_seconds(profile, "diagnosis_timeout_seconds", 90, 5, 300)
     poll_seconds = _profile_seconds(profile, "poll_seconds", 1, 0.2, 10)
-    receipt = {**_diagnosis_once_fields(), "status": "completed", "session_id": session_id,
-               "diagnosis_session_id": session_id, "native_status": "unknown"}
     while True:
         try:
             progress = _session_json(profile, session_id, "/progress?limit=5&history=auto", runner)
-            session = progress.get("session") if isinstance(progress.get("session"), Mapping) else {}
-            native_status = str(session.get("status") or "unknown")[:32].lower()
-            receipt["native_status"] = native_status
+            proof = confirmed(progress)
             receipt["elapsed_ms"] = max(0, int((time.monotonic() - started_at) * 1000))
-            if native_status in {"failed", "error", "cancelled"}:
+            if progress.get("humanStopHeld") is True:
+                return {**receipt, "human_held": True, "awaiting_executor": False, "native_status": "cancelled"}
+            session = progress.get("session") if isinstance(progress.get("session"), Mapping) else {}
+            status = str(session.get("status") or "unknown")[:32].lower()
+            receipt["native_status"] = status
+            if proof.get("terminal") is True and status in {"failed", "error", "cancelled"}:
                 return {**receipt, "diagnosis": "Диагностическая сессия завершилась с ошибкой или была остановлена. Подробности доступны в исходной сессии.",
                         "notification_reason": "Диагностика не завершена успешно; автоматическое исправление и повторный запуск не выполнялись."}
-            if native_status in {"idle", "completed", "done"}:
+            if proof.get("terminal") is True and status in {"idle", "completed", "done"}:
                 details = _session_json(profile, session_id, "/details?limit=1&history=auto", runner)
+                detail_proof = confirmed(details)
+                if details.get("humanStopHeld") is True:
+                    return {**receipt, "human_held": True, "awaiting_executor": False, "native_status": "cancelled"}
+                if detail_proof.get("terminal") is not True:
+                    raise RuntimeError("diagnosis terminal readback changed")
                 diagnosis = _extract_health_diagnosis(details) or {}
                 texts = _assistant_texts(details)
                 text = diagnosis.get("diagnosis") or (texts[-1] if texts else "Диагностическая сессия завершилась без текстового результата.")
-                return {**receipt, "diagnosis": sanitize_bounded_text(text, 3000),
+                return {**receipt, "awaiting_executor": False, "diagnosis": sanitize_bounded_text(text, 3000),
                         "evidence_refs": [sanitize_bounded_text(item, 128) for item in diagnosis.get("evidence_refs", [])[:10]],
                         "trace_refs": [sanitize_bounded_text(item, 128) for item in diagnosis.get("trace_refs", [])[:16]],
                         "notification_reason": "Диагностика завершена. Автоматическое исправление и продолжение не запускались."}
-        except (RuntimeError, OSError):
-            # Admission has already happened. A lost readback is not permission
-            # to start another diagnostic turn or discard its native identity.
+        except (RuntimeError, OSError, ValueError):
             return {**receipt, "awaiting_executor": True,
-                    "notification_reason": "Сессия диагностики создана, но результат пока не удалось прочитать. Повторный запуск не выполнялся."}
+                    "notification_reason": "Результат исходной сессии пока не подтверждён; её чтение будет продолжено без повторного запуска."}
         if time.monotonic() >= deadline:
             return {**receipt, "awaiting_executor": True,
-                    "notification_reason": "Сессия диагностики ещё выполняется; автоматическое продолжение и повторный запуск не выполнялись."}
+                    "notification_reason": "Сессия диагностики ещё выполняется; чтение продолжится без повторного запуска."}
         time.sleep(poll_seconds)
 
 
@@ -1849,6 +1879,23 @@ def _run_health_remediation(profile: dict[str, str], event: dict[str, Any], sess
         time.sleep(poll_seconds)
 
 
+def _run_diagnosis_observer(profile: dict[str, str], binding: Mapping[str, Any], runner: Any) -> dict[str, Any]:
+    """Read a previously admitted operation, without callback or admission setup."""
+    receipt = {**_diagnosis_once_fields(), "status": "completed", "profile": "health-diagnosis",
+               "harness": "opencode", "model": binding["model"], "operation_id": binding["operation_id"],
+               "session_id": binding["session_id"], "created": False, "delivery": "accepted",
+               "input_id": binding["input_id"], "native_receipt_id": binding["native_receipt_id"]}
+    launched = {**profile, "harness": "opencode", "model": binding["model"]}
+    started_at = time.monotonic()
+    try:
+        require_herder_owner_running(launched, runner)
+    except HerderOwnerStateBlocked as error:
+        if error.reason == "herder_owner_stop":
+            return {**receipt, "human_held": True, "native_status": "cancelled", "awaiting_executor": False}
+        return {**receipt, "native_status": "unknown", "awaiting_executor": True}
+    return {**receipt, **_run_diagnosis_once(launched, binding["session_id"], runner, started_at, binding)}
+
+
 def run_profile(
     profile_id: str,
     event: dict[str, Any],
@@ -1881,6 +1928,15 @@ def run_profile(
         raise RuntimeError("diagnosis_once is permitted only for the health-diagnosis profile")
     if diagnosis_once and continuation:
         raise RuntimeError("diagnosis_once does not support source-check continuation")
+    if "diagnosis_observer" in event:
+        if not diagnosis_once or profile_id != "health-diagnosis" or continuation:
+            raise RuntimeError("diagnosis observer requires the protected diagnosis_once profile")
+        from .health_workflow import diagnosis_observer_binding
+        try:
+            binding = diagnosis_observer_binding(event["diagnosis_observer"], str(incident.get("id") or ""))
+        except ValueError as error:
+            raise RuntimeError(str(error)) from error
+        return _run_diagnosis_observer(profile, binding, runner)
     incident_project = str(incident.get("project") or "")
     from .incident_model_policy import PROJECT_ROUTE_INTENT
     incident_model = _selected_incident_model(event) if profile_id in _HEALTH_JOB_IDS and not continuation else ""
@@ -2057,7 +2113,7 @@ def run_profile(
                 # the terminal receipt after a transient callback failure.
                 receipt["session_notice"] = "deferred"
     if diagnosis_once:
-        receipt.update(_run_diagnosis_once(launched, receipt["session_id"], runner, started_at))
+        receipt.update(_run_diagnosis_once(launched, receipt["session_id"], runner, started_at, receipt))
     elif profile_id in _REPAIR_FIRST_JOB_IDS:
         receipt.update(_run_health_diagnosis(launched, event, receipt["session_id"], runner, started_at, session_callback))
     elif profile_id == "health-remediation":

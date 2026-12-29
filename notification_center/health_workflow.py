@@ -24,6 +24,79 @@ _RECEIPT_LIMIT = 10
 _SECRET_ASSIGNMENT_RE = re.compile(r"(?i)\b(token|secret|password|credential|authorization|api[-_]?key)\s*(?:=|:)\s*(?:bearer\s+)?\S+")
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+\S+")
 
+
+def diagnosis_observer_binding(value: Any, incident_id: str) -> dict[str, Any]:
+    """Validate immutable observation identity; never derive it from latest session."""
+    if not isinstance(value, Mapping) or value.get("schema") != "notify.diagnosis-observer.v1":
+        raise ValueError("diagnosis observer schema is invalid")
+    limits = {"incident_id": 128, "original_delivery_id": 128, "operation_id": 256,
+              "session_id": 128, "model": 256, "input_id": 512, "native_receipt_id": 2048}
+    result: dict[str, Any] = {"schema": "notify.diagnosis-observer.v1", "harness": "opencode"}
+    for key, limit in limits.items():
+        item = value.get(key, "")
+        if (not isinstance(item, str) or len(item) > limit or item != item.strip()
+                or any(ord(char) < 32 for char in item)
+                or (key not in {"input_id", "native_receipt_id"} and not item)):
+            raise ValueError("diagnosis observer identity is invalid")
+        result[key] = item
+    if result["incident_id"] != incident_id or value.get("harness") != "opencode":
+        raise ValueError("diagnosis observer incident or harness does not match")
+    if bool(result["input_id"]) != bool(result["native_receipt_id"]):
+        raise ValueError("diagnosis observer admission evidence is incomplete")
+    generation = value.get("generation")
+    if type(generation) is not int or not 1 <= generation <= 1_000_000:
+        raise ValueError("diagnosis observer generation is invalid")
+    result["generation"] = generation
+    return result
+
+
+def bounded_diagnosis_once_receipt(value: Any) -> dict[str, Any]:
+    """Accept only the helper's explicit, non-repairing OpenCode result."""
+    if (not isinstance(value, Mapping)
+            or value.get("profile") != "health-diagnosis"
+            or value.get("execution_mode") != "diagnosis_once"
+            or value.get("path") != "diagnosis-once"
+            or value.get("harness") != "opencode"
+            or not isinstance(value.get("session_id"), str) or not value["session_id"].strip()
+            or value.get("observer_only") is not True
+            or value.get("resolved") is not False
+            or value.get("autopilot_armed") is not False
+            or value.get("automatic_continuation") is not False
+            or value.get("notify_user") is not True
+            or value.get("human_held") is True):
+        return {}
+    try:
+        identity = diagnosis_observer_binding({
+            "schema": "notify.diagnosis-observer.v1", "incident_id": "receipt", "original_delivery_id": "receipt",
+            "generation": 1, **{key: value.get(key, "") for key in
+                ("operation_id", "harness", "session_id", "model", "input_id", "native_receipt_id")},
+        }, "receipt")
+    except ValueError:
+        return {}
+    if value.get("delivery") != "accepted":
+        return {}
+    limitation = sanitize_bounded_text(value.get("capability_limitation"), 500)
+    if not limitation:
+        return {}
+    refs = value.get("evidence_refs")
+    return {
+        "profile": "health-diagnosis", "execution_mode": "diagnosis_once",
+        "operation_id": identity["operation_id"], "input_id": identity["input_id"],
+        "native_receipt_id": identity["native_receipt_id"], "delivery": "accepted",
+        "path": "diagnosis-once", "harness": "opencode",
+        "session_id": sanitize_bounded_text(value["session_id"], 128),
+        "model": sanitize_bounded_text(value.get("model"), 256),
+        "observer_only": True, "resolved": False, "autopilot_armed": False,
+        "automatic_continuation": False, "notify_user": True,
+        "awaiting_executor": value.get("awaiting_executor") is True,
+        "native_status": sanitize_bounded_text(value.get("native_status"), 32),
+        "capability_limitation": limitation,
+        "diagnosis": sanitize_bounded_text(value.get("diagnosis"), 3000),
+        "evidence_refs": [sanitize_bounded_text(item, 128) for item in refs[:10]
+                          if isinstance(item, str)] if isinstance(refs, list) else [],
+    }
+
+
 HEALTH_EXECUTION_PROFILE = {
     "runtime": "opencode",
     "provider": "",

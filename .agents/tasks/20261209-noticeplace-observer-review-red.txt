@@ -1,0 +1,38 @@
+test_partial_initial_proof_keeps_a_valid_pending_identity (test_diagnosis_once_observer.DiagnosisObserverHelperTests) ... FAIL
+test_wrong_observer_model_cannot_finish_the_original_diagnosis (test_diagnosis_once_observer.DiagnosisObserverTests) ... FAIL
+test_failed_observer_process_is_a_readback_failure_not_a_new_launch_failure (test_diagnosis_once_observer.DiagnosisObserverTests) ... FAIL
+
+======================================================================
+FAIL: test_partial_initial_proof_keeps_a_valid_pending_identity (test_diagnosis_once_observer.DiagnosisObserverHelperTests)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/tests/test_diagnosis_once_observer.py", line 233, in test_partial_initial_proof_keeps_a_valid_pending_identity
+    self.assertTrue(bounded_diagnosis_once_receipt(result), "partial readback must not poison the durable pending binding")
+AssertionError: {} is not true : partial readback must not poison the durable pending binding
+
+======================================================================
+FAIL: test_wrong_observer_model_cannot_finish_the_original_diagnosis (test_diagnosis_once_observer.DiagnosisObserverTests)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/tests/test_diagnosis_once_observer.py", line 148, in test_wrong_observer_model_cannot_finish_the_original_diagnosis
+    self.assertEqual([], self.case.outcome_rows())
+AssertionError: Lists differ: [] != [{'id': 'dlv_960a78727f924db5ae0afadd31d66[1936 chars]one}]
+
+Second list contains 1 additional elements.
+First extra element 0:
+{'id': 'dlv_960a78727f924db5ae0afadd31d661bb', 'incident_id': 'inc_37579c84396c433ba901202ac9f24153', 'channel': 'telegram.main', 'delivery_key': 'inc_37579c84396c433ba901202ac9f24153:telegram.main:health.outcome:diagnosis-once', 'due_at': 1796842088.5534983, 'status': 'queued', 'attempt': 0, 'claimed_at': None, 'last_error': None, 'created_at': 1796842088.5545745, 'updated_at': 1796842088.5545745, 'result_json': None, 'target_json': '{"health_outcome": {"automatic_continuation": false, "autopilot_armed": false, "awaiting_executor": false, "capability_limitation": "\\u0410\\u0432\\u0442\\u043e\\u043c\\u0430\\u0442\\u0438\\u0447\\u0435\\u0441\\u043a\\u043e\\u0435 \\u043f\\u0440\\u043e\\u0434\\u043e\\u043b\\u0436\\u0435\\u043d\\u0438\\u0435 OpenCode \\u043d\\u0435\\u0434\\u043e\\u0441\\u0442\\u0443\\u043f\\u043d\\u043e; \\u0440\\u0430\\u0437\\u0440\\u0435\\u0448\\u0451\\u043d \\u043e\\u0434\\u0438\\u043d \\u0434\\u0438\\u0430\\u0433\\u043d\\u043e\\u0441\\u0442\\u0438\\u0447\\u0435\\u0441\\u043a\\u0438\\u0439 \\u043f\\u0440\\u043e\\u0445\\u043e\\u0434 \\u0431\\u0435\\u0437 \\u0438\\u0441\\u043f\\u0440\\u0430\\u0432\\u043b\\u0435\\u043d\\u0438\\u0439.", "delivery": "accepted", "diagnosis": "\\u041d\\u0430\\u0439\\u0434\\u0435\\u043d \\u043d\\u0435\\u0434\\u043e\\u0441\\u0442\\u0443\\u043f\\u043d\\u044b\\u0439 \\u043c\\u0430\\u0440\\u0448\\u0440\\u0443\\u0442. secret=[redacted]", "diagnosis_delivery_id": "dlv_4b976a1edcb04ecca776a19314452530", "evidence_refs": ["fixture:route-check"], "execution_mode": "diagnosis_once", "harness": "opencode", "input_id": "fixture-original-input", "model": "different/model", "native_receipt_id": "fixture-native-message", "native_status": "idle", "notify_user": true, "observer_only": true, "operation_id": "fixture-original-operation", "path": "diagnosis-once", "profile": "health-diagnosis", "resolved": false, "session_id": "fixture-session", "status": "diagnosis_blocked"}}', 'policy_step_id': None, 'repeat_number': None}
+
+Diff is 2641 characters long. Set self.maxDiff to None to see it.
+
+======================================================================
+FAIL: test_failed_observer_process_is_a_readback_failure_not_a_new_launch_failure (test_diagnosis_once_observer.DiagnosisObserverTests)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/roomhacker/agents-projects/.worktrees/noticeplace-owner-preflight-20261209/tests/test_diagnosis_once_observer.py", line 159, in test_failed_observer_process_is_a_readback_failure_not_a_new_launch_failure
+    self.assertEqual(0, self.center._connection.execute(
+AssertionError: 0 != 1
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.152s
+
+FAILED (failures=3)

@@ -106,6 +106,7 @@ HEALTH_UPDATE_EVENT_TYPES = {
 }
 HEALTH_REMEDIATION_AGENT_JOB = "health-remediation"
 HEALTH_DIAGNOSIS_AGENT_JOB = "health-diagnosis"
+DIAGNOSIS_OBSERVER_AGENT_JOB = "health-diagnosis-observer-v1"
 _HEALTH_REMEDIATION_ACTORS = {"agent-herder", "health-remediation"}
 _SYNTHETIC_HEALTH_CORRELATION_PREFIX = "corr:live-health-canary:"
 _CHOICE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -3240,6 +3241,39 @@ class NotificationCenter:
         return (bool(card) and isinstance(supplied, Mapping)
                 and all(str(supplied.get(key)) == str(card.get(key)) for key in ('chat_id', 'message_id')))
 
+    def _diagnosis_blocked_outcome_allowed(self, incident_id: str, channel: str, target: Mapping[str, Any] | None) -> bool:
+        """A persisted diagnosis limitation permits one message, never a call."""
+        from .health_workflow import bounded_diagnosis_once_receipt
+        if channel != "telegram.main" or not isinstance(target, Mapping):
+            return False
+        outcome = target.get("health_outcome")
+        if not isinstance(outcome, Mapping) or outcome.get("status") != "diagnosis_blocked":
+            return False
+        diagnostic = bounded_diagnosis_once_receipt(outcome)
+        if not diagnostic:
+            return False
+        # This exception belongs to the built-in owner route. Custom consumer
+        # recipients keep their explicit transport policy.
+        row = self._connection.execute(
+            "SELECT a.payload_json FROM audit_events a "
+            "JOIN incidents i ON i.id=a.incident_id JOIN consumers c ON c.id=i.consumer_id "
+            "WHERE a.incident_id=? AND c.profile_type='builtin' "
+            "AND a.type='health.diagnosis_once_result' "
+            "AND json_extract(a.payload_json,'$.delivery_id')=? ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1",
+            (incident_id, outcome.get("diagnosis_delivery_id")),
+        ).fetchone()
+        if row is None:
+            return False
+        stored = json.loads(row["payload_json"])
+        if any(stored.get(key) != value for key, value in diagnostic.items()):
+            return False
+        # A producer's explicit owner-suppression grant remains authoritative.
+        return self._connection.execute(
+            "SELECT 1 FROM audit_events WHERE incident_id=? AND type='notification_suppressed' "
+            "AND json_extract(payload_json,'$.reason')='internal_detection_scope' LIMIT 1",
+            (incident_id,),
+        ).fetchone() is None
+
     def _quiet_delivery_reason(self, incident_id: str, channel: str, target: Mapping[str, Any] | None) -> str | None:
         # Apply the same contract to every transport and to pre-upgrade queues.
         # Agent work is internal; ordinary business notifications keep their policy.
@@ -3259,10 +3293,30 @@ class NotificationCenter:
             return None
         if self._resolved_card_update_allowed(incident_id, channel, target):
             return None
+        if self._diagnosis_blocked_outcome_allowed(incident_id, channel, target):
+            return None
         return 'quiet_incident_work'
 
     def _delivery_denial_reason(self, incident_id: str, channel: str, target: Mapping[str, Any] | None) -> str | None:
         """Return why one delivery may not be scheduled, or None when it may."""
+        if isinstance(target, Mapping) and "diagnosis_observer" in target:
+            if channel != "gptadmin.agent:" + DIAGNOSIS_OBSERVER_AGENT_JOB:
+                return "diagnosis_observer_channel_mismatch"
+            try:
+                binding, _pending = self._diagnosis_observer_record(incident_id, target["diagnosis_observer"])
+            except (ValidationError, ValueError):
+                return "diagnosis_observer_binding_unconfirmed"
+            terminal = self._connection.execute(
+                "SELECT 1 FROM audit_events WHERE incident_id=? AND type IN ('health.diagnosis_once_result','health.diagnosis_once_stopped') "
+                "AND json_extract(payload_json,'$.delivery_id')=? LIMIT 1", (incident_id, binding["original_delivery_id"])).fetchone()
+            if terminal:
+                return "diagnosis_observer_terminal"
+        outcome = target.get("health_outcome") if isinstance(target, Mapping) else None
+        if (isinstance(outcome, Mapping) and outcome.get("status") == "diagnosis_blocked"
+                and not self._diagnosis_blocked_outcome_allowed(incident_id, channel, target)):
+            # Emergency and pending-question exceptions cannot manufacture a
+            # diagnostic receipt or change its authorized recipient.
+            return "diagnosis_outcome_not_authorized"
         quiet_reason = self._quiet_delivery_reason(incident_id, channel, target)
         if quiet_reason:
             return quiet_reason
@@ -4927,11 +4981,112 @@ class NotificationCenter:
         )
         return {"resolved": True, "resolved_incident": resolved}
 
+    def _diagnosis_observer_record(self, incident_id: str, value: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        from .health_workflow import diagnosis_observer_binding
+        try:
+            binding = diagnosis_observer_binding(value, incident_id)
+        except ValueError as error:
+            raise ValidationError(str(error)) from error
+        rows = self._connection.execute(
+            "SELECT payload_json FROM audit_events WHERE incident_id=? AND type='health.diagnosis_once_pending' "
+            "AND json_extract(payload_json,'$.delivery_id')=? AND json_extract(payload_json,'$.observer.generation')=?",
+            (incident_id, binding["original_delivery_id"], binding["generation"])).fetchall()
+        for row in rows:
+            pending = json.loads(row["payload_json"])
+            if pending.get("observer") == binding:
+                return binding, pending
+        raise ValidationError("diagnosis observer has no persisted admission binding")
+
+    def diagnosis_observer_for_delivery(self, delivery: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Expose only a durable, admitted observer to worker retry handling."""
+        with self._lock:
+            row = self._connection.execute("SELECT * FROM deliveries WHERE id=?", (delivery.get("id"),)).fetchone()
+            if row is None or row["channel"] != "gptadmin.agent:" + DIAGNOSIS_OBSERVER_AGENT_JOB:
+                return None
+            target = json.loads(row["target_json"] or "{}")
+            if "diagnosis_observer" not in target:
+                return None
+            return self._diagnosis_observer_record(row["incident_id"], target["diagnosis_observer"])[0]
+
+    def _cancel_diagnosis_observers(self, incident_id: str, original_delivery_id: str) -> None:
+        self._connection.execute(
+            "UPDATE deliveries SET status='cancelled',updated_at=? WHERE incident_id=? "
+            "AND channel=? AND status IN ('queued','claimed') "
+            "AND json_extract(target_json,'$.diagnosis_observer.original_delivery_id')=?",
+            (time.time(), incident_id, "gptadmin.agent:" + DIAGNOSIS_OBSERVER_AGENT_JOB, original_delivery_id))
+
+    def _record_diagnosis_once_result(self, incident_id: str, delivery_id: str, diagnosis: Mapping[str, Any],
+                                      observer: Mapping[str, Any] | None) -> dict[str, Any]:
+        from .health_workflow import diagnosis_observer_binding
+        original_id = observer["original_delivery_id"] if observer else delivery_id
+        common = {"accepted": True, "resolved": False, "health_workflow": True,
+                  "execution_mode": "diagnosis_once", "autopilot_armed": False, "automatic_continuation": False}
+        with self._lock, self._connection:
+            previous = self._connection.execute(
+                "SELECT 1 FROM audit_events WHERE incident_id=? AND type IN ('health.diagnosis_once_result','health.diagnosis_once_stopped') "
+                "AND json_extract(payload_json,'$.delivery_id')=? LIMIT 1", (incident_id, original_id)).fetchone()
+            if previous:
+                self._cancel_diagnosis_observers(incident_id, original_id)
+                return {**common, "already_observed": True}
+            if diagnosis.get("human_held") is True:
+                self._audit(incident_id, "health.diagnosis_once_stopped", "worker",
+                            {"delivery_id": original_id, "operation_id": diagnosis.get("operation_id"), "session_id": diagnosis.get("session_id")})
+                self._cancel_diagnosis_observers(incident_id, original_id)
+                return {**common, "human_held": True}
+            if diagnosis.get("awaiting_executor") is True:
+                generation = int(observer["generation"]) + 1 if observer else 1
+                binding = diagnosis_observer_binding({
+                    "schema": "notify.diagnosis-observer.v1", "incident_id": incident_id,
+                    "original_delivery_id": original_id, "generation": generation,
+                    **{key: diagnosis.get(key, "") for key in ("operation_id", "harness", "session_id", "model", "input_id", "native_receipt_id")},
+                }, incident_id)
+                prior = self._connection.execute(
+                    "SELECT payload_json FROM audit_events WHERE incident_id=? AND type='health.diagnosis_once_pending' "
+                    "AND json_extract(payload_json,'$.source_delivery_id')=? LIMIT 1", (incident_id, delivery_id)).fetchone()
+                if prior:
+                    binding = json.loads(prior["payload_json"])["observer"]
+                else:
+                    self._audit(incident_id, "health.diagnosis_once_pending", "worker", {
+                        "delivery_id": original_id, "source_delivery_id": delivery_id,
+                        "observer": binding, "receipt": dict(diagnosis)})
+                next_id = self._schedule_delivery(incident_id, "gptadmin.agent:" + DIAGNOSIS_OBSERVER_AGENT_JOB,
+                    f"diagnosis-observe:{original_id}:{binding['generation']}",
+                    time.time() + min(300, 15 * 2 ** min(binding["generation"]-1, 5)),
+                    {"diagnosis_observer": binding})
+                return {**common, "awaiting_executor": True, "observer_delivery_id": next_id, "outcome_delivery_id": None}
+            self._audit(incident_id, "health.diagnosis_once_result", "worker", {"delivery_id": original_id, **diagnosis})
+            self._cancel_diagnosis_observers(incident_id, original_id)
+            outcome_id = self.schedule_health_outcome(incident_id, "diagnosis_blocked", "diagnosis-once")
+            return {**common, "outcome_delivery_id": outcome_id}
+
     def record_agent_job_result(self, incident_id: str, delivery_id: str, job_name: str, receipt: Mapping[str, Any], health_context: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Persist a bounded terminal agent-job receipt without raw command output."""
         if self.get_incident(incident_id) is None:
             raise ValidationError("incident not found")
         result = receipt.get("agent_receipt") if isinstance(receipt.get("agent_receipt"), Mapping) else {}
+        from .health_workflow import bounded_diagnosis_once_receipt
+        row = self._connection.execute("SELECT * FROM deliveries WHERE id=? AND incident_id=?", (delivery_id, incident_id)).fetchone()
+        observer = None
+        pending = None
+        if row is not None and job_name == HEALTH_DIAGNOSIS_AGENT_JOB:
+            target = json.loads(row["target_json"] or "{}")
+            if "diagnosis_observer" in target:
+                observer, pending = self._diagnosis_observer_record(incident_id, target["diagnosis_observer"])
+                if row["channel"] != "gptadmin.agent:" + DIAGNOSIS_OBSERVER_AGENT_JOB:
+                    raise ValidationError("diagnosis observer channel does not match")
+        identity_matches = not observer or all(result.get(key) == observer[key] for key in ("operation_id", "session_id", "harness", "model"))
+        if (job_name == HEALTH_DIAGNOSIS_AGENT_JOB and result.get("execution_mode") == "diagnosis_once"
+                and result.get("human_held") is True and identity_matches and row is not None):
+            return self._record_diagnosis_once_result(incident_id, delivery_id, result, observer)
+        diagnosis_once = (bounded_diagnosis_once_receipt(result)
+                          if job_name == HEALTH_DIAGNOSIS_AGENT_JOB and receipt.get("status") == "completed" and identity_matches else {})
+        if observer and (not diagnosis_once or any(observer.get(key) and diagnosis_once.get(key) != observer[key]
+                                                for key in ("input_id", "native_receipt_id"))):
+            # A completed observer process with missing/rejected proof cannot
+            # finish the diagnosis or change its native identity. A later GET
+            # generation may reconcile it; admission is never retried.
+            diagnosis_once = {**pending["receipt"], "awaiting_executor": True, "native_status": "unknown", "diagnosis": ""}
+            result = diagnosis_once
         classification = result.get('classification')
         if isinstance(classification, Mapping) and classification.get('class') in {'log','repair','important','emergency'}:
             # Classification is audit context, never a source-health verdict,
@@ -4950,7 +5105,7 @@ class NotificationCenter:
             and bool(str(result.get("harness") or "").strip())
             and type(result.get("notify_user")) is not bool
         )
-        if job_name == HEALTH_DIAGNOSIS_AGENT_JOB and self.health_notification_review_required(incident_id) and not pending_observer:
+        if job_name == HEALTH_DIAGNOSIS_AGENT_JOB and self.health_notification_review_required(incident_id) and not pending_observer and not diagnosis_once:
             # Only a real boolean false suppresses delivery. Missing/invalid
             # judgement fails open for operator review, never hides a failure.
             decision = {"notify_user": result.get("notify_user") is not False,
@@ -4986,6 +5141,8 @@ class NotificationCenter:
             "verification_id": self._health_text(result.get("verification_id") or "", 128),
             "observed_state": self._health_text(result.get("observed_state") or "", 32),
         }
+        if diagnosis_once:
+            summary.update(diagnosis_once)
         selection = context.get("selection") if isinstance(context.get("selection"), Mapping) else {}
         execution = selection.get("execution") if isinstance(selection, Mapping) else {}
         if isinstance(selection, Mapping):
@@ -4996,7 +5153,7 @@ class NotificationCenter:
             summary["reasoning"] = self._health_text(execution.get("reasoning") or result.get("reasoning") or "", 16)
             summary["topic"] = self._health_text(execution.get("topic") or result.get("topic") or "", 64)
         with self._lock, self._connection:
-            event_type = "agent_job_failed" if summary["status"] == "failed" else "agent_job_completed"
+            event_type = ("health.diagnosis_once_observer_failed" if observer else "agent_job_failed") if summary["status"] == "failed" else "agent_job_completed"
             self._audit(incident_id, event_type, "worker", summary)
             if job_name == HEALTH_DIAGNOSIS_AGENT_JOB and self._explicit_agent_prelaunch_negative(receipt, incident_id):
                 delivery = self._connection.execute('SELECT incident_id,channel,result_json FROM deliveries WHERE id=?',(delivery_id,)).fetchone()
@@ -5010,7 +5167,7 @@ class NotificationCenter:
                     self._connection.execute('UPDATE deliveries SET result_json=? WHERE id=? AND result_json IS NULL',
                         (json.dumps(proof,sort_keys=True),delivery_id))
                     self._audit(incident_id,'agent_job_prelaunch_not_attempted','worker',proof)
-        if job_name in {"health-diagnosis", HEALTH_REMEDIATION_AGENT_JOB} and summary.get("session_id") and summary.get("harness"):
+        if job_name in {"health-diagnosis", HEALTH_REMEDIATION_AGENT_JOB} and summary.get("session_id") and summary.get("harness") and not observer:
             # The run-time session callback already posted this durable link
             # with the receipt's full model route (e.g. "provider/model") and
             # actor="agent-herder". Replay the exact same payload so the
@@ -5028,6 +5185,8 @@ class NotificationCenter:
                 stage=job_name,
                 model=self._health_text(result.get("model") or summary.get("model") or "", 256),
             )
+        if diagnosis_once:
+            return self._record_diagnosis_once_result(incident_id, delivery_id, diagnosis_once, observer)
         if job_name == HEALTH_DIAGNOSIS_AGENT_JOB and str(result.get("path") or "") == "repair-first" and summary["status"] == "completed":
             # One executor session repaired the consumer itself; its outcome
             # still has to pass the independent-verification gate.
@@ -5084,7 +5243,17 @@ class NotificationCenter:
             )
             if incident is None or (original is None and not manual_outcome):
                 return None
-            if self.health_notification_review_required(incident_id) and self.original_telegram_card(incident_id) is None:
+            diagnostic = None
+            if status == "diagnosis_blocked":
+                row = self._connection.execute(
+                    "SELECT payload_json FROM audit_events WHERE incident_id=? "
+                    "AND type='health.diagnosis_once_result' ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                    (incident_id,),
+                ).fetchone()
+                if row is None or incident.get("notifications_muted"):
+                    return None
+                diagnostic = json.loads(row["payload_json"])
+            if diagnostic is None and self.health_notification_review_required(incident_id) and self.original_telegram_card(incident_id) is None:
                 if status in {'failed', 'unknown', 'interrupted'} and not self.health_notification_decision(incident_id):
                     self._audit(incident_id, 'health_notification_decision', 'worker',
                         {'notify_user': True, 'reason': 'Диагностика не завершилась. Нужна проверка причины.'})
@@ -5097,6 +5266,9 @@ class NotificationCenter:
             if incident["state"] == "resolved" and status not in {"resolved", "recovered", 'phase_changed'}:
                 return None
             outcome: dict[str, Any] = {"status": status}
+            if diagnostic is not None:
+                outcome.update({name: value for name, value in diagnostic.items() if name != "delivery_id"})
+                outcome["diagnosis_delivery_id"] = diagnostic["delivery_id"]
             row = self._connection.execute(
                 "SELECT target_json FROM deliveries WHERE incident_id = ? AND channel = 'telegram.main' "
                 "AND json_type(target_json, '$.health_session') = 'object' ORDER BY created_at DESC, rowid DESC LIMIT 1",
@@ -6693,6 +6865,22 @@ class NotificationCenter:
             instruction = instruction_for_delivery(self, str(incident["project"]))
             if instruction:
                 payload["operator_instruction"] = instruction
+        outcome = payload.get("health_outcome")
+        if isinstance(outcome, Mapping) and outcome.get("status") == "diagnosis_blocked":
+            from .health_workflow import bounded_diagnosis_once_receipt
+            diagnostic = bounded_diagnosis_once_receipt(payload.get("target", {}).get("health_outcome"))
+            if diagnostic:
+                # A queued diagnosis belongs to its accepted session, even if
+                # another launch has become the incident's latest session.
+                payload["health_outcome"].update(diagnostic)
+                session_key = urllib.parse.quote(f"{diagnostic['harness']}:{diagnostic['session_id']}", safe="")
+                session = {name: diagnostic[name] for name in ("harness", "session_id", "model")}
+                session["session_url"] = "https://agent.bezrabotnyi.com/#/session/" + session_key
+                payload["ai_session"] = session
+                payload.pop("native_progress", None)
+                for member in payload.get("group_members", []):
+                    if member.get("id") == incident["id"]:
+                        member["session"] = session
         return payload
 
     def mark_dispatcher_healthy(self) -> None:

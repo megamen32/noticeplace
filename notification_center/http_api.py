@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 from .agentcall_phone import AgentCallPhoneAdapter
 from .android_phone import AndroidPhoneAdapter, AndroidPhoneConfig
 from .core import (CONNECTION_TEST_EVENT, RECONCILIATION_PENDING,
+                   DIAGNOSIS_OBSERVER_AGENT_JOB, HEALTH_DIAGNOSIS_AGENT_JOB,
                    AuthorizationError, IdempotencyConflict, NotificationCenter,
                    NotificationCenterError, ValidationError)
 from .gptadmin_phone import GptAdminPhoneAdapter
@@ -1632,6 +1633,11 @@ class DeliveryWorker:
                 return
             elif str(delivery["channel"]).startswith("gptadmin.agent:"):
                 job_name = str(delivery["channel"])[len("gptadmin.agent:"):]
+                observer_job = job_name == DIAGNOSIS_OBSERVER_AGENT_JOB
+                # Persisted observer work must fail closed on workers released
+                # before this intent existed, including after a rollback.
+                if observer_job:
+                    job_name = HEALTH_DIAGNOSIS_AGENT_JOB
                 adapter = self._agent_jobs.get(job_name)
                 if adapter is None:
                     raise RuntimeError(f"GPTAdmin agent job adapter is not configured: {job_name}")
@@ -1646,7 +1652,7 @@ class DeliveryWorker:
                 ):
                     return
                 agent_reserved = True
-                if job_name in {"health-diagnosis", "health-remediation"} and callable(getattr(adapter, "send_with_progress", None)):
+                if not observer_job and job_name in {"health-diagnosis", "health-remediation"} and callable(getattr(adapter, "send_with_progress", None)):
                     receipt = adapter.send_with_progress(
                         payload,
                         str(delivery["delivery_key"]),
@@ -1666,6 +1672,16 @@ class DeliveryWorker:
                     receipt,
                     payload.get("health_context") if isinstance(payload.get("health_context"), dict) else None,
                 )
+                if observer_job and workflow_result.get("awaiting_executor") is True:
+                    # The read attempt was consumed and the next observation
+                    # is durable. A failed helper process is not a failed
+                    # native admission and must not trigger failure neighbours.
+                    self._center.complete_delivery(
+                        delivery["id"], "sent",
+                        claimed_at=delivery.get("claimed_at"), attempt=delivery.get("attempt"),
+                        schedule_failure_neighbours=False,
+                    )
+                    return
                 if job_name == "health-remediation" and str(receipt.get("status") or "") == "completed" and workflow_result.get("health_workflow") is not False and workflow_result.get("accepted") is not True:
                     self._center.complete_delivery(
                         delivery["id"], "failed", "Health remediation did not produce a resolved receipt",
@@ -1719,6 +1735,15 @@ class DeliveryWorker:
                 self._center.complete_delivery(delivery["id"], "cancelled", str(error), claimed_at=delivery.get("claimed_at"), attempt=delivery.get("attempt"))
                 return
             from .gptadmin_agent import GptAdminAdmissionUnavailable
+            observer = self._center.diagnosis_observer_for_delivery(delivery)
+            if observer is not None:
+                # This delivery can only read its admitted native operation.
+                # Reconcile the same Hub idempotency key after transport loss;
+                # do not classify it as a failed native launch or contact users.
+                delay = min(300, 5 * (2 ** min(int(delivery["attempt"]), 6)))
+                self._center.complete_delivery(delivery["id"], "retry", "Diagnostic observation transport is unavailable", delay,
+                    claimed_at=delivery.get("claimed_at"), attempt=delivery.get("attempt"), schedule_failure_neighbours=False)
+                return
             if agent_reserved and not isinstance(error, GptAdminAdmissionUnavailable):
                 self._center.complete_delivery(
                     delivery['id'], 'uncertain', str(error),

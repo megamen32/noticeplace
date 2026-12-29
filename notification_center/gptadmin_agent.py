@@ -15,7 +15,12 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .health_workflow import HEALTH_EXECUTION_PROFILE, bounded_health_execution, sanitize_bounded_text
+from .health_workflow import (
+    HEALTH_EXECUTION_PROFILE,
+    bounded_diagnosis_once_receipt,
+    bounded_health_execution,
+    sanitize_bounded_text,
+)
 from .source_gate import source_chain
 
 
@@ -90,6 +95,11 @@ def _agent_job_event(job_id: str, payload: Mapping[str, Any], delivery_key: str 
         from .agent_job_helper import _source_check_continuation
         event['source_check_continuation'] = _source_check_continuation(
             target['source_check_continuation'], str(incident.get('id') or ''))
+    if isinstance(target, Mapping) and "diagnosis_observer" in target:
+        if job_id != "health-diagnosis" or not delivery_key or "source_check_continuation" in target:
+            raise RuntimeError("diagnosis observer requires its health-diagnosis delivery")
+        from .health_workflow import diagnosis_observer_binding
+        event["diagnosis_observer"] = diagnosis_observer_binding(target["diagnosis_observer"], str(incident.get("id") or ""))
     health_context = payload.get("health_context")
     if isinstance(health_context, dict):
         bounded_health: dict[str, Any] = {
@@ -496,6 +506,13 @@ class GptAdminAgentJobAdapter:
         if type(parsed_stdout.get('notify_user')) is bool:
             receipt['notify_user'] = parsed_stdout['notify_user']
             receipt['notification_reason'] = _safe_health_ref(parsed_stdout.get('notification_reason') or '', 500)
+        if parsed_stdout.get("execution_mode") == "diagnosis_once":
+            receipt["execution_mode"] = "diagnosis_once"
+            receipt["operation_id"] = _safe_health_ref(parsed_stdout.get("operation_id") or "", 256)
+            if parsed_stdout.get("human_held") is True:
+                receipt["human_held"] = True
+        if job.get("status") == "completed":
+            receipt.update(bounded_diagnosis_once_receipt(parsed_stdout))
         return receipt
 
     def _open(self, request: urllib.request.Request, timeout: float) -> dict[str, Any]:
