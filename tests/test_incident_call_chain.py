@@ -169,13 +169,16 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(1,health['calls']['telegram.call']['failures_since'])
 
     def test_missed_summary(self):
-        def fail(payload):
-            raise RuntimeError('AgentCall bridge rejected the call: device offline +12025550147')
-        self.worker._android_phone.phone_call=fail
+        from notification_center.agentcall_phone import AgentCallPhoneAdapter
+        def reject(path, body, timeout):
+            self.calls.append('phone')
+            return b'{"ok":false,"error":"device offline +12025550147 token=private"}'
+        self.worker._android_phone=AgentCallPhoneAdapter('fake',requester=reject)
         self.start(); self.step(); self.step(); self.step()
         phone=self.rows()[-1]
         for field in ('last_error','result_json'):
             self.assertIn('device offline',phone[field]); self.assertNotIn('202555',phone[field])
+            self.assertNotIn('private',phone[field])
         with patch('time.time',return_value=time.time()+181):
             self.step(); self.step()
         from notification_center.http_api import TelegramSender, TelegramActionCodec
@@ -185,6 +188,7 @@ class ChainTests(unittest.TestCase):
         with patch('urllib.request.urlopen',return_value=response) as network:
             for row in self.center.claim_due_deliveries(time.time()+182,channel_group='message'): self.worker.deliver(row)
         network.assert_called_once()
+        self.assertEqual(['matrix','telegram','phone'],self.calls)
         request=network.call_args.args[0]
         self.assertTrue(request.full_url.endswith('/sendMessage'))
         data=urllib.parse.parse_qs(request.data.decode())
