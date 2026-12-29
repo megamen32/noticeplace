@@ -715,6 +715,7 @@ def _dashboard(snapshot: dict[str, Any], csrf: str) -> str:
     runtime_settings = snapshot.get("runtime_settings", {})
     setting_labels = {
         "call_repeat_min_interval_seconds": "Пауза между звонками об одной проблеме (сек.)",
+        "call_uncertain_delay_seconds": "Пауза до следующего канала при неизвестном исходе (сек.)",
         "matrix_call_critical_escalation_seconds": "Matrix critical call delay (s)",
         "matrix_call_emergency_escalation_seconds": "Matrix emergency call delay (s)",
         "android_phone_call_escalation_seconds": "Android phone call delay (s)",

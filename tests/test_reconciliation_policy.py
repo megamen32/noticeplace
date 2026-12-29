@@ -10,6 +10,12 @@ from notification_center.reconciliation_policy import reconciliation_decision
 
 
 class ReconciliationPolicyTests(unittest.TestCase):
+    def test_call_chain_max_age_is_one_hour_and_inclusive_at_expiry(self):
+        from notification_center.call_outcomes import call_chain_is_fresh, next_action
+        self.assertTrue(call_chain_is_fresh(100, 3699, 3600))
+        self.assertFalse(call_chain_is_fresh(100, 3700, 3600))
+        self.assertEqual('stop', next_action('open', 'failed', {'outcome':'unconfirmed'}, False, 86400, 0, True))
+
     def test_backoff_and_terminal_deadline(self):
         self.assertEqual((True, 5), reconciliation_decision(0, 0, 0))
         self.assertEqual((False, 30), reconciliation_decision(0, 4, 1))
@@ -41,7 +47,7 @@ class ReconciliationPolicyTests(unittest.TestCase):
                              for i in range(1800)}
                 self.audit = 0
 
-            def reconciliation_pending_deliveries(self, limit, channels):
+            def reconciliation_pending_deliveries(self, limit, channels, now=None):
                 result = []
                 for row in self.rows.values():
                     if row["status"] != "reconciliation_pending":
@@ -84,4 +90,48 @@ class ReconciliationPolicyTests(unittest.TestCase):
         self.assertEqual(1800, sum(r["status"] == "failed" for r in center.rows.values()))
         self.assertEqual(0, sum(r["status"] == "sent" for r in center.rows.values()))
         self.assertLessEqual(center.audit, 1800 * 7)
+
+    def test_real_center_returns_due_rows_even_when_oldest_twenty_are_waiting(self):
+        from notification_center.core import NotificationCenter
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            center = NotificationCenter(Path(tmp) / 'db',
+                {'producer': {'project': 'test', 'max_severity': 'emergency'}}, default_quiet_hours=[])
+            event = {'schema':'notify.event.v1','project':'test','recipient':'fixture','kind':'incident',
+                     'severity':'critical','title':'fixture','body':'fixture','dedup_key':'fixture'}
+            incident = center.create_event('producer', 'fixture', event)['incident_id']
+            ids = [center._schedule_delivery(incident, 'gptadmin.agent:test', f'fixture-{i}', 0, {})
+                   for i in range(21)]
+            with center._connection:
+                for index, delivery_id in enumerate(ids):
+                    center._connection.execute(
+                        "UPDATE deliveries SET status='reconciliation_pending',created_at=100,updated_at=?,result_json=? WHERE id=?",
+                        (100 + index, json.dumps({'_reconciliation': {'checks': 1,
+                            'next_at': 900 if index < 20 else 200}}), delivery_id))
+            rows = center.reconciliation_pending_deliveries(1, ['gptadmin.agent:test'], now=300)
+            self.assertEqual([ids[-1]], [row['id'] for row in rows])
+
+    def test_expired_delivery_without_any_reconcile_adapter_closes_without_followup(self):
+        from notification_center.core import NotificationCenter
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            center = NotificationCenter(Path(tmp) / 'db',
+                {'producer': {'project': 'test', 'max_severity': 'emergency'}}, default_quiet_hours=[])
+            event = {'schema':'notify.event.v1','project':'test','recipient':'fixture','kind':'incident',
+                     'severity':'critical','title':'fixture','body':'fixture','dedup_key':'fixture'}
+            created = center.create_event('producer', 'fixture', event)
+            incident, delivery_id = created['incident_id'], created['initial_delivery_id']
+            with center._connection:
+                center._connection.execute("UPDATE deliveries SET status='reconciliation_pending',created_at=1,result_json='{}' WHERE id=?",(delivery_id,))
+            worker = DeliveryWorker.__new__(DeliveryWorker)
+            worker._center, worker._call_adapters, worker._message_adapters = center, {}, {}
+            worker._agent_jobs, worker._matrix_call = {}, None
+            with patch('notification_center.http_api.time.time', return_value=90000):
+                self.assertEqual(1, worker.reconcile_pending())
+            self.assertEqual('failed', center._connection.execute('SELECT status FROM deliveries WHERE id=?',(delivery_id,)).fetchone()[0])
+            self.assertEqual(0, center._connection.execute("SELECT count(*) FROM deliveries WHERE delivery_key LIKE '%:calls-missed'").fetchone()[0])
 

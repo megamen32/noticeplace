@@ -229,9 +229,10 @@ def expire_verification_requests(center, *, now=None, limit=20):
             if continuation:
                 center._connection.execute('UPDATE incident_lifecycle SET continuation_json=? WHERE incident_id=?',
                     (json.dumps(continuation,sort_keys=True),row['incident_id']))
-            center._audit(row['incident_id'],'health.verification_expired','server-clock',
-                          dict(request_id=old['request_id'],generation=old['generation'],
-                               continuation_delivery_id=(continuation or {}).get('delivery_id')))
+            if str(old['verification_state']) != 'unknown':
+                center._audit(row['incident_id'],'health.verification_expired','server-clock',
+                              dict(request_id=old['request_id'],generation=old['generation'],
+                                   continuation_delivery_id=(continuation or {}).get('delivery_id')))
     return report
 
 
@@ -809,6 +810,7 @@ def check(center, token, incident_id, key, body):
 def _accept_check(center, token, incident_id, key, body, row, encoded):
     """Caller holds the center lock and transaction; receipt and effect are atomic."""
     state = body['observed_state']
+    previous_receipt = json.loads(row['last_check_receipt_json']) if row['last_check_receipt_json'] else {}
     bind_source(center, token, row, allow_legacy_consumer_verifier=True)
     result=dict(incident_id=incident_id,request_id=row['request_id'],generation=row['generation'],observed_state=state)
     if 'observed_at' in body:
@@ -864,5 +866,6 @@ def _accept_check(center, token, incident_id, key, body, row, encoded):
        json.dumps(receipt,sort_keys=True),now if pending else row['verification_requested_at'],
        now+60+VERIFICATION_TTL_SECONDS if pending else row['verification_deadline'],incident_id))
     center._connection.execute('INSERT INTO incident_check_receipts VALUES (?,?,?,?)',(key,row['request_id'],encoded,json.dumps(result,sort_keys=True)))
-    center._audit(incident_id,'health.source_check',principal(center,token),{**result,'evidence_refs':center._health_value(body.get('evidence_refs') or [])})
+    if previous_receipt.get('result', {}).get('observed_state') != state:
+        center._audit(incident_id,'health.source_check',principal(center,token),{**result,'evidence_refs':center._health_value(body.get('evidence_refs') or [])})
     return result

@@ -846,6 +846,10 @@ class NotificationCenter:
                 "CREATE INDEX IF NOT EXISTS audit_events_incident_type_created "
                 "ON audit_events(incident_id, type, created_at)"
             )
+            self._connection.execute(
+                "CREATE INDEX IF NOT EXISTS audit_events_type_created "
+                "ON audit_events(type, created_at)"
+            )
             self._ensure_builtin_profiles()
 
     def _ensure_builtin_profiles(self) -> None:
@@ -3667,11 +3671,11 @@ class NotificationCenter:
             expire_verification_requests(self, limit=20)
             from .retention import close_silent_incidents
             close_silent_incidents(self._connection, batch_size=100)
-            worker = RetentionWorker(self._connection,batch_size=100)
+            worker = RetentionWorker(self._connection,batch_size=1000)
             from .history_compaction import compact_event_details
             compact_event_details(self._connection,cutoff=time.time()-worker._effective_days()*86400,batch_size=100)
             from .maintenance_expiry import maintain_expiry
-            maintain_expiry(self._connection, dry_run=False, batch_size=100)
+            maintain_expiry(self._connection, dry_run=False, batch_size=1000)
             return worker.run_batch(dry_run=False)
 
     def claim_due_deliveries(self, now_epoch: float | None = None, limit: int = 20, lease_seconds: float = 60, channel_group: str | None = None, delivery_id: str | None = None) -> list[dict[str, Any]]:
@@ -3690,6 +3694,9 @@ class NotificationCenter:
         if channel_group not in channel_filters:
             raise ValidationError("unsupported delivery channel group")
         with self._lock, self._connection:
+            if channel_group in (None, 'call'):
+                from .call_outcomes import resume_pending
+                resume_pending(self)
             # Age in the database clock domain: python time may be mocked, the
             # delivery rows are not.
             db_now = float(self._connection.execute("SELECT strftime('%s','now')").fetchone()[0])
@@ -3730,17 +3737,21 @@ class NotificationCenter:
                 result.append(dict(claimed))
             return result
 
-    def reconciliation_pending_deliveries(self, limit: int = 20, channels: list[str] | None = None) -> list[dict[str, Any]]:
+    def reconciliation_pending_deliveries(self, limit: int = 20, channels: list[str] | None = None, now: float | None = None) -> list[dict[str, Any]]:
         """Return bounded readback work without reopening an external send."""
+        now = time.time() if now is None else float(now)
         with self._lock:
-            if channels is not None and not channels:
-                return []
-            channel_filter = " AND d.channel IN (" + ",".join("?" for _ in channels) + ")" if channels is not None else ""
+            channel_filter = ("(d.channel IN (" + ",".join("?" for _ in channels) + ") OR d.created_at<=?)"
+                              if channels else "d.created_at<=?")
+            channel_params = (*(channels or []), now - 86400) if channels else (now - 86400,)
             rows = self._connection.execute(
                 "SELECT d.*, i.consumer_id FROM deliveries d JOIN incidents i ON i.id=d.incident_id "
-                "WHERE d.status = ? AND i.state != 'discarded' " + channel_filter +
-                " ORDER BY d.updated_at, d.rowid LIMIT ?",
-                (RECONCILIATION_PENDING, *(channels or []), max(1, min(int(limit), 100))),
+                "WHERE " + channel_filter + " AND d.status = ? AND i.state != 'discarded' "
+                "AND (d.created_at<=? OR json_extract(d.result_json, '$._reconciliation.next_at') IS NULL "
+                "OR json_extract(d.result_json, '$._reconciliation.next_at')<=?) "
+                "ORDER BY CASE WHEN d.created_at<=? THEN 0 ELSE 1 END, d.updated_at, d.rowid LIMIT ?",
+                (*channel_params, RECONCILIATION_PENDING, now - 86400, now, now - 86400,
+                 max(1, min(int(limit), 100))),
             ).fetchall()
             return [dict(row) for row in rows]
 
@@ -3785,7 +3796,7 @@ class NotificationCenter:
             row = self._connection.execute(
                 "SELECT d.*, i.project, i.recipient, i.dedup_key, i.collapse_key FROM deliveries d JOIN incidents i ON i.id=d.incident_id WHERE d.id=?", (delivery_id,),
             ).fetchone()
-            if row is not None and str(row["channel"]).startswith("telegram.") and not str(row["channel"]).endswith(".call"):
+            if row is not None and str(row["channel"]).startswith("telegram.") and not str(row["channel"]).endswith(".call") and not row['delivery_key'].endswith(':calls-missed'):
                 owner_id = self.telegram_card_owner(str(row['incident_id']))
                 owner = self.get_incident(owner_id) or {}
                 from .incident_card import setting
@@ -3880,7 +3891,7 @@ class NotificationCenter:
         key = self._call_problem_key(row)
         previous = self._connection.execute("SELECT last_attempt_at,last_delivery_id FROM call_problem_budgets WHERE scope_key=?", (key,)).fetchone()
         from .incident_call_chain import continuation, metadata, intended
-        if continuation(self, row, previous):
+        if continuation(self, row, previous, now):
             self._connection.execute('UPDATE call_problem_budgets SET last_delivery_id=? WHERE scope_key=?', (row['id'],key))
             self._audit(str(row['incident_id']), 'call_chain_continued', 'policy', {'delivery_id':row['id']})
             return True
@@ -4030,7 +4041,7 @@ class NotificationCenter:
         safe_error = " ".join((error or "").replace("\x00", "").splitlines())[-1000:] or None
         with self._lock, self._connection:
             row = self._connection.execute(
-                "SELECT d.id, d.status, d.claimed_at, d.attempt, d.incident_id, d.channel, d.delivery_key, "
+                "SELECT d.id, d.status, d.claimed_at, d.attempt, d.incident_id, d.channel, d.delivery_key, d.updated_at, "
                 "d.policy_step_id, d.repeat_number, d.target_json, i.state, i.consumer_id, "
                 "i.consumer_policy_revision, i.event_type "
                 "FROM deliveries d JOIN incidents i ON i.id = d.incident_id WHERE d.id = ?", (delivery_id,),
@@ -4041,6 +4052,9 @@ class NotificationCenter:
                 return
             from .incident_call_chain import metadata, receipt_projection, advance, fallback_evidence
             chain = metadata(row)
+            if chain and reconciliation and outcome == RECONCILIATION_PENDING:
+                # Query-only readback must not restart the grace period.
+                now = row['updated_at']
             if chain is not None and str(row['status']) not in {'claimed','sending',RECONCILIATION_PENDING}:
                 return
             if (chain is not None and 'fenced_plan' in chain and row['channel'] in {'matrix.call','telegram.call'}
@@ -4111,7 +4125,7 @@ class NotificationCenter:
             if outcome == 'sent' and isinstance(result, Mapping) and result.get('card_deleted'):
                 self._audit(str(row['incident_id']), 'telegram_card_deleted', 'worker',
                             {'chat_id': result['chat_id'], 'message_id': result['message_id'], 'delivery_id': delivery_id})
-            if outcome == 'sent' and str(row['channel']).startswith('telegram.') and not str(row['channel']).endswith('.call') and isinstance(result, Mapping) and result.get('message_id') and not result.get('card_deleted'):
+            if outcome == 'sent' and str(row['channel']).startswith('telegram.') and not str(row['channel']).endswith('.call') and not row['delivery_key'].endswith(':calls-missed') and isinstance(result, Mapping) and result.get('message_id') and not result.get('card_deleted'):
                 if not result.get('coalesced'):
                     self._connection.execute("UPDATE incidents SET telegram_card_updated_at=?,telegram_card_projection=COALESCE(?,telegram_card_projection) WHERE id=?",
                                              (now, result.get('card_projection'), self.telegram_card_owner(str(row['incident_id']))))
@@ -4636,7 +4650,7 @@ class NotificationCenter:
             owner_id = self.telegram_card_owner(incident_id)
             rows = self._connection.execute(
                 "SELECT result_json FROM deliveries WHERE incident_id IN (SELECT id FROM incidents WHERE id=? OR telegram_card_owner_id=?) AND status='sent' "
-                "AND (channel LIKE 'telegram.%' AND channel NOT LIKE '%.call') ORDER BY updated_at, rowid", (owner_id, owner_id),
+                "AND delivery_key NOT LIKE '%:calls-missed' AND (channel LIKE 'telegram.%' AND channel NOT LIKE '%.call') ORDER BY updated_at, rowid", (owner_id, owner_id),
             ).fetchall()
         card = None
         for row in rows:
@@ -7172,7 +7186,7 @@ class NotificationCenter:
         if (info.st_dev, info.st_ino) != (device, inode):
             raise ValueError("active SQLite store identity changed")
 
-    def _readonly_service_probe(self) -> tuple[dict[str, int], dict[str, str]]:
+    def _readonly_service_probe(self) -> tuple[dict[str, int], dict[str, str], dict]:
         """Read the same committed SQLite store when only the writer lock is busy."""
         if self._health_sqlite_identity is None:
             raise ValueError("independent health probe requires an existing SQLite runtime")
@@ -7191,10 +7205,12 @@ class NotificationCenter:
             if opened is None or Path(opened[2]) != path:
                 raise ValueError("active SQLite store path changed")
             counts = self._service_delivery_counts(reader)
+            from .call_outcomes import call_health
+            voice = call_health(reader)
             self._verify_health_sqlite_identity()
             if time.monotonic() >= deadline:
                 raise TimeoutError("SQLite health query deadline exceeded")
-        return counts, _store_observation(False, str(path))
+        return counts, _store_observation(False, str(path)), voice
 
     def service_health(self) -> dict[str, Any]:
         """Bounded watchdog probe; historical card audits are not a liveness check.
@@ -7207,11 +7223,14 @@ class NotificationCenter:
         active_store = None
         counts = {}
         storage_probe = "unavailable"
+        from .call_outcomes import call_health
+        voice = {'calls': {}, 'calls_ok': False}
         acquired = self._lock.acquire(timeout=0.25)
         try:
             if acquired:
                 self._verify_health_sqlite_identity()
                 counts = self._service_delivery_counts(self._connection)
+                voice = call_health(self._connection)
                 self._verify_health_sqlite_identity()
                 if self._store_transport is not None:
                     active_store = _store_observation(True, None)
@@ -7221,7 +7240,7 @@ class NotificationCenter:
                 storage_ready = True
                 storage_probe = "primary"
             elif self._health_sqlite_identity is not None:
-                counts, active_store = self._readonly_service_probe()
+                counts, active_store, voice = self._readonly_service_probe()
                 storage_ready = True
                 storage_probe = "sqlite_readonly"
         except (sqlite3.Error, OSError, ValueError):
@@ -7234,6 +7253,7 @@ class NotificationCenter:
         attention = bool(counts.get(RECONCILIATION_PENDING, 0) or counts.get('uncertain', 0) or counts.get('sending', 0))
         return {
             'schema': 'notify.health.v1', 'service': 'notification-center',
+            **voice,
             'status': 'ok' if service_ready and not attention else 'degraded',
             'service_ready': service_ready, 'storage_ready': storage_ready,
             'dispatcher_ready': dispatcher_ready,
@@ -7250,6 +7270,8 @@ class NotificationCenter:
 
     def health(self) -> dict[str, Any]:
         """Probe durable dependencies and return only safe externally visible state."""
+        from .call_outcomes import call_health
+        voice = {'calls': {}, 'calls_ok': False}
         storage_ready = False
         queued: int | None = None
         sending: int | None = None
@@ -7262,6 +7284,7 @@ class NotificationCenter:
                 queued = self._connection.execute("SELECT COUNT(*) AS count FROM deliveries WHERE status = 'queued'").fetchone()["count"]
                 sending = self._connection.execute("SELECT COUNT(*) AS count FROM deliveries WHERE status = 'sending'").fetchone()["count"]
                 uncertain = 0
+                voice = call_health(self._connection)
                 reconciliation_pending = self._connection.execute(
                     "SELECT COUNT(*) AS count FROM deliveries WHERE status = ?",
                     (RECONCILIATION_PENDING,),
@@ -7370,6 +7393,7 @@ class NotificationCenter:
         ready = storage_ready and dispatcher_ready and sending == 0 and reconciliation_pending == 0 and reconciliation_required == 0
         return {
             "schema": "notify.health.v1",
+            **voice,
             "service": "notification-center",
             "status": "ok" if ready else "degraded",
             "storage_ready": storage_ready,
