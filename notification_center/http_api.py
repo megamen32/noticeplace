@@ -3926,8 +3926,10 @@ def gptadmin_agent_jobs_from_environment() -> dict[str, Any]:
         if not isinstance(job_id, str) or not isinstance(value, dict):
             raise RuntimeError("each GPTAdmin agent job must be a named object")
         if job_id in ('health-diagnosis', 'health-remediation'):
-            # Agent Herder pulls repair jobs over /v1/repair-jobs.
-            raise RuntimeError(f"{job_id} is pulled by the repair worker, not pushed")
+            # Pulled over /v1/repair-jobs. A leftover setting must not stop alarms.
+            print(f"warning: {job_id} in NOTIFY_GPTADMIN_AGENT_JOBS_JSON is ignored: "
+                  "the repair worker pulls it", file=sys.stderr, flush=True)
+            continue
         result[job_id] = GptAdminAgentJobAdapter(
             job_id,
             str(value.get("url") or ""),
