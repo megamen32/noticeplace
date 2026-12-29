@@ -624,7 +624,7 @@ class AdminConsoleTests(unittest.TestCase):
         for plan in (b"observe: Observe latest", b"repair: Repair latest", b"verify: Verify latest"):
             self.assertIn(plan, page)
 
-    def test_health_history_does_not_claim_three_plans_for_incomplete_audit(self) -> None:
+    def test_health_history_shows_only_complete_plan_entries(self) -> None:
         center = self.store._consumer_notification_center()
         workflow = HealthWorkflow(center, callback_secret="x" * 32)
         created = workflow.intake_signal(
@@ -642,18 +642,15 @@ class AdminConsoleTests(unittest.TestCase):
                 "signal_type": "disk",
             },
         )
-        center.record_health_update(
-            created["incident_id"],
-            "admin-health-incomplete-plans",
-            "health.plans_attached",
-            {"plans": [{"plan_id": "only", "title": "Only"}]},
-            actor="legacy",
-        )
-
-        status, page = self._request("GET", f"/admin/?history={created['incident_id']}")
-        self.assertEqual(200, status)
-        self.assertNotIn(b"Health plans (3)", page)
-        self.assertNotIn(b"only: Only", page)
+        for key, plan, shown in (("without-id", {"title": "Only"}, False),
+                                 ("complete", {"plan_id": "only", "title": "Only"}, True)):
+            with self.subTest(key):
+                center.record_health_update(created["incident_id"], key, "health.plans_attached",
+                                            {"plans": [plan]}, actor="worker")
+                status, page = self._request("GET", f"/admin/?history={created['incident_id']}")
+                self.assertEqual(200, status)
+                self.assertEqual(shown, b"Health plans (1)" in page)
+                self.assertEqual(shown, b"only: Only" in page)
 
     def test_health_history_rejects_duplicate_and_extra_plan_entries(self) -> None:
         center = self.store._consumer_notification_center()

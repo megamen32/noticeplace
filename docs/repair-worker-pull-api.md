@@ -35,7 +35,8 @@ The first `session` is recorded once and shown on the incident card.
 - `done` (needs a recorded session): asks the source for its own check.
   `done` never resolves the incident; only the source check does.
 - otherwise: "repair did not finish" card with the summary and options.
-A repeated identical report returns the same answer; a different one is `409`.
+A repeated identical report returns the same `effect`; a different one is `409`.
+After a missed lease the holder may still send a heartbeat or its report, if it had linked a session.
 
 **Lease.** An expired lease without a recorded session goes back to the queue
 once. Otherwise (second expiry, or a session was started) the job ends with
