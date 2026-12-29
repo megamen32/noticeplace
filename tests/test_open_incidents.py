@@ -1,0 +1,54 @@
+import sqlite3
+
+from notification_center.open_incidents import incident_end, project_open_incidents
+from notification_center.retention import close_silent_incidents
+
+
+def test_silence_closes_old_incident_but_never_emergency_or_running_agent():
+    old = {"state": "open", "severity": "critical", "updated_at": 10, "kind": "incident"}
+    assert incident_end(old, now=10 + 8 * 86400) == "затихло"
+    assert incident_end({**old, "severity": "emergency"}, now=10 + 8 * 86400) is None
+    assert incident_end({**old, "agent_running": True}, now=10 + 8 * 86400) is None
+
+
+def test_one_time_notice_expires_and_healthy_closes_immediately():
+    notice = {"state": "open", "severity": "notice", "updated_at": 10, "kind": "notice"}
+    assert incident_end(notice, now=10 + 86400) == "затихло"
+    assert incident_end(notice, now=10 + 86400 - 1) is None
+    assert incident_end({**notice, "source_health": "healthy"}, now=10) == "resolved"
+
+
+def test_dashboard_groups_similar_open_incidents_without_losing_timeline():
+    rows = [
+        {"id": "1", "state": "open", "severity": "critical", "title": "DB down on node-a", "created_at": 10, "updated_at": 20},
+        {"id": "2", "state": "open", "severity": "important", "title": "DB down on node-b", "created_at": 12, "updated_at": 30},
+        {"id": "3", "state": "open", "severity": "notice", "title": "One message", "created_at": 15, "updated_at": 15},
+    ]
+    view = project_open_incidents(rows)
+    assert view["broken"][0]["id"] == "1"
+    assert view["repeated"][0]["count"] == 2
+    assert view["repeated"][0]["first_at"] == 10
+    assert view["repeated"][0]["last_at"] == 30
+    assert view["folded_count"] == 1
+
+
+def test_closure_is_bounded_and_does_not_touch_delivery_rows():
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+      CREATE TABLE incidents(id TEXT,kind TEXT,severity TEXT,state TEXT,created_at REAL,updated_at REAL,project TEXT,resolved_at REAL,event_type TEXT);
+      CREATE TABLE incident_lifecycle(incident_id TEXT,attempt_state TEXT,session_id TEXT);
+      CREATE TABLE runtime_settings(key TEXT PRIMARY KEY,value TEXT,updated_at REAL);
+      CREATE TABLE deliveries(id TEXT);
+      INSERT INTO deliveries VALUES ('preserve-me');
+    """)
+    db.executemany("INSERT INTO incidents VALUES (?,?,?,?,?,?,?,NULL,NULL)",
+                   ((str(i), "incident", "emergency" if i < 10 else "critical", "open", 1, 1, "demo")
+                    for i in range(30000)))
+    db.execute("INSERT INTO incident_lifecycle VALUES ('10','running','session-10')")
+    assert close_silent_incidents(db, now=1 + 8 * 86400, batch_size=100) <= 100
+    assert db.execute("SELECT count(*) FROM incidents WHERE state='closed_silent'").fetchone()[0] == 97
+    assert db.execute("SELECT count(*) FROM deliveries").fetchone()[0] == 1
+    for _ in range(299):
+        close_silent_incidents(db, now=1 + 8 * 86400, batch_size=100)
+    assert db.execute("SELECT count(*) FROM incidents WHERE state='open'").fetchone()[0] == 11

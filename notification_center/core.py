@@ -2828,7 +2828,7 @@ class NotificationCenter:
                     self._audit(incident_id, "incident_child_linked", "producer", {"parent_incident_id": parent_incident_id, "parent_event_id": parent_event_id})
             elif existing is not None:
                 incident_id = str(existing["id"])
-                self._connection.execute("UPDATE incidents SET occurrences = occurrences + 1, title = ?, body = ?, operator_note = ?, updated_at = ? WHERE id = ?", (str(event["title"]), str(event.get("body") or ""), str(event.get("operator_note") or "").strip() or None, now, incident_id))
+                self._connection.execute("UPDATE incidents SET occurrences = occurrences + 1, title = ?, body = ?, operator_note = ?, state = CASE WHEN state='closed_silent' THEN 'open' ELSE state END, resolved_at = CASE WHEN state='closed_silent' THEN NULL ELSE resolved_at END, updated_at = ? WHERE id = ?", (str(event["title"]), str(event.get("body") or ""), str(event.get("operator_note") or "").strip() or None, now, incident_id))
                 self._audit(incident_id, "incident_repeated", "producer", {"dedup_key": dedup_key})
             else:
                 incident_id = str(terminal["id"])
@@ -3656,6 +3656,8 @@ class NotificationCenter:
                 return None
             from .incident_lifecycle import expire_verification_requests
             expire_verification_requests(self, limit=20)
+            from .retention import close_silent_incidents
+            close_silent_incidents(self._connection, batch_size=100)
             worker = RetentionWorker(self._connection,batch_size=100)
             from .history_compaction import compact_event_details
             compact_event_details(self._connection,cutoff=time.time()-worker._effective_days()*86400,batch_size=100)
@@ -6227,10 +6229,10 @@ class NotificationCenter:
             where = "project = ? AND " + where
             params.insert(0, str(project))
         if include_resolved:
-            where += " AND state != 'discarded' AND (state != 'resolved' OR resolved_at >= ?)"
+            where += " AND state NOT IN ('discarded','closed_silent') AND (state != 'resolved' OR resolved_at >= ?)"
             params.append(time.time() - 86400)
         else:
-            where += " AND state NOT IN ('resolved','discarded')"
+            where += " AND state NOT IN ('resolved','discarded','closed_silent')"
         terms = [term for term in str(query or "").casefold().split() if term][:8]
         for term in terms:
             where += " AND (lower(COALESCE(title,'')) LIKE ? OR lower(COALESCE(body,'')) LIKE ? OR lower(project) LIKE ?)"
@@ -6244,7 +6246,7 @@ class NotificationCenter:
             total = self._read_connection.execute(
                 "SELECT count(*) FROM incidents WHERE " + where, params).fetchone()[0]
             rows = self._read_connection.execute(
-                "SELECT id, project, state, severity, title, body, updated_at, resolved_at FROM incidents WHERE "
+                "SELECT id, project, state, severity, title, body, created_at, updated_at, resolved_at FROM incidents WHERE "
                 + where + " ORDER BY CASE severity WHEN 'emergency' THEN 6 WHEN 'critical' THEN 5 "
                 "WHEN 'important' THEN 4 WHEN 'notice' THEN 3 WHEN 'info' THEN 2 ELSE 1 END DESC, updated_at DESC LIMIT ?",
                 (*params, bound)).fetchall()
@@ -6254,14 +6256,18 @@ class NotificationCenter:
                 "id": str(row["id"]), "project": str(row["project"]), "state": str(row["state"]),
                 "severity": str(row["severity"]), "title": str(row["title"] or "")[:600],
                 "body": str(row["body"] or "")[:2000],
+                "created_at": float(row["created_at"] or 0),
                 "updated_at": float(row["updated_at"] or 0),
                 "resolved_at": float(row["resolved_at"]) if row["resolved_at"] else None,
             })
+        from .open_incidents import project_open_incidents
+        triage = project_open_incidents(items)
+        triage["folded_count"] += max(0, int(total) - len(items))
         return {
             "schema": "noticeplace.incident.context.v1", "project": str(project),
             "audiences": audiences, "total_in_scope": int(total), "returned": len(items),
             "truncated": int(total) > len(items), "includes_recent_resolved": bool(include_resolved),
-            "incidents": items,
+            "incidents": items, "triage": triage,
         }
 
     def incident_session_binding(self, incident_id: str) -> dict[str, Any]:

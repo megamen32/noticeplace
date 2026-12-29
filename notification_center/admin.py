@@ -162,6 +162,9 @@ class AdminConfigStore:
                 "delete_resolved_telegram": cleanup_by_project.get(str(scope['project']), False),
             })
         health = self.health_dashboard()
+        from .open_incidents import project_open_incidents
+        open_rows = [item for item in self._consumer_notification_center().list_incidents()
+                     if item.get("state") in {"open", "acknowledged", "snoozed"}]
         return {
             "projects": sorted(projects, key=lambda item: item["project"]),
             "health_diagnosis_policies": self.health_diagnosis_policies(),
@@ -176,6 +179,7 @@ class AdminConfigStore:
             "runtime_settings": self.runtime_settings(),
             "incident_model": health.get("incident_model", {}),
             "health": health,
+            "open_incident_overview": project_open_incidents(open_rows),
         }
 
     def health_diagnosis_policies(self) -> list[dict[str, Any]]:

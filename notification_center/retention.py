@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import time
 from typing import Any
+from .open_incidents import DAY, incident_end
 
 DEFAULT_RETENTION_DAYS = 7
 DEFAULT_BATCH_SIZE = 100
@@ -170,3 +171,64 @@ class RetentionWorker:
                     (CURSOR_SETTING_KEY, next_cursor, time.time()),
                 )
         return RetentionResult(cutoff, days, eligible, protected, deleted + storm_deleted, bool(dry_run), has_more=has_more)
+
+
+def _project_setting(connection: Any, name: str, project: str, default: int, maximum: int) -> int:
+    for key in (f'{name}:{project}', name):
+        row = connection.execute('SELECT value FROM runtime_settings WHERE key=?', (key,)).fetchone()
+        if row is not None:
+            try:
+                value = int(row[0])
+                if 1 <= value <= maximum:
+                    return value
+            except (TypeError, ValueError):
+                pass
+    return default
+
+
+def close_silent_incidents(connection: Any, *, now: float | None = None, batch_size: int = 100) -> int:
+    """Close one bounded page of stale incidents without scheduling deliveries."""
+    moment = time.time() if now is None else float(now)
+    cursor_row = connection.execute("SELECT value FROM runtime_settings WHERE key='incident_silence_cursor'").fetchone()
+    cursor = str(cursor_row[0]) if cursor_row else ''
+    rows = connection.execute(
+        "SELECT i.id,i.kind,i.severity,i.state,i.created_at,i.updated_at,i.project,i.event_type,"
+        "CASE WHEN EXISTS (SELECT 1 FROM incident_lifecycle l WHERE l.incident_id=i.id "
+        "AND l.session_id IS NOT NULL AND lower(COALESCE(l.attempt_state,'')) NOT IN "
+        "('work_finished','failed','cancelled','complete','completed')) THEN 1 ELSE 0 END AS agent_running "
+        "FROM incidents i WHERE i.id>? AND i.state IN ('open','acknowledged','snoozed') "
+        "ORDER BY i.id LIMIT ?", (cursor, max(1, min(int(batch_size), 1000)))
+    ).fetchall()
+    if not rows:
+        with connection:
+            connection.execute("INSERT INTO runtime_settings(key,value,updated_at) VALUES('incident_silence_cursor','',?) "
+                               "ON CONFLICT(key) DO UPDATE SET value='',updated_at=excluded.updated_at", (moment,))
+        return 0
+    ended = []
+    settings: dict[str, tuple[int, int]] = {}
+    for row in rows:
+        project = str(row['project'])
+        if project not in settings:
+            settings[project] = (
+                _project_setting(connection, 'incident_silence_days', project, 7, 3650),
+                _project_setting(connection, 'notice_lifetime_hours', project, 24, 87600),
+            )
+        incident_days, notice_hours = settings[project]
+        silence, notice = incident_days * DAY, notice_hours * 3600
+        event_type = str(row['event_type'] or '').lower()
+        one_time = any(word in event_type for word in ('ban', 'message', 'report', 'notice'))
+        if one_time:
+            row = dict(row)
+            row['kind'] = 'notice'
+        if incident_end(dict(row), now=moment, incident_silence=silence, notice_lifetime=notice) == 'затихло':
+            ended.append(str(row['id']))
+    marks = ','.join('?' for _ in ended)
+    with connection:
+        if ended:
+            connection.execute(
+                f"UPDATE incidents SET state='closed_silent',resolved_at=?,updated_at=? WHERE id IN ({marks}) "
+                "AND state IN ('open','acknowledged','snoozed')", (moment, moment, *ended))
+        connection.execute("INSERT INTO runtime_settings(key,value,updated_at) VALUES('incident_silence_cursor',?,?) "
+                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                           (str(rows[-1]['id']), moment))
+    return len(ended)
