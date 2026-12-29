@@ -3052,8 +3052,27 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                 "forwarded_for": forwarded_for[:512],
             }
 
+        def _push(self) -> None:
+            from . import web_push
+            if passive or observer or producer_only or not web_push.setting('TOKEN') or not secrets.compare_digest(
+                    self.headers.get('Authorization', ''), 'Bearer ' + web_push.setting('TOKEN')):
+                self.close_connection = True
+                self._reply(HTTPStatus.FORBIDDEN, {'error': 'forbidden'})
+                return
+            try:
+                body = {} if self.command == 'GET' else _json_body(self)
+                data = web_push.api(center, self.command, self.path.removeprefix('/v1/push/'), body)
+                self._reply(HTTPStatus.OK, data)
+            except (ValidationError, ValueError):
+                self._reply(HTTPStatus.BAD_REQUEST, {'error': 'invalid push request'})
+
+        def do_DELETE(self) -> None:
+            self._push()
+
         def do_GET(self) -> None:
             """Serve authenticated health and incident reads."""
+            if self.path.startswith('/v1/push/'):
+                return self._push()
             parsed_path = urllib.parse.urlparse(self.path)
             if (passive or observer) and self.path not in {'/health', '/v1/instructions', '/source.tar.gz'}:
                 self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {'error': 'passive_not_authoritative'})
@@ -3108,6 +3127,9 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                     return
                 try:
                     health = center.service_health()
+                    from .web_push import config
+                    push_health = config()
+                    health['web.push'] = {'enabled': push_health['enabled'], 'reason': push_health['reason']}
                 except Exception:
                     self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {"schema": "notify.health.v1", "service": "notification-center", "status": "degraded", "storage_ready": False, "dispatcher_ready": False})
                     return
@@ -3253,6 +3275,8 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
             self._reply(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
         def do_POST(self) -> None:
+            if self.path.startswith('/v1/push/'):
+                return self._push()
             if passive or observer:
                 self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {'error': 'passive_not_authoritative'})
                 self.close_connection = True
