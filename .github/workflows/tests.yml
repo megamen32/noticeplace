@@ -35,7 +35,7 @@ jobs:
           done
           test "${#selected[@]}" -gt 0
           mkdir -p .tmp
-          pytest -q -n 4 "${selected[@]}"
+          PYTHONPATH="$PWD/tests:$PWD${PYTHONPATH:+:$PYTHONPATH}" pytest -q -n 4 "${selected[@]}"
       - name: Run the watcher example
         if: matrix.shard == 0
         run: PYTHONPATH=python:. python -m pytest -q examples/outage_watch
