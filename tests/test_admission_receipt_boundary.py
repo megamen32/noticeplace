@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from notification_center.core import NotificationCenter
-from notification_center.gptadmin_agent import GptAdminAgentJobAdapter, DurableHealthRemediationAdapter
+from notification_center.gptadmin_agent import GptAdminAgentJobAdapter, GptAdminAdmissionUnavailable
 from notification_center.http_api import DeliveryWorker
 
 
@@ -50,8 +50,7 @@ def test_ambiguous_real_admission_is_uncertain_without_retry_or_fallback(deliver
         if isinstance(reply, Exception):
             raise reply
         return Response(reply)
-    fallback = Mock()
-    transport = DurableHealthRemediationAdapter(adapter(runner), fallback)
+    transport = adapter(runner)
     worker = DeliveryWorker(center, Mock(), agent_jobs={'health-diagnosis': transport})
     worker.deliver(center.claim_due_deliveries(delivery_id=delivery_id)[0])
     row = center._connection.execute('SELECT status,result_json FROM deliveries WHERE id=?', (delivery_id,)).fetchone()
@@ -59,7 +58,6 @@ def test_ambiguous_real_admission_is_uncertain_without_retry_or_fallback(deliver
     assert 'agent_receipt_unconfirmed' in row['result_json']
     assert center.claim_due_deliveries(delivery_id=delivery_id, now_epoch=time.time()+3600) == []
     assert calls == ['POST']
-    fallback.send_with_progress.assert_not_called()
 
 
 @pytest.mark.parametrize('error', [
@@ -78,14 +76,11 @@ def test_proven_pre_admission_failure_still_allows_retry(delivery, error):
     runner.assert_called_once()
 
 
-def test_explicit_refusal_can_use_existing_fallback():
+def test_explicit_refusal_has_no_second_route():
     runner = Mock(side_effect=urllib.error.URLError(ConnectionRefusedError('not connected')))
-    fallback = Mock()
-    fallback.send_with_progress.return_value = {'job_id': 'fixture', 'status': 'completed'}
-    transport = DurableHealthRemediationAdapter(adapter(runner), fallback)
-    assert transport.send({'incident': {'id': 'fixture'}}, 'fixture-key')['status'] == 'completed'
+    with pytest.raises(GptAdminAdmissionUnavailable):
+        adapter(runner).send({'incident': {'id': 'fixture'}}, 'fixture-key')
     runner.assert_called_once()
-    fallback.send_with_progress.assert_called_once()
 
 
 def test_valid_real_receipt_keeps_normal_completion(delivery):

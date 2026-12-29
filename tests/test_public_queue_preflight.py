@@ -14,7 +14,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LEGACY = [
-    Path('/opt/noticeplace-releases/20261210T012916Z-6685f94bb2a8-2903435/bin/notify-center'),
     '6d8801fa98d59e1b3db0111901071cf0daecdaee',
 ]
 

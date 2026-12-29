@@ -96,6 +96,13 @@ class AgentJobHelperTests(unittest.TestCase):
             agent_job_helper._launch_policy_profile(profile, lambda *_a, **_k: _Response({"version": 1, "preferredHarness": "zcode", "allowedHarnesses": ["zcode"], "models": {"zcode": "account:zai-individual-coding-plan/GLM-5.3-Flash$high"}}))
 
     def test_model_less_intent_uses_herder_project_admission_without_local_route(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            callback = Path(tempdir) / "health-callback.json"
+            callback.write_text(json.dumps({"url": "http://127.0.0.1:8091", "token": "fixture-health-token"}))
+            callback.chmod(0o600)
+            self._assert_model_less_intent_uses_herder_project_admission(callback)
+
+    def _assert_model_less_intent_uses_herder_project_admission(self, callback: Path) -> None:
         calls: list[object] = []
         selected_model = "herder-selected/model"
         def runner(request, **_kwargs):
@@ -109,7 +116,7 @@ class AgentJobHelperTests(unittest.TestCase):
                 self.assertRegex(body["operation_id"], r"^[0-9a-f]{32}$")
                 self.assertEqual("opencode", body["harness"])
                 self.assertEqual("noticeplace.health-analysis", body["purpose"])
-                self.assertEqual("minimax-coding-plan/MiniMax-M3.1-Flash", body["model"])
+                self.assertNotIn('model', body)
                 return _Response(project_launch_response("ses-model-less", model=selected_model, created=True))
             if "/api/autopilot/sessions/" in url:
                 return _Response({"enabled": True, "sessionId": "ses-model-less"})
@@ -121,10 +128,11 @@ class AgentJobHelperTests(unittest.TestCase):
         event = {"schema": "notify.agent-job.v1", "job_id": "health-diagnosis",
                  "incident": {"id": "inc-intent", "project": "fleet-health"},
                  "health": {"incident_model": "herder/project-route"}}
-        result = run_profile("health-diagnosis", event, Path("unused"),
-            profile_override={"url": "http://127.0.0.1:18787/api/sessions/new-or-resume", "harness": "opencode",
-                "model": "obsolete-local-model", "health_launch_token": "fixture-health-token",
-                "name": "intent", "cwd": "/tmp", "instruction": "Read only."}, runner=owner_aware_runner(runner))
+        with mock.patch.dict("os.environ", {"GPTADMIN_HEALTH_CALLBACK_FILE": str(callback)}):
+            result = run_profile("health-diagnosis", event, Path("unused"),
+                profile_override={"url": "http://127.0.0.1:18787/api/sessions/new-or-resume", "harness": "opencode",
+                    "model": "obsolete-local-model", "health_launch_token": "fixture-health-token",
+                    "name": "intent", "cwd": "/tmp", "instruction": "Read only."}, runner=owner_aware_runner(runner))
         self.assertEqual(selected_model, result["model"])
         self.assertEqual("opencode", result["harness"])
         self.assertEqual(1, len([request for request in calls if request.full_url.endswith("/api/automation/project-launch")]))
@@ -354,7 +362,7 @@ class AgentJobHelperTests(unittest.TestCase):
                     self.assertEqual("health-monitor", body["project"])
                     self.assertRegex(body["operation_id"], r"^[0-9a-f]{32}$")
                     self.assertEqual("noticeplace.health-analysis", body["purpose"])
-                    self.assertEqual("minimax-coding-plan/MiniMax-M3.1-Flash", body["model"])
+                    self.assertNotIn('model', body)
                     self.assertEqual("opencode", body["harness"])
                     return _Response(project_launch_response("opencode-health-diagnosis-1", model=admitted_model, created=True))
                 if "/progress?" in url:
@@ -437,7 +445,7 @@ class AgentJobHelperTests(unittest.TestCase):
             self.assertEqual("health-monitor", result["project"])
             body = json.loads([r for r in requests if "project-launch" in str(r.full_url)][0].data)
             self.assertEqual("opencode", body["harness"])
-            self.assertEqual("minimax-coding-plan/MiniMax-M3.1-Flash", body["model"])
+            self.assertNotIn('model', body)
             self.assertIn("selected plan repair", body["message"])
             self.assertIn("Execution runtime is opencode through Agent Herder", body["message"])
 
@@ -642,7 +650,7 @@ class AgentJobHelperTests(unittest.TestCase):
                 return _Response({"version": 1, "preferredHarness": "opencode", "allowedHarnesses": ["opencode"]})
             if url.endswith("/api/automation/project-launch"):
                 body = json.loads(request.data.decode())
-                self.assertEqual("legacy-pinned/model", body["model"])
+                self.assertNotIn('model', body)
                 return _Response({"outcome": "pre_admission_rejected", "operation_id": body["operation_id"],
                     "routing_reason": "model not permitted for project", "attempts": []})
             return _Response(owner_open_payload())
@@ -721,7 +729,7 @@ class AgentJobHelperTests(unittest.TestCase):
                 url = str(getattr(request, "full_url", ""))
                 if "/api/automation/project-launch" in url:
                     body = json.loads(request.data.decode())
-                    self.assertEqual("minimax-coding-plan/MiniMax-M3.1-Flash", body["model"])
+                    self.assertNotIn('model', body)
                     return _Response(project_launch_response("opencode-legacy-1", model="minimax-coding-plan/MiniMax-M3.1-Flash"))
                 if url.endswith("/api/sessions/new-or-resume"):
                     return _Response({"ok": True, "created": True, "sessionId": "opencode-legacy-1", "delivery": "accepted"})
@@ -748,7 +756,7 @@ class AgentJobHelperTests(unittest.TestCase):
                 )
             body = json.loads(next(r for r in requests if "project-launch" in r.full_url).data)
             self.assertEqual("opencode", body["harness"])
-            self.assertEqual("minimax-coding-plan/MiniMax-M3.1-Flash", body["model"])
+            self.assertNotIn('model', body)
             self.assertEqual("opencode", result["harness"])
 
     def test_profile_owns_target_identity_and_event_is_only_telemetry(self) -> None:

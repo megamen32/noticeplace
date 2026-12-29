@@ -23,7 +23,7 @@ FIXTURE_ROOT = os.environ.get('NOTICEPLACE_TEST_MESH_FIXTURE_ROOT')
 @unittest.skipUnless(STORE and FIXTURE_ROOT and Path(STORE).is_file() and os.access(STORE, os.X_OK)
                      and Path(FIXTURE_ROOT).is_dir() and os.access(FIXTURE_ROOT, os.W_OK)
                      and shutil.which('openssl'),
-                     'set NOTICEPLACE_TEST_MESH_STORE and NOTICEPLACE_TEST_MESH_FIXTURE_ROOT to an executable store and writable fixture directory; openssl required')
+                      'requires the external mesh-store executable, a writable fixture directory, and the openssl program')
 class MeshRecovery(unittest.TestCase):
     def test_store_outage_then_recovery_delivers_once(self):
         received = []

@@ -199,17 +199,17 @@ class CompletionRouteTests(unittest.TestCase):
         self.assertEqual("Bearer fixture-herder-token", request.get_header("Authorization"))
         self.assertEqual(10, timeout)
 
-    def test_protected_herder_token_loader_reads_only_named_secret_field(self) -> None:
+    def test_protected_herder_token_loader_reads_configured_file(self) -> None:
         from notification_center.agent_job_helper import _herder_http_token
         import tempfile
         from pathlib import Path
 
         with tempfile.TemporaryDirectory() as directory:
-            secret_file = Path(directory) / "secrets.json"
-            secret_file.write_text(json.dumps({"secrets": {"AGENT_HERDER_HTTP_TOKEN": "fixture-herder-token", "OTHER": "ignored"}}))
-            with patch("notification_center.agent_job_helper._HERDER_SECRETS_PATH", secret_file):
+            secret_file = Path(directory) / "token"
+            secret_file.write_text('fixture-herder-token\n')
+            with patch.dict('os.environ', NOTIFY_HERDER_ORIGIN='https://example.invalid', NOTIFY_HERDER_TOKEN_FILE=str(secret_file)):
                 self.assertEqual("fixture-herder-token", _herder_http_token())
-            with patch("notification_center.agent_job_helper._HERDER_SECRETS_PATH", secret_file.with_name("missing.json")):
+                secret_file.unlink()
                 self.assertEqual("", _herder_http_token())
 
     def test_herder_bearer_is_never_added_outside_exact_loopback_routes(self) -> None:
