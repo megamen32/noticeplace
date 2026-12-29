@@ -14,7 +14,7 @@ HOUR = 3600
 
 @pytest.fixture
 def case():
-    from test_incident_lifecycle import LifecycleTests
+    from tests.test_incident_lifecycle import LifecycleTests
     case = LifecycleTests()
     case.setUp()
     yield case
