@@ -3478,6 +3478,8 @@ class NotificationCenter:
 
     def _delivery_denial_reason(self, incident_id: str, channel: str, target: Mapping[str, Any] | None) -> str | None:
         """Return why one delivery may not be scheduled, or None when it may."""
+        if isinstance(target, Mapping) and target.get('repair_question_clear') is True:
+            return None
         quiet_reason = self._quiet_delivery_reason(incident_id, channel, target)
         if quiet_reason:
             return quiet_reason

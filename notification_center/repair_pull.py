@@ -13,7 +13,7 @@ DIAGNOSIS = 'gptadmin.agent:health-diagnosis'
 REMEDIATION = 'gptadmin.agent:health-remediation'
 CHANNELS = (DIAGNOSIS, REMEDIATION)
 ROUTE_ID = 'noticeplace-repair-pull'
-OUTCOMES = ('done', 'not_done', 'needs_owner')
+OUTCOMES = ('done', 'not_done', 'needs_owner', 'off_watch')
 LEASE_DEFAULT, LEASE_MIN, LEASE_MAX = 600, 60, 3600
 MAX_OPTIONS = 4
 
@@ -63,7 +63,7 @@ def session(value: Any) -> dict[str, str] | None:
 def report(body: Mapping[str, Any]) -> dict[str, Any]:
     outcome = body.get('outcome')
     if outcome not in OUTCOMES:
-        raise Invalid('outcome must be done, not_done or needs_owner')
+        raise Invalid('outcome must be done, not_done, needs_owner or off_watch')
     summary = _text(body.get('summary'), 500)
     if not summary:
         raise Invalid('summary is required')
@@ -99,11 +99,22 @@ def report_effect(job_kind: str, parsed: Mapping[str, Any]) -> str:
     'done' never resolves the incident; only the source check does.
     """
     outcome, options = parsed['outcome'], parsed['options']
+    if outcome == 'off_watch':
+        if job_kind != 'repair':
+            raise Invalid('off_watch is only valid for a repair job')
+        return 'off_watch'
     if job_kind == 'diagnosis' and options and outcome != 'not_done':
         return 'plans'
     if outcome == 'done':
         return 'finish'
     return 'stop'
+
+
+def summary_covers_all(summary: str, member_count: int) -> bool:
+    """A mass-repair summary is explicit before its off-watch decision is shared."""
+    if member_count <= 0:
+        return True
+    return summary.startswith(f'Общий разбор {member_count + 1} инцидентов, вместе с:')
 
 
 def expiry(lease: Mapping[str, Any], now: float) -> str | None:

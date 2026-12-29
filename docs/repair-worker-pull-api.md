@@ -32,7 +32,7 @@ for all of them (count and first titles). Sources that still fail afterwards com
 The first `session` is recorded once and shown on the incident card.
 `operator_replies` are the owner's Telegram replies to the card since the claim.
 
-**`/v1/repair-jobs/{job_id}/report`** `{"request_key": "k1", "outcome": "done|not_done|needs_owner",
+**`/v1/repair-jobs/{job_id}/report`** `{"request_key": "k1", "outcome": "done|not_done|needs_owner|off_watch",
 "summary": "<=500 chars", "options": [{"id": "rollback", "title": "Откатить релиз"}], "session": {...}}`
 → `{job_id, recorded, effect, incident_state}`. At most four options.
 - diagnosis with options (`done`/`needs_owner`): the owner gets one new Telegram message
@@ -41,6 +41,12 @@ The first `session` is recorded once and shown on the incident card.
 - `done` (needs a recorded session): asks the source for its own check.
   `done` never resolves the incident; only the source check does.
 - otherwise: "repair did not finish" card with the summary and options.
+- `off_watch` is accepted only on a `repair` job whose plan was selected by the
+  owner (the recorded actor is `telegram:<allowed id>` or `owner:<where>`). It
+  calls the owner-only off-watch close with `owner:<recorded actor>`, without a
+  source check or a recovery claim. A mass-repair report closes joined
+  incidents only when its shared summary explicitly covers all of them. The
+  separate `repair.question:<job>` message is edited without buttons.
 A repeated identical report returns the same `effect`; a different one is `409`.
 After a missed lease the holder may still send a heartbeat or its report, if it had linked a session.
 
@@ -57,3 +63,7 @@ When the owner decides to stop watching something, its source stops measuring it
 incident. First remove it from the source, then end the incident:
 `python3 -m notification_center.off_watch --incident <id> --actor owner:<where they said it>`. The card says that it was
 taken off watch; nothing claims a recovery.
+
+`np-repair` must send `outcome: "off_watch"` after the owner has removed the
+host from its source monitor; `claude-noticeplace` performs the close and
+question-card edit. Herder's `np-repair` workflow is not changed here.

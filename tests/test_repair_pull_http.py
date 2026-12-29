@@ -117,6 +117,43 @@ def test_full_loop_over_http(api):
     assert center.get_incident(inc)['state'] == 'resolved'
 
 
+def test_owner_off_watch_report_closes_without_source_check_or_failure(api):
+    center, call, _ = api
+    inc = incident(center)
+    path, body = diagnosed(call, options=[{'id': 'retire', 'title': 'Снять с наблюдения'}], session=SESSION)
+    assert call(path + '/report', body)[0] == 200
+    center.select_health_plan(inc, 'owner-choice', 'retire', 'telegram:42')
+    repair = call('/v1/repair-jobs/claim', {'request_key': 'off-1'})[1]['job']
+    status, answer = call(f"/v1/repair-jobs/{repair['job_id']}/report", {
+        'request_key': 'off-1', 'outcome': 'off_watch', 'summary': 'Хост снят с наблюдения',
+    })
+    assert status == 200, answer
+    current = center.get_incident(inc)
+    assert current['state'] == 'resolved'
+    assert current['operator_note'] == 'Снято с наблюдения по решению владельца'
+    assert center._connection.execute(
+        "SELECT count(*) FROM deliveries WHERE incident_id=? AND delivery_key LIKE '%:source-check:%'", (inc,)
+    ).fetchone()[0] == 0
+    assert center._connection.execute(
+        "SELECT count(*) FROM deliveries WHERE incident_id=? AND delivery_key LIKE '%:repair.limit'", (inc,)
+    ).fetchone()[0] == 0
+
+
+def test_off_watch_without_owner_selection_is_invalid(api):
+    center, call, _ = api
+    inc = incident(center)
+    path, body = diagnosed(call, options=[{'id': 'retire', 'title': 'Снять с наблюдения'}], session=SESSION)
+    assert call(path + '/report', body)[0] == 200
+    center.select_health_plan(inc, 'not-owner-choice', 'retire', 'worker')
+    repair = call('/v1/repair-jobs/claim', {'request_key': 'off-2'})[1]['job']
+    status, answer = call(f"/v1/repair-jobs/{repair['job_id']}/report", {
+        'request_key': 'off-2', 'outcome': 'off_watch', 'summary': 'Хост снят с наблюдения',
+    })
+    assert status == 400
+    assert 'owner' in answer['error']
+    assert center.get_incident(inc)['state'] == 'open'
+
+
 def test_same_request_key_returns_the_same_job(api):
     center, call, _ = api
     incident(center, key='a')
