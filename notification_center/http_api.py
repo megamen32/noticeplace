@@ -3927,7 +3927,7 @@ def gptadmin_agent_jobs_from_environment() -> dict[str, Any]:
             raise RuntimeError("each GPTAdmin agent job must be a named object")
         if job_id in ('health-diagnosis', 'health-remediation'):
             # Pulled over /v1/repair-jobs. A leftover setting must not stop alarms.
-            logging.getLogger(__name__).warning(
+            _LOG.warning(
                 "%s in NOTIFY_GPTADMIN_AGENT_JOBS_JSON is ignored: the repair worker pulls it", job_id)
             continue
         result[job_id] = GptAdminAgentJobAdapter(
