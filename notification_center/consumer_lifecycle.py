@@ -61,6 +61,21 @@ class SourceVerifier:
         finally:
             os.close(directory)
 
+    def _settle(self, incident, saved):
+        """Learn the fate of a submission whose answer was lost.
+
+        The server looks the key up before anything else, so the same key and
+        body return the stored receipt or are judged once, never twice. HTTP 400
+        therefore proves that the submission was not and will not be accepted.
+        """
+        try:
+            return self.transport('POST', '/v1/incidents/' + incident + '/health/check-result',
+                                  saved['body'], saved['idempotency_key'])
+        except (OSError, ValueError) as error:
+            if isinstance(error, urllib.error.HTTPError) and error.code == 400:
+                return None
+            raise VerificationPending('source check submission is not settled yet') from error
+
     def tick(self, probe: Callable[[dict], dict], *, max_checks: int = 20,
              deadline_seconds: float | None = None,
              accept_group: Callable[[dict], bool] | None = None) -> list[dict]:
@@ -68,7 +83,8 @@ class SourceVerifier:
 
         Call before ordinary events for the same episode/generation. Exceptions fence
         dependent recovery, not registration of an independent new fault.
-        A crash/network ambiguity after intent never automatically replays POST.
+        After a crash or a lost answer the next tick repeats the same submission
+        under its own key; no new measurement is sent before that is settled.
         Unknown measurements may be checked again on the server's next due tick.
         The optional deadline limits admission of additional checks; an in-flight
         HTTP request or probe must enforce its own timeout. Unprocessed checks
@@ -114,10 +130,12 @@ class SourceVerifier:
                         or receipt.get('request_id') != saved['body']['request_id']
                         or result.get('generation') != saved['body']['generation']
                         or result.get('observed_state') != saved['body']['observed_state']):
-                    raise VerificationPending('source check submission requires exact receipt reconciliation')
-                saved.update(status='confirmed', receipt=result)
+                    result = self._settle(incident, saved)
+                saved.update(status='superseded' if result is None else 'confirmed', receipt=result)
                 self._save(path, saved)
-                receipts.append(result)
+                if result is not None:
+                    receipts.append(result)
+
             sweep_path = self.state_dir / 'sweep.json'
             sweep = json.loads(sweep_path.read_text()) if sweep_path.exists() else {}
             if sweep and sweep.get('binding') != binding:
