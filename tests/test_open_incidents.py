@@ -1,20 +1,15 @@
 import sqlite3
 
 
-def test_owner_week_ignores_old_repairs_and_separates_silence(monkeypatch):
+def test_owner_week_projects_whole_week_aggregates():
     from notification_center.open_incidents import owner_week
-    monkeypatch.delenv('NOTICEPLACE_WEEKLY_SUMMARY', raising=False)
-    row = dict(kind='incident', title='База 1', state='resolved', created_at=900000,
-               updated_at=900120, resolved_at=900120)
-    rows = [row, dict(row, title='База 2', state='closed_silent'),
-            dict(row, title='Сеть', state='open', resolved_at=None),
-            dict(row, created_at=1, updated_at=2, resolved_at=2)]
-    assert owner_week(rows, now=1000000) is None
-    monkeypatch.setenv('NOTICEPLACE_WEEKLY_SUMMARY', '1')
-    week = owner_week(rows, now=1000000)
+    week = owner_week({'resolved': (3, 120.0), 'unrepaired': (2, ['База 2', 'Сеть']),
+                       'causes': [dict(title='База 1', created_at=1, updated_at=5, occurrences=1),
+                                  dict(title='База 2', created_at=2, updated_at=6, occurrences=1)]})
     assert week['repeated'][0]['count'] == 2
-    assert week['repair_minutes'] == [2]
-    assert week['unrepaired'] == ['База 2', 'Сеть']
+    assert (week['resolved_count'], week['average_repair_minutes']) == (3, 2.0)
+    assert (week['unrepaired_count'], week['unrepaired']) == (2, ['База 2', 'Сеть'])
+    assert owner_week({'resolved': (0, None), 'unrepaired': (0, []), 'causes': []})['average_repair_minutes'] is None
 
 
 def test_unique_critical_is_not_folded():
@@ -58,13 +53,13 @@ def test_closure_is_bounded_and_does_not_touch_delivery_rows():
     db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
     db.executescript("""
-      CREATE TABLE incidents(id TEXT,kind TEXT,severity TEXT,state TEXT,created_at REAL,updated_at REAL,project TEXT,resolved_at REAL,event_type TEXT);
+      CREATE TABLE incidents(id TEXT,kind TEXT,severity TEXT,state TEXT,created_at REAL,updated_at REAL,project TEXT,resolved_at REAL,event_type TEXT,last_signal_at REAL);
       CREATE TABLE incident_lifecycle(incident_id TEXT,attempt_state TEXT,session_id TEXT);
       CREATE TABLE runtime_settings(key TEXT PRIMARY KEY,value TEXT,updated_at REAL);
-      CREATE TABLE deliveries(id TEXT);
-      INSERT INTO deliveries VALUES ('preserve-me');
+      CREATE TABLE deliveries(id TEXT,incident_id TEXT,channel TEXT,status TEXT,created_at REAL,updated_at REAL,last_error TEXT);
+      INSERT INTO deliveries(id) VALUES ('preserve-me');
     """)
-    db.executemany("INSERT INTO incidents VALUES (?,?,?,?,?,?,?,NULL,NULL)",
+    db.executemany("INSERT INTO incidents VALUES (?,?,?,?,?,?,?,NULL,NULL,NULL)",
                    ((str(i), "incident", "emergency" if i < 10 else "critical", "open", 1, 1, "demo")
                     for i in range(30000)))
     db.execute("INSERT INTO incident_lifecycle VALUES ('10','running','session-10')")
@@ -142,12 +137,13 @@ def test_critical_one_time_name_is_not_closed_after_a_day():
     db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
     db.executescript("""
-      CREATE TABLE incidents(id TEXT,kind TEXT,severity TEXT,state TEXT,created_at REAL,updated_at REAL,project TEXT,resolved_at REAL,event_type TEXT);
+      CREATE TABLE incidents(id TEXT,kind TEXT,severity TEXT,state TEXT,created_at REAL,updated_at REAL,project TEXT,resolved_at REAL,event_type TEXT,last_signal_at REAL);
       CREATE TABLE incident_lifecycle(incident_id TEXT,attempt_state TEXT,session_id TEXT);
       CREATE TABLE runtime_settings(key TEXT PRIMARY KEY,value TEXT,updated_at REAL);
-      INSERT INTO incidents VALUES ('c','incident','critical','open',1,1,'demo',NULL,'user.ban');
-      INSERT INTO incidents VALUES ('u','incident','notice','open',1,1,'demo',NULL,'urban.traffic');
-      INSERT INTO incidents VALUES ('n','incident','notice','open',1,1,'demo',NULL,'user.ban');
+      CREATE TABLE deliveries(id TEXT,incident_id TEXT,channel TEXT,status TEXT,created_at REAL,updated_at REAL,last_error TEXT);
+      INSERT INTO incidents VALUES ('c','incident','critical','open',1,1,'demo',NULL,'user.ban',NULL);
+      INSERT INTO incidents VALUES ('u','incident','notice','open',1,1,'demo',NULL,'urban.traffic',NULL);
+      INSERT INTO incidents VALUES ('n','incident','notice','open',1,1,'demo',NULL,'user.ban',NULL);
     """)
     assert close_silent_incidents(db, now=1 + 2 * 86400) == 1
     assert [r[0] for r in db.execute("SELECT id FROM incidents WHERE state='closed_silent'")] == ['n']

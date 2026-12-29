@@ -56,9 +56,9 @@ def end_loop(center, incident, now, reason=EXPIRED):
 def claim_allowed(center, row, now):
     db = center._connection
     incident = row['incident_id']
-    # The loop deadline covers diagnosis and remediation alike, before capacity.
-    first = db.execute("""SELECT min(created_at) FROM deliveries WHERE incident_id=?
-        AND channel IN ('gptadmin.agent:health-diagnosis','gptadmin.agent:health-remediation')""", (incident,)).fetchone()[0]
+    # Each kind of job has its own deadline, checked before capacity: the owner
+    # may choose a repair plan hours after the diagnosis.
+    first = db.execute("SELECT min(created_at) FROM deliveries WHERE incident_id=? AND channel=?", (incident, row['channel'])).fetchone()[0]
     if transition('new', 0, now-first) == 'owner':
         db.execute("UPDATE deliveries SET status='cancelled',last_error='repair deadline' WHERE id=?", (row['id'],))
         end_loop(center, incident, now)

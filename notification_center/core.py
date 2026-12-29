@@ -642,7 +642,7 @@ class NotificationCenter:
                     self._connection.execute(f"ALTER TABLE incidents ADD COLUMN {column} TEXT")
             for column, definition in (("telegram_card_owner_id", "TEXT"), ("telegram_card_updated_at", "REAL"),
                                        ("telegram_card_projection", "TEXT"), ("native_projection_json", "TEXT"),
-                                       ("native_polled_at", "REAL")):
+                                       ("native_polled_at", "REAL"), ("last_signal_at", "REAL")):
                 if column not in incident_columns:
                     self._connection.execute(f"ALTER TABLE incidents ADD COLUMN {column} {definition}")
             delivery_columns = {str(row["name"]) for row in self._connection.execute("PRAGMA table_info(deliveries)")}
@@ -2820,14 +2820,14 @@ class NotificationCenter:
                 # share a transaction even with an independent policy writer.
                 self._connection.execute(
                     "INSERT INTO incidents(id, project, recipient, kind, severity, title, body, operator_note, "
-                    "dedup_key, collapse_key, consumer_id, state, occurrences, created_at, updated_at, event_type, "
+                    "dedup_key, collapse_key, consumer_id, state, occurrences, created_at, updated_at, last_signal_at, event_type, "
                     "producer, plugin, correlation_id, parent_event_id, parent_incident_id, peer_ip, source_ip, "
                     "proxy_ip, forwarded_for, consumer_policy_revision) VALUES ("
-                    + ", ".join(["?"] * 11) + ", 'open', 1, " + ", ".join(["?"] * 12)
+                    + ", ".join(["?"] * 11) + ", 'open', 1, " + ", ".join(["?"] * 13)
                     + ", COALESCE((SELECT policy_revision FROM consumers WHERE id = ?), 0))",
                     (incident_id, project, recipient, str(event["kind"]), str(event["severity"]), str(event["title"]),
                      str(event.get("body") or ""), str(event.get("operator_note") or "").strip() or None,
-                     dedup_key, event.get("collapse_key"), consumer_id, now, now, event_type, producer, plugin,
+                     dedup_key, event.get("collapse_key"), consumer_id, now, now, now, event_type, producer, plugin,
                      correlation_id, parent_event_id, parent_incident_id, ingress.get("peer_ip"),
                      ingress.get("source_ip"), ingress.get("proxy_ip"), ingress.get("forwarded_for"), consumer_id),
                 )
@@ -2843,7 +2843,7 @@ class NotificationCenter:
                     self._audit(incident_id, "incident_child_linked", "producer", {"parent_incident_id": parent_incident_id, "parent_event_id": parent_event_id})
             elif existing is not None:
                 incident_id = str(existing["id"])
-                self._connection.execute("UPDATE incidents SET occurrences = occurrences + 1, title = ?, body = ?, operator_note = ?, updated_at = ? WHERE id = ?", (str(event["title"]), str(event.get("body") or ""), str(event.get("operator_note") or "").strip() or None, now, incident_id))
+                self._connection.execute("UPDATE incidents SET occurrences = occurrences + 1, title = ?, body = ?, operator_note = ?, updated_at = ?, last_signal_at = ? WHERE id = ?", (str(event["title"]), str(event.get("body") or ""), str(event.get("operator_note") or "").strip() or None, now, now, incident_id))
                 self._audit(incident_id, "incident_repeated", "producer", {"dedup_key": dedup_key})
             else:
                 incident_id = str(terminal["id"])
@@ -2929,7 +2929,8 @@ class NotificationCenter:
                     "FROM incidents AS member JOIN incidents AS card "
                     "ON card.id=COALESCE(member.telegram_card_owner_id,member.id) "
                     "WHERE member.project=? AND member.recipient=? AND member.collapse_key=? "
-                    "AND member.id!=? AND member.state!='discarded' "
+                    "AND member.id!=? AND member.state NOT IN ('discarded','closed_silent') "
+                    "AND card.state!='closed_silent' "
                     "AND (member.state!='resolved' OR member.created_at>=?) "
                     "GROUP BY card.id ORDER BY MIN(member.created_at),MIN(member.rowid)",
                     (incident['project'], incident['recipient'], family, incident_id, cutoff),
@@ -3795,6 +3796,9 @@ class NotificationCenter:
             if before is None or before['status'] != 'claimed' or before['claimed_at'] != claimed_at or before['attempt'] != attempt:
                 return False
             denial = self._delivery_denial_reason(str(before['incident_id']), str(before['channel']), json.loads(before['target_json'] or '{}'))
+            if self._connection.execute("SELECT 1 FROM incidents WHERE id=? AND state='closed_silent'",
+                                        (before['incident_id'],)).fetchone():
+                denial = 'incident_closed_silent'
             if denial:
                 self._connection.execute(
                     "UPDATE deliveries SET status='cancelled',last_error=?,updated_at=? WHERE id=? AND status='claimed' AND claimed_at=? AND attempt=?",
@@ -4055,7 +4059,7 @@ class NotificationCenter:
         safe_error = " ".join((error or "").replace("\x00", "").splitlines())[-1000:] or None
         with self._lock, self._connection:
             row = self._connection.execute(
-                "SELECT d.id, d.status, d.claimed_at, d.attempt, d.incident_id, d.channel, d.delivery_key, d.updated_at, "
+                "SELECT d.id, d.status, d.claimed_at, d.attempt, d.incident_id, d.channel, d.delivery_key, d.updated_at, d.created_at, "
                 "d.policy_step_id, d.repeat_number, d.target_json, i.state, i.consumer_id, "
                 "i.consumer_policy_revision, i.event_type "
                 "FROM deliveries d JOIN incidents i ON i.id = d.incident_id WHERE d.id = ?", (delivery_id,),
@@ -4065,14 +4069,18 @@ class NotificationCenter:
             if reconciliation and str(row["status"]) != RECONCILIATION_PENDING:
                 return
             from .incident_call_chain import metadata, receipt_projection, advance, fallback_evidence
+            from .reconciliation_policy import RECONCILIATION_TTL_SECONDS
             chain = metadata(row)
+            # Only the day limit, checked here, may end a fenced attempt.
+            day_limit_end = (reconciliation and outcome == 'failed'
+                             and now - float(row['created_at']) >= RECONCILIATION_TTL_SECONDS)
             if chain and reconciliation and outcome == RECONCILIATION_PENDING:
                 # Query-only readback must not restart the grace period.
                 now = row['updated_at']
             if chain is not None and str(row['status']) not in {'claimed','sending',RECONCILIATION_PENDING}:
                 return
             if (chain is not None and 'fenced_plan' in chain and row['channel'] in {'matrix.call','telegram.call'}
-                    and reconciliation):
+                    and reconciliation and not day_limit_end):
                 return
             if (chain is not None and 'fenced_plan' in chain and row['channel'] in {'matrix.call','telegram.call'}
                     and row['status']=='sending' and outcome=='retry'):
@@ -4084,7 +4092,8 @@ class NotificationCenter:
             bounded_result = receipt_projection(result) if chain is not None else result
             if (chain is not None and 'fenced_plan' in chain and row['channel'] in {'matrix.call','telegram.call'}
                     and isinstance(bounded_result, Mapping) and bounded_result.get('receipt_type')
-                    and (row['status']!='sending' or claimed_at is None or attempt is None or reconciliation)):
+                    and (row['status']!='sending' or claimed_at is None or attempt is None or reconciliation)
+                    and not day_limit_end):
                 # A versioned receipt only belongs to the exact newly reserved
                 # sending lease. Neither unreserved work nor crash readback may
                 # consume it or create another channel.

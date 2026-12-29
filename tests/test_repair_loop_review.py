@@ -62,6 +62,15 @@ def test_overdue_remediation_is_cancelled_not_claimed(case, monkeypatch):
     assert count(center, "SELECT count(*) FROM deliveries WHERE id LIKE 'rem:%' AND status='cancelled'") == 2
 
 
+def test_plan_chosen_long_after_the_diagnosis_still_starts(case):
+    center = case.center
+    now = time.time()
+    with center._connection:
+        insert(center, case.inc, 'diag', DIAGNOSIS, 'sent', now - 6 * HOUR)
+        insert(center, case.inc, 'rem', REMEDIATION, 'queued', now - 5)
+    assert [d['id'] for d in center.claim_due_deliveries(channel_group='agent')] == ['rem']
+
+
 def test_just_admitted_old_job_holds_a_slot(case, monkeypatch):
     monkeypatch.setenv('NOTIFY_HERDER_CONCURRENCY', '1')
     center = case.center
