@@ -167,7 +167,7 @@ class ProducerSourceAdmissionTests(unittest.TestCase):
         # Agent Herder owns the fallback chain; Notice Place sends one launch
         # with the declared preference and no second route.
         self.assertEqual('fleet-health',posts[0]['project'])
-        self.assertEqual('minimax-coding-plan/MiniMax-M3.1-Flash',posts[0]['model'])
+        self.assertNotIn('model', posts[0])
         self.assertTrue(any('sessionId=native-diagnosis' in url and 'consume=0' in url for url in reads))
 
     def test_failed_first_run_carries_sources_and_a_later_held_ancestor_blocks(self):

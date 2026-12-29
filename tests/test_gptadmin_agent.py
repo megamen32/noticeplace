@@ -18,8 +18,6 @@ from notification_center.health_workflow import HealthWorkflow
 from notification_center.incident_model_policy import PROJECT_ROUTE_INTENT
 from notification_center.gptadmin_agent import (
     DirectHealthRemediationAdapter,
-    DurableHealthRemediationAdapter,
-    GptAdminAdmissionUnavailable,
     GptAdminAgentJobAdapter,
     HealthProgressSupervisor,
 )
@@ -851,7 +849,7 @@ class GptAdminAgentJobTests(unittest.TestCase):
         self.assertEqual(["repair_100"], list(jobs))
         self.assertEqual("repair_100", jobs["repair_100"].job_id)
 
-    def test_environment_uses_durable_hub_first_for_health_remediation(self) -> None:
+    def test_environment_uses_direct_herder_for_health_remediation(self) -> None:
         configured = {
             "health-diagnosis": {"url": "http://127.0.0.1:9001/webhooks/v1/health-diagnosis", "hmac_secret": "diagnosis-secret"},
             "health-remediation": {"url": "http://127.0.0.1:9001/webhooks/v1/health-remediation", "hmac_secret": "remediation-secret"},
@@ -860,20 +858,8 @@ class GptAdminAgentJobTests(unittest.TestCase):
             jobs = gptadmin_agent_jobs_from_environment()
         from notification_center.gptadmin_agent import DirectHealthDiagnosisAdapter
         self.assertIsInstance(jobs["health-diagnosis"], DirectHealthDiagnosisAdapter)
-        self.assertIsInstance(jobs["health-remediation"], DurableHealthRemediationAdapter)
-
-    def test_durable_remediation_falls_back_only_before_hub_admission(self) -> None:
-        primary = mock.Mock()
-        primary.send_with_progress.side_effect = GptAdminAdmissionUnavailable("connection refused")
-        fallback = mock.Mock()
-        fallback.send_with_progress.return_value = {"status": "completed", "job_id": "direct"}
-        adapter = DurableHealthRemediationAdapter(primary, fallback)
-        progress = mock.Mock()
-
-        result = adapter.send_with_progress({"incident": {"id": "inc-1"}}, "delivery-1", progress)
-
-        self.assertEqual("direct", result["job_id"])
-        fallback.send_with_progress.assert_called_once_with({"incident": {"id": "inc-1"}}, "delivery-1", progress)
+        from notification_center.gptadmin_agent import DirectHealthRemediationAdapter
+        self.assertIsInstance(jobs["health-remediation"], DirectHealthRemediationAdapter)
 
     def test_durable_remediation_never_falls_back_after_hub_admission(self) -> None:
         responses = iter([
@@ -895,12 +881,8 @@ class GptAdminAgentJobTests(unittest.TestCase):
             poll_interval_seconds=0,
             runner=runner,
         )
-        fallback = mock.Mock()
-        adapter = DurableHealthRemediationAdapter(primary, fallback)
-
         with self.assertRaisesRegex(RuntimeError, "unreachable"):
-            adapter.send({"incident": {"id": "inc-1"}}, "delivery-1")
-        fallback.send_with_progress.assert_not_called()
+            primary.send({"incident": {"id": "inc-1"}}, "delivery-1")
 
     def test_missing_durable_identity_is_uncertain_without_fallback(self) -> None:
         primary = GptAdminAgentJobAdapter(
@@ -909,13 +891,8 @@ class GptAdminAgentJobTests(unittest.TestCase):
             "route-secret",
             runner=lambda *_args, **_kwargs: _Response(202, {"status": "accepted"}),
         )
-        fallback = mock.Mock()
-        fallback.send_with_progress.return_value = {"status": "completed", "job_id": "direct"}
-        adapter = DurableHealthRemediationAdapter(primary, fallback)
-
         with self.assertRaisesRegex(RuntimeError, "durable job identity"):
-            adapter.send({"incident": {"id": "inc-1"}}, "delivery-1")
-        fallback.send_with_progress.assert_not_called()
+            primary.send({"incident": {"id": "inc-1"}}, "delivery-1")
 
     def test_direct_remediation_does_not_read_gptadmin_profile_file(self) -> None:
         adapter = DirectHealthRemediationAdapter(config_path=Path("/definitely/unreadable/gptadmin.json"))

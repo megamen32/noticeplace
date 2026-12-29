@@ -116,9 +116,12 @@ def _load_profile(profile_id: str, config_path: Path) -> dict[str, Any]:
 
 
 def _validate_profile(profile: dict[str, Any]) -> dict[str, str]:
+    from .repair_loop import origin
     normalized = {key: str(profile.get(key) or "").strip() for key in ("url", "harness", "name", "cwd", "mode", "instruction", "model", "reasoning", "topic", "callback_file", "diagnosis_timeout_seconds", "remediation_timeout_seconds", "start_plan_failover_seconds", "poll_seconds", "orchestrator_name", "orchestrator_requested_model", "orchestrator_model", "health_launch_token")}
     parsed = urllib.parse.urlsplit(normalized["url"])
-    if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "::1", "localhost") or parsed.path != "/api/sessions/new-or-resume":
+    if origin():
+        normalized['url'] = origin() + '/api/sessions/new-or-resume'
+    elif parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "::1", "localhost") or parsed.path != "/api/sessions/new-or-resume":
         raise RuntimeError("agent job profile URL must be the loopback Agent Herder new-or-resume endpoint")
     if normalized["harness"] not in ("opencode", "codex", "hermes", "zcode"):
         raise RuntimeError("agent job profile harness must be opencode, codex, hermes, or zcode")
@@ -159,6 +162,9 @@ def protected_launch_token(profile_id: str, config_path: Path) -> str:
     receipt, an audit row or an error message. An unavailable or unprotected
     profile yields no token, and the health launch then fails closed.
     """
+    from .repair_loop import origin, token as configured_token
+    if origin():
+        return configured_token()
     try:
         profile = _load_profile(profile_id, config_path)
     except RuntimeError:
@@ -239,7 +245,7 @@ def _repair_first_message(profile: Mapping[str, str], event: Mapping[str, Any], 
         "из защищённого ASK_HUMAN_ENV_FILE, не показывая и не копируя токен. "
         "Прогресс публикуй через noticeplace_incident_progress либо existing protected GPTADMIN_HEALTH_CALLBACK_FILE: JSON с url "
         "и tokens[original project] (legacy token только без карты tokens); user-owned mode 0600, authenticated loopback HTTP. "
-        "POST /v1/incidents/{original incident id}/health/progress: plan_id=repair, короткий реальный русский step, evidence_refs, "
+        "POST /v1/incidents/{original incident id}/health/progress: plan_id=" + str((health.get('selection') or {}).get('plan_id') or 'repair') + ", короткий реальный русский step, evidence_refs, "
         "стабильный progress_fingerprint, actor=agent-herder и Idempotency-Key. Если токена исходного проекта нет, не используй другой scope. "
         "Не раскрывай token/file contents в сообщениях. Наблюдение модели не является независимой verification и не закрывает инцидент; "
         "закрытие подтверждает отдельная проверка исходного источника. "
@@ -421,6 +427,9 @@ def _profile_seconds(profile: Mapping[str, str], key: str, default: float, minim
 
 
 def _read_json_request(request: urllib.request.Request, runner: Any, timeout: float = 90, *, response_limit: int = _RESPONSE_LIMIT) -> dict[str, Any]:
+    from .repair_loop import origin, herder_open
+    if origin() and request.full_url.startswith(origin() + '/') and runner is urllib.request.urlopen:
+        runner = herder_open
     endpoint = urllib.parse.urlsplit(request.full_url).path or "loopback"
     try:
         with runner(request, timeout=timeout) as response:
@@ -642,11 +651,8 @@ def project_launch(profile: Mapping[str, str], project: str, cwd: str, message: 
         payload["operation_id"] = operation_id
     if harness:
         payload["harness"] = harness
-    if model:
+    if model and purpose != HEALTH_LAUNCH_PURPOSE:
         payload["model"] = model
-    elif purpose == HEALTH_LAUNCH_PURPOSE:
-        # Herder's Notice Place v1 admission contract requires this exact route.
-        payload["model"] = "minimax-coding-plan/MiniMax-M3.1-Flash"
     if harness_order:
         # The configured project route decides the order; this profile value is
         # only a hint and must never override the saved route.
@@ -943,7 +949,10 @@ def _herder_loopback_profile() -> dict[str, str]:
     url = os.environ.get('NOTIFY_HEALTH_REMEDIATION_URL', 'http://127.0.0.1:18787/api/sessions/new-or-resume')
     cwd = os.environ.get('NOTIFY_HEALTH_REMEDIATION_CWD', '/home/roomhacker/ServersAdministartion')
     parsed = urllib.parse.urlsplit(url)
-    if (parsed.scheme != 'http' or parsed.hostname not in {'127.0.0.1', '::1', 'localhost'}
+    from .repair_loop import origin
+    if origin():
+        url = origin() + '/api/sessions/new-or-resume'
+    elif (parsed.scheme != 'http' or parsed.hostname not in {'127.0.0.1', '::1', 'localhost'}
             or parsed.path != '/api/sessions/new-or-resume' or parsed.query or parsed.fragment):
         raise ValueError('Herder seam must be the configured loopback endpoint')
     return {'url': url, 'cwd': os.path.normpath(cwd), 'harness': 'opencode'}
@@ -967,6 +976,11 @@ def _herder_http_token() -> str:
 def _herder_authorized_headers(url: str, headers: Mapping[str, str]) -> dict[str, str]:
     """Attach the existing Bearer only to the exact local Herder endpoints."""
     result = dict(headers)
+    from .repair_loop import origin, token as configured_token
+    if origin():
+        if url.startswith(origin() + '/'):
+            result['Authorization'] = 'Bearer ' + configured_token()
+        return result
     try:
         parsed = urllib.parse.urlsplit(url)
         allowed = (
@@ -1015,6 +1029,9 @@ def read_herder_human_request(request_id: str, runner: Any = urllib.request.urlo
         }),
         method="POST",
     )
+    from .repair_loop import herder_open
+    if runner is urllib.request.urlopen:
+        runner = herder_open
     with runner(request, timeout=5) as response:
         raw = response.read(_RESPONSE_LIMIT + 1)
     if len(raw) > _RESPONSE_LIMIT:
@@ -1155,6 +1172,9 @@ def resume_bound_native_session(request_id: str, harness: str, session_id: str, 
     # Preserve the completion envelope on non-2xx replies: only Herder's
     # explicit non-admission permits a retry. A generic HTTP/network error is
     # not proof that the bound native session did not receive the answer.
+    from .repair_loop import herder_open
+    if runner is urllib.request.urlopen:
+        runner = herder_open
     try:
         with runner(request, timeout=10) as response:
             raw = response.read(_RESPONSE_LIMIT + 1)
@@ -1807,7 +1827,7 @@ def run_profile(
     profile = _validate_profile(configured)
     incident_project = str(incident.get("project") or "")
     from .incident_model_policy import PROJECT_ROUTE_INTENT
-    incident_model = _selected_incident_model(event) if profile_id in _HEALTH_JOB_IDS and not continuation else ""
+    incident_model = PROJECT_ROUTE_INTENT if profile_override and profile_id in _HEALTH_JOB_IDS else (_selected_incident_model(event) if profile_id in _HEALTH_JOB_IDS and not continuation else "")
     if profile_id in _HEALTH_JOB_IDS and not continuation:
         selected_model = "" if incident_model == PROJECT_ROUTE_INTENT else incident_model or profile["model"]
         if not incident_model and not selected_model:
@@ -1825,9 +1845,8 @@ def run_profile(
             require_herder_owner_running(profile, runner)
         except HerderOwnerStateBlocked as error:
             return _owner_blocked_receipt(error, event, profile_id, operation_id)
-    if profile_id in _REPAIR_FIRST_JOB_IDS:
-        # Validate the callback credential before creating a session, avoiding
-        # an untracked agent if the result sink is unavailable.
+    if profile_id in _REPAIR_FIRST_JOB_IDS and not admission_only:
+        # Direct admissions report through Herder's bound executor session.
         _load_health_callback(profile, str(incident.get("project") or ""))
     classification = None
     if profile_id in _REPAIR_FIRST_JOB_IDS and (event.get('health') or {}).get('classifier_enabled') is True:

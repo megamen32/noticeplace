@@ -224,7 +224,8 @@ class DirectHealthDiagnosisAdapter:
 
     def send_with_progress(self, payload: dict[str, Any], idempotency_key: str,
                            progress_callback: Callable[[Mapping[str, Any]], None] | None = None) -> dict[str, Any]:
-        from .agent_job_helper import default_profile_path, protected_launch_token, run_profile
+        from .agent_job_helper import default_profile_path, run_profile
+        from .repair_loop import origin, token, herder_open
         event = _agent_job_event(self.job_id, payload, idempotency_key)
         identity = direct_diagnosis_identity(payload, idempotency_key)
         result = {'job_id': 'direct-agent-herder', 'route_id': 'noticeplace-direct-health-diagnosis',
@@ -244,7 +245,7 @@ class DirectHealthDiagnosisAdapter:
             if admission:
                 request_state['started'] = True
             try:
-                response = urllib.request.urlopen(request, **options)
+                response = herder_open(request, **options)
             except urllib.error.HTTPError as error:
                 if admission:
                     request_state['http_status'] = error.code
@@ -255,11 +256,13 @@ class DirectHealthDiagnosisAdapter:
 
         try:
             config_path = default_profile_path()
-            profile = {'url': os.environ.get('NOTIFY_HEALTH_DIAGNOSIS_URL', 'http://127.0.0.1:18787/api/sessions/new-or-resume'),
+            if not origin():
+                raise ValueError('Herder is not configured')
+            profile = {'url': origin() + '/api/sessions/new-or-resume',
                        'name': 'health_diagnosis_direct', 'harness': HEALTH_EXECUTION_PROFILE['runtime'],
-                       'cwd': os.environ.get('NOTIFY_HEALTH_DIAGNOSIS_CWD', '/home/roomhacker/ServersAdministartion'),
+                       'cwd': os.environ.get('NOTIFY_HEALTH_DIAGNOSIS_CWD', '/'),
                        'mode': 'queue', 'instruction': 'Investigate the incident.', 'model': '',
-                       'health_launch_token': protected_launch_token(self.job_id, config_path)}
+                       'health_launch_token': token()}
             receipt = run_profile(self.job_id, event, config_path, runner=runner, profile_override=profile,
                                   session_callback=admitted, admission_only=True)
         except Exception as error:
@@ -285,7 +288,6 @@ class DirectHealthDiagnosisAdapter:
         return self.send_with_progress(payload, idempotency_key)
 
     def reconcile(self, payload: dict[str, Any], idempotency_key: str, previous: Mapping[str, Any]) -> dict[str, Any]:
-        from .agent_job_helper import default_profile_path, protected_launch_token
         identity = direct_diagnosis_identity(payload, idempotency_key)
         receipt = previous.get('agent_receipt')
         if not isinstance(receipt, Mapping) or any(receipt.get(k) != v for k, v in identity.items()):
@@ -294,16 +296,15 @@ class DirectHealthDiagnosisAdapter:
         if (not canonical.startswith('/') or canonical.startswith('//') or os.path.normpath(canonical) != canonical
                 or (receipt.get('canonical_project_key') and receipt['canonical_project_key'] != canonical)):
             return {'outcome': 'reconciliation_pending', 'status': 'unknown'}
-        parsed = urllib.parse.urlsplit(os.environ.get('NOTIFY_HEALTH_DIAGNOSIS_URL', 'http://127.0.0.1:18787/api/sessions/new-or-resume'))
-        base = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, '', '', ''))
-        token = protected_launch_token(self.job_id, default_profile_path())
-        if not token:
+        from .repair_loop import origin, herder_open
+        base = origin()
+        if not base:
             return {'outcome': 'reconciliation_pending', 'status': 'unknown'}
-        headers = {'Accept': 'application/json', 'Authorization': f'Bearer {token}'}
+        headers = {'Accept': 'application/json'}
         try:
             query = urllib.parse.urlencode({'project': canonical, 'operation_id': identity['operation_id']})
             request = urllib.request.Request(f'{base}/api/automation/project-launch?{query}', headers=headers)
-            with urllib.request.urlopen(request, timeout=10) as response:
+            with herder_open(request, timeout=10) as response:
                 body = response.read(_RESPONSE_LIMIT + 1)
             if len(body) > _RESPONSE_LIMIT:
                 raise ValueError('oversized response')
@@ -390,30 +391,6 @@ class DirectHealthRemediationAdapter:
                 "evidence_refs": receipt.get("evidence_refs", [])[:16],
             },
         }
-
-
-class DurableHealthRemediationAdapter:
-    """Prefer GPTAdmin durability and fall back only before durable admission."""
-
-    job_id = "health-remediation"
-
-    def __init__(self, primary: Any, fallback: Any) -> None:
-        self.primary = primary
-        self.fallback = fallback
-
-    def send(self, payload: dict[str, Any], idempotency_key: str) -> dict[str, Any]:
-        return self.send_with_progress(payload, idempotency_key)
-
-    def send_with_progress(
-        self,
-        payload: dict[str, Any],
-        idempotency_key: str,
-        progress_callback: Callable[[Mapping[str, Any]], None] | None = None,
-    ) -> dict[str, Any]:
-        try:
-            return self.primary.send_with_progress(payload, idempotency_key, progress_callback)
-        except GptAdminAdmissionUnavailable:
-            return self.fallback.send_with_progress(payload, idempotency_key, progress_callback)
 
 
 def _safe_health_ref(value: Any, limit: int = 128) -> str:

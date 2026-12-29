@@ -27,7 +27,7 @@ def herder_launch_contract(body):
                 facts.append(value)
     policy = body.get('incident_session_policy')
     return (body.get('purpose') == 'noticeplace.health-analysis'
-            and body.get('harness') == 'opencode' and body.get('model') == HERDER_MODEL
+            and body.get('harness') == 'opencode' and 'model' not in body
             and all(isinstance(body.get(k), str) and body[k].strip() and len(body[k]) <= limit
                     and not any(ord(c) < 32 or ord(c) == 127 for c in body[k])
                     for k, limit in (('project', 4096), ('cwd', 4096), ('operation_id', 512)))
@@ -98,7 +98,7 @@ def test_admission_rejection_requires_exact_complete_nonconflicting_evidence():
     (True, 'admission_failed', False, ''),
     (True, 'succeeded', True, ''),
     (False, '', False, 'pre_request'), (True, '', False, 'transport'),
-    (False, '', False, 'http_rejection'), (False, '', False, 'missing_callback'),
+    (False, '', False, 'http_rejection'), (False, '', False, 'missing_token'),
 ])
 def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, terminal, race, diagnostic):
     admitted = {}
@@ -253,17 +253,20 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
     callback = tmp_path / 'callback.json'
     callback.write_text(json.dumps({'url': f'http://127.0.0.1:{port}', 'token': 'source'}))
     callback.chmod(0o600)
-    if diagnostic == 'missing_callback':
-        callback.unlink()
+    callback.unlink()
     db = tmp_path / 'notice.sqlite'
+    token_file = tmp_path / 'herder.token'
+    token_file.write_text('fixture-token')
+    if diagnostic == 'missing_token':
+        token_file.unlink()
     env = {**os.environ, 'NOTIFY_CENTER_DB': str(db), 'NOTIFY_CENTER_HOST': '127.0.0.1',
            'NOTIFY_CENTER_PORT': str(port), 'NOTIFY_CENTER_HEALTH_TOKEN': 'health', 'NOTIFY_MCP_TOKEN': 'mcp',
            'NOTIFY_CENTER_TOKENS_JSON': json.dumps({'source': {'project': '/fixture/project', 'max_severity': 'emergency',
                                                                'agent_jobs': ['health-diagnosis']}}),
            'NOTIFY_GPTADMIN_AGENT_JOBS_JSON': json.dumps({'health-diagnosis': {'url': 'http://127.0.0.1:1/webhooks/v1/unused', 'hmac_secret': 'unused'}}),
            'GPTADMIN_AGENT_JOBS_FILE': str(config), 'GPTADMIN_HEALTH_CALLBACK_FILE': str(callback),
-           'NOTIFY_HEALTH_DIAGNOSIS_URL': f'http://127.0.0.1:{fixture.server_port}/api/sessions/new-or-resume',
-           'NOTIFY_HEALTH_REMEDIATION_URL': f'http://127.0.0.1:{fixture.server_port}/api/sessions/new-or-resume',
+           'NOTIFY_HERDER_ORIGIN': f'http://127.0.0.1:{fixture.server_port}',
+           'NOTIFY_HERDER_TOKEN_FILE': str(token_file),
            'NOTIFY_HEALTH_DIAGNOSIS_CWD': str(tmp_path), 'NOTIFY_CENTER_MESSAGE_WORKERS': '0',
            'NOTIFY_CENTER_CALL_WORKERS': '0', 'NOTIFY_MCP_HTTP_URL': ''}
     process = subprocess.Popen([sys.executable, 'bin/notify-center'], env=env, stdout=subprocess.DEVNULL)
@@ -288,21 +291,22 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
             time.sleep(.1)
             with sqlite3.connect(db) as connection:
                 row = connection.execute('SELECT status,result_json FROM deliveries WHERE id=?', (created['agent_job_delivery_id'],)).fetchone()
+            if diagnostic in ('pre_request', 'missing_token') and row and row[0] == 'queued' and row[1]:
+                assert not calls and not state['lookups']
+                return
             if row and row[0] == 'reconciliation_pending' and row[1]:
                 break
         launches = [body for path, body in calls if path == '/api/automation/project-launch']
-        if diagnostic not in ('pre_request', 'missing_callback'):
+        if diagnostic not in ('pre_request', 'missing_token'):
             assert len(launches) == 1
-            assert launches[0].get('model') == HERDER_MODEL
+            assert 'model' not in launches[0]
             assert herder_launch_contract(launches[0])
             facts = json.loads(launches[0]['message'].splitlines()[-1])
             assert facts['id'] == created['incident_id']
         if diagnostic:
             expected = {'pre_request': {'stage': 'pre_request', 'error': 'owner_state_unavailable'},
                         'transport': {'stage': 'request', 'error': 'transport_uncertain'},
-                        'http_rejection': {'stage': 'request', 'error': 'http_rejection', 'http_status': 403},
-                        'missing_callback': {'stage': 'pre_request', 'error': 'local_failure',
-                                             'component': 'callback', 'error_type': 'RuntimeError'}}
+                        'http_rejection': {'stage': 'request', 'error': 'http_rejection', 'http_status': 403}}
             read = urllib.request.Request(base + '/v1/incidents/' + created['incident_id'],
                                           headers={'Authorization': 'Bearer source'})
             with urllib.request.urlopen(read, timeout=2) as response:
@@ -310,7 +314,7 @@ def test_direct_diagnosis_is_durable_and_nonterminal(tmp_path, lose_response, te
             assert job['status'] == 'unknown' and job['delivery_status'] == 'reconciliation_pending'
             assert job['diagnostic'] == expected[diagnostic]
             assert 'fixture-token' not in json.dumps(job)
-            assert len(launches) == (0 if diagnostic in ('pre_request', 'missing_callback') else 1)
+            assert len(launches) == 1
             with urllib.request.urlopen(request, timeout=2) as response:
                 assert json.load(response)['incident_id'] == created['incident_id']
             for _ in range(120):

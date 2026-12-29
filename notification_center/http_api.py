@@ -28,7 +28,7 @@ from .core import (CONNECTION_TEST_EVENT, RECONCILIATION_PENDING,
                    AuthorizationError, IdempotencyConflict, NotificationCenter,
                    NotificationCenterError, ValidationError)
 from .gptadmin_phone import GptAdminPhoneAdapter
-from .gptadmin_agent import DirectHealthDiagnosisAdapter, DirectHealthRemediationAdapter, DurableHealthRemediationAdapter, GptAdminAgentJobAdapter
+from .gptadmin_agent import DirectHealthDiagnosisAdapter, DirectHealthRemediationAdapter, GptAdminAgentJobAdapter
 from .health_workflow import HealthWorkflow, TelegramHealthPlanCodec, health_plan_keyboard as health_plan_keyboard_cards, normalize_health_recommendation, sanitize_bounded_text, validate_health_plans
 from .instructions import noticeplace_instructions
 from .incident_call_chain import (destination_mismatch, expected_request_id,
@@ -189,7 +189,7 @@ def telegram_mode_for_payload(payload: Mapping[str, Any]) -> str:
     A question or plan keyboard makes the card a «Решения» card regardless of
     the incident severity: the owner must always see the buttons.
     """
-    if any(payload.get(key) for key in ("human_question", "choices", "health_plans", "health_session")):
+    if (payload.get('health_outcome') or {}).get('options') or any(payload.get(key) for key in ("human_question", "choices", "health_plans", "health_session")):
         return "decisions"
     # Exact existing-card outcomes pass the server-side admission gate and
     # remain notifications even when the old incident belonged to logs.
@@ -1759,9 +1759,8 @@ class DeliveryWorker:
                 else:
                     receipt = adapter.send(payload, str(delivery["delivery_key"]))
                 if job_name == 'health-diagnosis' and receipt.get('route_id') == 'noticeplace-direct-health-diagnosis':
-                    self._center.complete_delivery(delivery['id'], RECONCILIATION_PENDING,
-                        claimed_at=delivery.get('claimed_at'), attempt=delivery.get('attempt'),
-                        result=receipt, schedule_failure_neighbours=False)
+                    from .repair_loop import finish_dispatch
+                    finish_dispatch(self._center, delivery, receipt)
                     return
                 workflow_result = self._center.record_agent_job_result(
                     str(delivery["incident_id"]),
@@ -3828,7 +3827,7 @@ def call_adapters_from_environment(environment: Mapping[str, str] | None = None)
     environment = environment or os.environ
     raw = environment.get("NOTIFY_CALL_WEBHOOKS_JSON", "").strip()
     if not raw:
-        return {}
+        raw = '{}'
     try:
         configured = json.loads(raw)
     except json.JSONDecodeError as error:
@@ -3859,12 +3858,17 @@ def gptadmin_agent_jobs_from_environment() -> dict[str, Any]:
         raise RuntimeError("NOTIFY_GPTADMIN_AGENT_JOBS_JSON must be a JSON object") from error
     if not isinstance(configured, dict):
         raise RuntimeError("NOTIFY_GPTADMIN_AGENT_JOBS_JSON must be a JSON object")
-    result: dict[str, GptAdminAgentJobAdapter] = {}
+    if os.environ.get('NOTIFY_HERDER_ORIGIN') or not configured:
+        configured.update({'health-diagnosis': {}, 'health-remediation': {}})
+    result: dict[str, Any] = {}
     for job_id, value in configured.items():
         if not isinstance(job_id, str) or not isinstance(value, dict):
             raise RuntimeError("each GPTAdmin agent job must be a named object")
         if job_id == 'health-diagnosis':
             result[job_id] = DirectHealthDiagnosisAdapter()
+            continue
+        if job_id == 'health-remediation':
+            result[job_id] = DirectHealthRemediationAdapter()
             continue
         result[job_id] = GptAdminAgentJobAdapter(
             job_id,
@@ -3873,11 +3877,6 @@ def gptadmin_agent_jobs_from_environment() -> dict[str, Any]:
             float(value.get("timeout_seconds") or 90),
             float(value.get("poll_interval_seconds") or 1),
             float(value.get("stale_progress_seconds") or 120),
-        )
-    if "health-remediation" in result:
-        result["health-remediation"] = DurableHealthRemediationAdapter(
-            result["health-remediation"],
-            DirectHealthRemediationAdapter(),
         )
     return result
 
