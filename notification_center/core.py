@@ -3421,6 +3421,8 @@ class NotificationCenter:
             return None
         if self._pending_operator_question(incident_id):
             return None
+        if channel == 'telegram.main' and ((target or {}).get('health_outcome') or {}).get('options'):
+            return None
         internal_notice = str(incident['event_type'] or '') in {'executor.digest', 'agent.done'}
         if incident['kind'] != 'incident' and not internal_notice:
             return None
@@ -3456,7 +3458,7 @@ class NotificationCenter:
             incident = self._row(self._connection.execute(
                 "SELECT severity, event_type FROM incidents WHERE id = ?", (incident_id,)
             ).fetchone())
-            if self._pending_operator_question(incident_id):
+            if self._pending_operator_question(incident_id) or ((target or {}).get('health_outcome') or {}).get('options'):
                 mode = 'decisions'
             elif incident and (self._manual_card_update_allowed(incident_id, channel, target)
                                or self._resolved_card_update_allowed(incident_id, channel, target)):
@@ -3740,6 +3742,11 @@ class NotificationCenter:
                 cursor = self._connection.execute("UPDATE deliveries SET status = 'claimed', claimed_at = ?, attempt = attempt + 1, updated_at = ? WHERE id = ? AND (status = 'queued' OR (status = 'claimed' AND claimed_at <= ?))", (now, now, row["id"], now - max(1, lease_seconds)))
                 if cursor.rowcount != 1:
                     continue
+                if row['channel'] in ('gptadmin.agent:health-diagnosis', 'gptadmin.agent:health-remediation'):
+                    from .repair_loop import claim_allowed
+                    if not claim_allowed(self, row, db_now):
+                        self._connection.execute("UPDATE deliveries SET status='queued',attempt=attempt-1,claimed_at=NULL,due_at=? WHERE id=? AND status='claimed'", (now+15,row['id']))
+                        continue
                 claimed = self._connection.execute("SELECT * FROM deliveries WHERE id = ?", (row["id"],)).fetchone()
                 result.append(dict(claimed))
             return result
@@ -5885,6 +5892,8 @@ class NotificationCenter:
         return result
 
     def _require_health_progress_plan(self, incident_id, safe_plan):
+        if safe_plan and self._health_selected_plan(incident_id) == safe_plan:
+            return
         candidates = self._health_plan_candidates(incident_id)
         # A repair-first executor has no plan card: its own pinned plan carries
         # the progress. A card-backed incident keeps the selection gate.
@@ -6342,9 +6351,14 @@ class NotificationCenter:
                     or self._notification_prefix_muted(project, recipient, collapse, dedup)
                 incident["lifecycle"] = self.incident_lifecycle(incident_id)
                 jobs = self._connection.execute(
-                    "SELECT id,status,result_json FROM deliveries WHERE incident_id=? AND channel='gptadmin.agent:health-diagnosis' ORDER BY created_at",
+                    "SELECT id,status,result_json,last_error FROM deliveries WHERE incident_id=? AND channel='gptadmin.agent:health-diagnosis' ORDER BY created_at",
                     (incident_id,)).fetchall()
                 incident['diagnosis_jobs'] = []
+                if jobs and incident['state'] != 'resolved':
+                    if str(jobs[-1]['last_error'] or '').startswith('Herder недоступен'):
+                        incident['repair_note'] = jobs[-1]['last_error']
+                    elif not incident['lifecycle']:
+                        incident['repair_note'] = 'У источника нет проверки. Ждём прекращения сигнала.'
                 for job in jobs:
                     try:
                         receipt = json.loads(job['result_json'] or '{}')

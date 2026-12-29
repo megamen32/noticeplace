@@ -191,7 +191,9 @@ def expire_verification_requests(center, *, now=None, limit=20):
     if not finite_timestamp(now) or not 1 <= limit <= 100:
         raise ValueError('bounded timestamp and limit required')
     report = dict(expired=0, continuations=0)
+    from .repair_loop import expire, can_resume
     with center._lock, center._connection:
+        expire(center, now, limit)
         rows = center._connection.execute("""SELECT l.* FROM incident_lifecycle l
           JOIN incidents i ON i.id=l.incident_id
           WHERE l.verification_state IN ('due','unknown','degraded','recovering')
@@ -210,7 +212,7 @@ def expire_verification_requests(center, *, now=None, limit=20):
                     continuation = json.loads(shared['continuation_json'])
             if continuation_can_retarget(center, continuation, row['incident_id']):
                 continuation = None
-            if not continuation and all(row[f] for f in ('session_id','harness','attempt_id','executor_principal')):
+            if not continuation and all(row[f] for f in ('session_id','harness','attempt_id','executor_principal')) and can_resume(center, row['incident_id'], now):
                 continuation = {f:row[f] for f in ('session_id','harness','attempt_id','request_id','generation')}
                 continuation['incident_id'] = row['incident_id']
                 continuation['evidence_refs'] = [
@@ -603,6 +605,9 @@ def finish(center, token, incident_id, key, body):
             center._audit(incident_id, 'health.work_finished_late', principal(center, token), late_result)
             return late_result
         bound = center.latest_health_agent_session(incident_id)
+        if not bound:
+            jobs = center.get_incident(incident_id)['diagnosis_jobs']
+            bound = next((job for job in reversed(jobs) if job['session_id']), None)
         if bound and (bound.get('session_id') != body['session_id'] or bound.get('harness') != body['harness']):
             raise ValidationError('completion must match the incident native session')
         if row['session_id'] and (row['session_id'] != body['session_id'] or row['harness'] != body['harness']):
@@ -818,7 +823,8 @@ def _accept_check(center, token, incident_id, key, body, row, encoded):
     # One healthy observation is a sample, not a recovery. The episode closes
     # only after the source confirmed the target healthy again.
     observe_healthy(center, incident_id, state == 'healthy')
-    confirmed = state == 'healthy' and sustained_healthy(center, incident_id)
+    from .repair_loop import transition, can_resume
+    confirmed = transition(state, 0, 0) == 'closed' and sustained_healthy(center, incident_id)
     if confirmed:
         center._transition(incident_id,'resolved',principal(center,token))
         center.schedule_health_outcome(incident_id,'recovered','source-check:'+row['request_id'])
@@ -833,7 +839,7 @@ def _accept_check(center, token, incident_id, key, body, row, encoded):
     # must keep the episode open, but it must not manufacture a continuation
     # with null session/attempt fields or schedule a repair delivery that has
     # no admitted executor operation behind it.
-    if state == 'degraded' and not continuation and all(row[f] for f in ('attempt_id', 'session_id', 'harness')):
+    if state == 'degraded' and not continuation and all(row[f] for f in ('attempt_id', 'session_id', 'harness')) and can_resume(center, incident_id):
         continuation = {f:row[f] for f in ('session_id','harness','attempt_id','request_id','generation')}
         continuation['incident_id'] = incident_id
         continuation['evidence_refs'] = center._health_value(body['evidence_refs'])

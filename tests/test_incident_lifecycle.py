@@ -18,6 +18,14 @@ class LifecycleTests(unittest.TestCase):
     def finish(self, attempt='one'):
         return self.center.record_work_finished('agent',self.inc,'finish:'+attempt,dict(attempt_id=attempt,session_id='session',harness='codex',evidence_refs=['change']))
 
+    def test_three_failed_checks_notify_once(self):
+        for n in range(3):
+            result = self.check(self.finish(str(n)), 'degraded')
+            self.assertEqual(n < 2, bool(result.get('continuation_delivery_id')))
+        notices = self.center._connection.execute("SELECT target_json FROM deliveries WHERE delivery_key LIKE '%:repair.limit'").fetchall()
+        self.assertEqual(1, len(notices))
+        self.assertIn('options', notices[0][0])
+
     def test_historical_initialization_respects_bounded_mesh_pages(self):
         import json
         import sqlite3
@@ -33,6 +41,7 @@ class LifecycleTests(unittest.TestCase):
             connection = self.center._connection
             connection.execute('UPDATE events SET created_at=0,payload_json=? WHERE idempotency_key=?',
                 (json.dumps({**event,'correlation_id':'older-by-clock','observed_at':300}), 'history-repeat:'+str(index)))
+            connection.commit()
         self.center._connection.execute('DELETE FROM incident_lifecycle')
         self.center._connection.commit()
         connection = self.center._connection

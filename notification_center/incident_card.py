@@ -155,6 +155,10 @@ def render(payload: Mapping[str, Any], codec: Any = None) -> tuple[str, dict[str
     elif severity == 'critical':
         title = 'Критично: ' + title
     text = 'Сервис: ' + service + '\n\n' + title
+    if outcome.get('options'):
+        text += '\n' + sanitize_bounded_text(outcome['reason'], 300) + '\n' + ' · '.join(outcome['options'])
+    elif incident.get('repair_note'):
+        text += '\n' + incident['repair_note']
     # Keep report structure (tables, lists and paragraphs) for the Telegram
     # formatter while applying the same secret redaction and per-line bound.
     raw_body = str(incident.get('body') or '').replace('\x00', '')

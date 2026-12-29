@@ -15,9 +15,10 @@ class HerderPolicyClient:
 
     def __init__(self, url=None, runner=None, timeout=1.0):
         configured = url or os.environ.get('NOTIFY_HEALTH_REMEDIATION_URL', 'http://127.0.0.1:18787/api/sessions/new-or-resume')
-        parsed = urllib.parse.urlsplit(configured)
+        from .repair_loop import origin, herder_open
+        parsed = urllib.parse.urlsplit(url or origin() or configured)
         self.url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, '/api/automation/launch-policy', '', ''))
-        self.runner = runner or urllib.request.urlopen
+        self.runner = runner or herder_open
         self.timeout = timeout
 
     def read(self):
