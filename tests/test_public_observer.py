@@ -86,11 +86,16 @@ def test_packaged_observer_has_only_loopback_listener_and_no_workers(tmp_path):
                   if os.readlink(fd).startswith('socket:[')}
         listeners = []
         for table in ('tcp', 'tcp6'):
+            if not (proc / 'net' / table).exists():
+                continue  # a machine without IPv6
             for line in (proc / 'net' / table).read_text().splitlines()[1:]:
                 fields = line.split()
                 if fields[3] == '0A' and fields[9] in inodes:
                     listeners.append((table, fields[1]))
         assert listeners == [('tcp', f'0100007F:{port:04X}')]
+        # The connection above gets a request thread that ends by itself; a worker never would.
+        while len(list((proc / 'task').iterdir())) > 1 and time.monotonic() < deadline:
+            time.sleep(.05)
         assert len(list((proc / 'task').iterdir())) == 1
         conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
         conn.request('GET', '/health', headers={'Authorization': 'Bearer health'})
