@@ -16,28 +16,63 @@ def transition(state, rounds, elapsed, failures=0):
             'degraded': 'resume', 'unknown': 'wait'}[state]
 
 
+LOOP_SECONDS = 7200
+SPEAK_SECONDS = 86400
+
+
+def expiry_speaks(last_attempt, now):
+    """A deadline message is news only while the last attempt is recent."""
+    return last_attempt is not None and now - last_attempt < SPEAK_SECONDS
+
+
+def attempt_counts(started, now):
+    """An attempt holds a repair slot only while a loop may still run."""
+    return started is not None and now - started < LOOP_SECONDS
+
+
+EXPIRED = 'Время автоматического ремонта истекло. Восстановление не подтверждено.'
+
+
+def last_attempt(db, incident):
+    return db.execute("""SELECT max(created_at) FROM deliveries WHERE incident_id=?
+        AND channel IN ('gptadmin.agent:health-diagnosis','gptadmin.agent:health-remediation')""",
+        (incident,)).fetchone()[0]
+
+
+def end_loop(center, incident, now):
+    """Speak about a recent loop; end an old one with an audit row only."""
+    last = last_attempt(center._connection, incident)
+    if expiry_speaks(last, now):
+        notify(center, incident, EXPIRED)
+    else:
+        center._audit(incident, 'repair_loop_expired_silently', 'policy',
+                      {'last_attempt_at': last, 'reason': 'repair loop older than one day'})
+
+
 def claim_allowed(center, row, now):
     db = center._connection
     incident = row['incident_id']
     if row['channel'] == 'gptadmin.agent:health-diagnosis':
         first = db.execute("SELECT min(created_at) FROM deliveries WHERE incident_id=? AND channel=?", (incident, row['channel'])).fetchone()[0]
         if transition('new', 0, now-first) == 'owner':
-            notify(center, incident, 'Время автоматического ремонта истекло. Восстановление не подтверждено.')
             db.execute("UPDATE deliveries SET status='cancelled',last_error='repair deadline' WHERE id=?", (row['id'],))
+            end_loop(center, incident, now)
             return False
     try:
         capacity = max(1, int(os.getenv('NOTIFY_HERDER_CONCURRENCY', '2')))
     except ValueError:
         capacity = 2
-    # Called inside the claim transaction, after its conditional write.
+    # Called inside the claim transaction, after its conditional write. Only
+    # attempts a loop may still be running hold a slot, also after a restart.
+    since = now - LOOP_SECONDS
     active, same = db.execute('''SELECT count(DISTINCT d.incident_id), max(d.incident_id=?)
         FROM deliveries d JOIN incidents i ON i.id=d.incident_id
         WHERE d.channel IN ('gptadmin.agent:health-diagnosis','gptadmin.agent:health-remediation')
         AND d.id<>? AND d.status IN ('claimed','sending','reconciliation_pending')
-        AND i.state NOT IN ('resolved','discarded')''', (incident, row['id'])).fetchone()
+        AND d.created_at>? AND i.state NOT IN ('resolved','discarded')''', (incident, row['id'], since)).fetchone()
     continuation = ':source-check:' in row['delivery_key']
     if same and continuation:
-        return not db.execute("SELECT 1 FROM deliveries WHERE incident_id=? AND id<>? AND channel LIKE 'gptadmin.agent:%' AND status IN ('claimed','sending')", (incident, row['id'])).fetchone()
+        return not db.execute("SELECT 1 FROM deliveries WHERE incident_id=? AND id<>? AND channel LIKE 'gptadmin.agent:%' AND status IN ('claimed','sending') AND created_at>?", (incident, row['id'], since)).fetchone()
     return not same and active < capacity
 
 
@@ -87,9 +122,10 @@ def expire(center, now, limit):
         AND json_valid(d.result_json) AND json_extract(d.result_json,'$.route_id')='noticeplace-direct-health-diagnosis'
         AND d.status IN ('sent','sending','reconciliation_pending')
         AND NOT EXISTS (SELECT 1 FROM deliveries n WHERE n.delivery_key=d.incident_id||':telegram.main:repair.limit')
-        LIMIT ?""", (now-7200, limit)).fetchall()
+        AND NOT EXISTS (SELECT 1 FROM audit_events a WHERE a.incident_id=d.incident_id AND a.type='repair_loop_expired_silently')
+        LIMIT ?""", (now-LOOP_SECONDS, limit)).fetchall()
     for row in rows:
-        notify(center, row[0], 'Время автоматического ремонта истекло. Восстановление не подтверждено.')
+        end_loop(center, row[0], now)
 
 
 def can_resume(center, incident, now=None):
