@@ -44,7 +44,10 @@ an outstanding request. An unknown POST admission fences dependent recovery or
 continuation until exact receipt reconciliation. On the next tick the client
 reads GET incident.lifecycle.last_check_receipt and clears the fence only when
 request ID, idempotency key, generation and observed state all match; otherwise
-it leaves the intent pending without retrying POST. It must not suppress independent
+it repeats the same body under the same idempotency key. The server looks the key
+up first, so that returns the stored receipt, or judges the submission once. HTTP
+400 proves it was not accepted, and checks go on with the current request; any
+other error keeps the fence until the next tick. It must not suppress independent
 new-fault registration. Poll failures are not healthy observations. Adapters own
 that distinction; this client never sends ordinary events or launches repair.
 
