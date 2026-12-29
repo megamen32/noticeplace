@@ -11,7 +11,7 @@ from notification_center.repair_pull_store import claim, heartbeat, issue_worker
 
 @pytest.fixture
 def loop():
-    from test_incident_lifecycle import LifecycleTests
+    from tests.test_incident_lifecycle import LifecycleTests
     case = LifecycleTests()
     case.setUp()
     try:
