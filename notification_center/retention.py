@@ -66,6 +66,9 @@ class RetentionWorker:
 
     def run_batch(self, *, now: float | None = None, dry_run: bool = True,
                   full_preview: bool = False) -> RetentionResult:
+        # Full preview is a read-only report, including when a caller also
+        # supplies the ordinary apply flag. Normalize before any mutation.
+        dry_run = bool(dry_run or full_preview)
         days = self._effective_days()
         cutoff = (time.time() if now is None else float(now)) - days * 86400
         storm_deleted = 0
