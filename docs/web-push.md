@@ -4,14 +4,14 @@ Use the protected **Уведомления на этом устройстве** 
 
 Set these in the primary environment read by the console and the native API/message worker:
 
-- `NOTIFY_PUSH_KEY`: path to an existing P-256 VAPID private PEM file, mode 0600, readable by the runtime user. To reuse Herder’s application key, provision the same key securely. Each origin registers its own browser subscription.
+- `NOTIFY_PUSH_KEY`: path to Herder’s unpadded base64url text encoding of exactly 32 raw P-256 private-key bytes. The file may be a Kubernetes Secret symlink; it must be a regular file after following links and have no permissions for “other” users (group access is allowed). Provision the same key securely; this service never creates a key. Each origin registers its own browser subscription.
 - `NOTIFY_PUSH_SUBJECT`: VAPID contact URI (`mailto:` or HTTPS).
 - `NOTIFY_PUSH_OWNER`: exact incident recipient for the protected operator console.
-- `NOTIFY_PUSH_TOKEN`: dedicated random bearer credential shared only with the local console bridge. The bridge connects to loopback on `NOTIFY_CENTER_PORT` (default 8091).
+- `NOTIFY_PUSH_TOKEN`: dedicated random bearer credential shared only with the local console bridge. The bridge connects to `NOTIFY_PUSH_API` (default `http://127.0.0.1:8091`); the bearer is sent only to that origin, without following redirects.
 - `NOTIFY_PUSH_IMPORTANT=1` optionally includes important alerts. Critical and emergency alerts bypass quiet hours.
 
-The native runtime image includes pywebpush. For native Python installs and decryption tests install `pywebpush==2.5.0` in the runtime interpreter. With missing settings or key, `/health` reports `web.push.enabled=false`.
+The native runtime image includes pywebpush. For native Python installs and decryption tests install the pinned dependency set from `deploy/container/requirements-web-push.txt` with pip `--require-hashes` (Python 3.12, Linux amd64). With missing or invalid configuration, `/health` reports `web.push.enabled=false` and a path-free `reason`: `no_key`, `bad_key`, `no_owner`, or `no_library`.
 
 The owner bearer protects `GET /v1/push/config`, `GET/POST/DELETE /v1/push/subscriptions` and `POST /v1/push/test`. Register the browser’s `PushSubscription.toJSON()`; remove by endpoint or returned device id. Test with the local endpoint. The device list omits endpoints and keys. A test queues a delivery on a separate closed record.
 
-The worker groups pending alerts per device within one minute of the oldest pending alert. A dispatch already accepted by the service cannot be folded into a later batch. `sent` means HTTP acceptance only. Timeouts remain pending without automatic resend because push services provide no receipt lookup. A 404 or 410 retires the subscription.
+The worker groups pending alerts per device within one minute of the oldest pending alert. A dispatch already accepted by the service cannot be folded into a later batch. `sent` means HTTP acceptance only. Timeouts remain pending without automatic resend because push services provide no receipt lookup. A 404 or 410 retires the subscription; deleting an absent device succeeds. Herder may repeat registration by endpoint, extra fields are ignored, and an optional `name` is shown in the device list. Notification times use `NOTIFY_PUSH_TZ` (default `Europe/Moscow`) and omit the zone name.

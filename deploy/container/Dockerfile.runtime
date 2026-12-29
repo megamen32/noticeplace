@@ -6,11 +6,11 @@ LABEL org.opencontainers.image.title="NoticePlace native runtime" \
       org.opencontainers.image.revision="${SOURCE_REVISION}"
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
 WORKDIR /app
-RUN pip install --no-cache-dir 'pywebpush @ https://files.pythonhosted.org/packages/65/fc/32c8902ce796e8b21c229fa50478fd70e2be2fe7c3ac2259771cf1d5aa07/pywebpush-2.5.0-py3-none-any.whl#sha256=b5f5d45024223a04e73fe17f7a8e62540f35bbcc62b49e64d0a1080ff2dc26f2'
 # Build context must be a clean directory holding the reviewed native source
 # offer only. Never COPY the working tree, credentials, or persistent data.
 COPY source.tar.gz /app/source.tar.gz
 RUN tar --extract --gzip --file=source.tar.gz --no-same-owner --no-same-permissions \
+    && python -m pip install --no-cache-dir --no-deps --require-hashes -r deploy/container/requirements-web-push.txt \
     && touch .noticeplace-release \
     && python -c 'from pathlib import Path; from server.native_source import verified_source; verified_source(Path("/app"))' \
     && test -n "$SOURCE_REVISION" && printf '%s\n' "$SOURCE_REVISION" > .source-revision
