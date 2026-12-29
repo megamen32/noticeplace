@@ -159,6 +159,9 @@ DEFAULT_CONSUMER_QUIET_HOURS = (
     {"start": "01:00", "end": "09:00", "timezone": "Europe/Moscow", "suppress": ["call"]},
 )
 HEALTH_PLAN_IDS = ("observe", "repair", "verify")
+from .repair_loop import LOOP_ROUTES  # noqa: E402
+# Herder pulls these jobs over /v1/repair-jobs; no push adapter calls it.
+_NOT_PULLED = "d.channel NOT IN ('gptadmin.agent:health-diagnosis','gptadmin.agent:health-remediation')"
 HEALTH_UPDATE_EVENT_TYPES = {
     "plans": "health.plans_attached",
     "plan_selection": "health.plan_selected",
@@ -308,7 +311,8 @@ class NotificationCenter:
             if require_existing_store:
                 before = path.stat()
                 self._connection = sqlite3.connect(
-                    path.as_uri() + "?mode=rw", uri=True, check_same_thread=False)
+                    path.as_uri() + "?mode=rw", uri=True, check_same_thread=False,
+                    cached_statements=0)
                 try:
                     tables = {row[0] for row in self._connection.execute(
                         "SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -326,7 +330,10 @@ class NotificationCenter:
                     raise
             else:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                self._connection = sqlite3.connect(path, check_same_thread=False)
+                # No statement cache: it hands one prepared statement to two
+                # threads, and a request then reads another request's row.
+                self._connection = sqlite3.connect(
+                    path, check_same_thread=False, cached_statements=0)
             self._read_connection = self._connection
         self._connection.row_factory = sqlite3.Row
         # Test runs create many disposable SQLite databases.  WAL with NORMAL
@@ -749,8 +756,13 @@ class NotificationCenter:
             )
             # Older databases stored health selections only as events. Seed the
             # durable single-winner guard without rewriting or deleting history.
+            # Only events since the previous start are read, not the history.
+            from . import startup_watermark
+            selections_after, selections_through = startup_watermark.window(self._connection, "health_plan_selections")
             existing_health_selections = self._connection.execute(
-                "SELECT incident_id, event_id, idempotency_key, payload_json, created_at FROM events WHERE event_type = 'health.plan_selected' ORDER BY created_at"
+                "SELECT incident_id, event_id, idempotency_key, payload_json, created_at FROM events "
+                "WHERE rowid > ? AND rowid <= ? AND event_type = 'health.plan_selected' ORDER BY created_at",
+                (selections_after, selections_through),
             ).fetchall()
             for row in existing_health_selections:
                 try:
@@ -763,6 +775,7 @@ class NotificationCenter:
                         "INSERT OR IGNORE INTO health_plan_selections(incident_id, plan_id, event_id, idempotency_key, created_at) VALUES (?, ?, ?, ?, ?)",
                         (row["incident_id"], plan_id, row["event_id"], row["idempotency_key"], row["created_at"]),
                     )
+            startup_watermark.advance(self._connection, "health_plan_selections", selections_through)
             policy_columns = {str(row["name"]) for row in self._connection.execute("PRAGMA table_info(consumer_policy_stages)")}
             consumer_columns = {str(row["name"]) for row in self._connection.execute("PRAGMA table_info(consumers)")}
             if "quiet_hours_json" not in consumer_columns:
@@ -831,6 +844,12 @@ class NotificationCenter:
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS deliveries_incident_channel_status "
                 "ON deliveries(incident_id, channel, status)"
+            )
+            # Call health and the repair loop ask for one channel; without it
+            # every /health walks all sent deliveries.
+            self._connection.execute(
+                "CREATE INDEX IF NOT EXISTS deliveries_channel_status_updated "
+                "ON deliveries(channel, status, updated_at)"
             )
             self._connection.execute('CREATE INDEX IF NOT EXISTS incidents_telegram_owner ON incidents(telegram_card_owner_id)')
             self._connection.execute(
@@ -3684,10 +3703,10 @@ class NotificationCenter:
         """
         now = time.time() if now_epoch is None else now_epoch
         channel_filters = {
-            None: "d.channel != 'web.push'",
+            None: "d.channel != 'web.push' AND " + _NOT_PULLED,
             "message": "(d.channel IN ('telegram.main', 'telegram.message', 'telegram.edit') OR d.channel LIKE 'telegram.consumer:%' OR d.channel LIKE '%.message')",
             "call": "d.channel LIKE '%.call'",
-            "agent": "d.channel LIKE 'gptadmin.agent:%'",
+            "agent": "d.channel LIKE 'gptadmin.agent:%' AND " + _NOT_PULLED,
         }
         if channel_group not in channel_filters:
             raise ValidationError("unsupported delivery channel group")
@@ -4097,9 +4116,10 @@ class NotificationCenter:
                 safe_error='Результат звонка не подтверждён'
             direct_diagnosis = (str(row['channel']) == 'gptadmin.agent:health-diagnosis'
                                 and isinstance(bounded_result, Mapping)
-                                and bounded_result.get('route_id') == 'noticeplace-direct-health-diagnosis')
+                                and bounded_result.get('route_id') in LOOP_ROUTES)
             result_json = json.dumps(dict(bounded_result), ensure_ascii=False, sort_keys=True) if isinstance(bounded_result, Mapping) else None
-            if result_json is not None and not direct_diagnosis:
+            pulled_report = isinstance(bounded_result, Mapping) and bounded_result.get('route_id') in LOOP_ROUTES
+            if result_json is not None and not direct_diagnosis and not pulled_report:
                 result_json = result_json[:4000]
             if str(row["status"]) == "cancelled":
                 return
@@ -4556,11 +4576,6 @@ class NotificationCenter:
                     or proof.get('agent_job') != HEALTH_DIAGNOSIS_AGENT_JOB
                     or not self._explicit_agent_prelaunch_negative(proof, incident_id)):
                 return False
-            # The canonical owner gate is read again now, not inferred from the
-            # past refusal. The helper repeats this gate before its actual POST.
-            from .agent_job_helper import require_herder_owner_running, _herder_loopback_profile
-            import urllib.request
-            require_herder_owner_running(_herder_loopback_profile(), urllib.request.urlopen)
         except Exception:
             return False
         return True
@@ -4661,7 +4676,8 @@ class NotificationCenter:
         with self._lock:
             owner_id = self.telegram_card_owner(incident_id)
             rows = self._connection.execute(
-                "SELECT result_json FROM deliveries WHERE incident_id IN (SELECT id FROM incidents WHERE id=? OR telegram_card_owner_id=?) AND status='sent' "
+                # +status: look up by incident, never walk every sent delivery.
+                "SELECT result_json FROM deliveries WHERE incident_id IN (SELECT id FROM incidents WHERE id=? OR telegram_card_owner_id=?) AND +status='sent' "
                 "AND delivery_key NOT LIKE '%:calls-missed' AND (channel LIKE 'telegram.%' AND channel NOT LIKE '%.call') ORDER BY updated_at, rowid", (owner_id, owner_id),
             ).fetchall()
         card = None
@@ -4773,7 +4789,7 @@ class NotificationCenter:
 
     def record_health_agent_progress(self, incident_id: str, delivery_id: str, payload: Mapping[str, Any], job: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Persist useful progress snapshots observed while a remediation runs."""
-        if job.get('route_id') == 'noticeplace-direct-health-diagnosis':
+        if job.get('route_id') in LOOP_ROUTES:
             with self._lock, self._connection:
                 self._connection.execute("UPDATE deliveries SET result_json=? WHERE id=? AND incident_id=? AND status='sending'",
                                          (json.dumps(dict(job), ensure_ascii=False, sort_keys=True), delivery_id, incident_id))
@@ -4866,7 +4882,8 @@ class NotificationCenter:
             raise ValidationError("health remediation session identity is invalid")
         if stage == "health-remediation":
             selected = self.latest_health_selection(incident_id) or {}
-            if safe_plan not in HEALTH_PLAN_IDS or str(selected.get("plan_id") or "") != safe_plan:
+            known = (*HEALTH_PLAN_IDS, *self._health_plan_candidates(incident_id))
+            if safe_plan not in known or str(selected.get("plan_id") or "") != safe_plan:
                 raise ValidationError("health remediation session plan does not match the selected plan")
         elif safe_plan and self._health_plan_candidates(incident_id):
             # With a plan card present a plan id on the diagnosis stage would
@@ -5341,7 +5358,7 @@ class NotificationCenter:
                     # scheduling a second "plans_ready" card here would undo
                     # the repair-first contract.
                     return {"accepted": True, "resolved": False, "health_workflow": True, "repair_first": True}
-                status = "plans_ready" if job_name == "health-diagnosis" and len(self.latest_health_plans(incident_id)) == 3 else "unknown"
+                status = "plans_ready" if job_name == "health-diagnosis" and self.latest_health_plans(incident_id) else "unknown"
                 self.schedule_health_outcome(incident_id, status, f"agent-result:{delivery_id}")
         return {"accepted": True, "resolved": False, "health_workflow": False}
 
@@ -6362,7 +6379,7 @@ class NotificationCenter:
                         receipt = json.loads(job['result_json'] or '{}')
                     except (ValueError, TypeError):
                         receipt = {}
-                    if not isinstance(receipt, dict) or receipt.get('route_id') != 'noticeplace-direct-health-diagnosis':
+                    if not isinstance(receipt, dict) or receipt.get('route_id') not in LOOP_ROUTES:
                         continue
                     agent = receipt.get('agent_receipt') if isinstance(receipt.get('agent_receipt'), dict) else {}
                     incident['diagnosis_jobs'].append({'delivery_id': job['id'], 'delivery_status': job['status'],
@@ -6795,20 +6812,20 @@ class NotificationCenter:
                     if audit_item["type"] != "health.plans_attached" or not isinstance(audit_item["payload"], Mapping):
                         continue
                     raw_plans = audit_item["payload"].get("plans")
-                    if not isinstance(raw_plans, list) or len(raw_plans) != 3:
+                    if not isinstance(raw_plans, list) or not 1 <= len(raw_plans) <= 4:
                         break
                     projected_plans = [
                         {
                             "plan_id": str(plan.get("plan_id") or plan.get("id") or "").strip()[:64],
                             "title": str(plan.get("title") or plan.get("plan_id") or plan.get("id") or "").strip()[:128],
                         }
-                        for plan in raw_plans[:3]
+                        for plan in raw_plans
                         if isinstance(plan, Mapping)
                     ]
                     if (
-                        len(projected_plans) == 3
+                        len(projected_plans) == len(raw_plans)
                         and all(plan["plan_id"] and plan["title"] for plan in projected_plans)
-                        and len({plan["plan_id"] for plan in projected_plans}) == 3
+                        and len({plan["plan_id"] for plan in projected_plans}) == len(raw_plans)
                     ):
                         health_plans = projected_plans
                     break
@@ -7122,7 +7139,7 @@ class NotificationCenter:
                             "summary": self._health_text(plan.get("summary") or "", 256),
                             "step": self._health_text(plan.get("step") or "", 64),
                         }
-                        for plan in plans[:3]
+                        for plan in plans[:4]
                         if isinstance(plan, Mapping)
                     ]
                 if isinstance(payload.get("health_context"), dict):
@@ -7352,8 +7369,8 @@ class NotificationCenter:
                               json_valid(COALESCE(d.result_json, '{{}}')) = 0
                               OR NOT (
                               COALESCE(CAST(json_extract(d.result_json, '$.message_id') AS INTEGER), 0) > 0
-                              AND COALESCE(CAST(json_extract(d.result_json, '$.health_button_count') AS INTEGER), 0) = 3
-                              AND COALESCE(CAST(json_extract(d.result_json, '$.health_signed_callback_count') AS INTEGER), 0) = 3
+                              AND COALESCE(CAST(json_extract(d.result_json, '$.health_button_count') AS INTEGER), 0) BETWEEN 1 AND 4
+                              AND COALESCE(CAST(json_extract(d.result_json, '$.health_signed_callback_count') AS INTEGER), 0) BETWEEN 1 AND 4
                               )
                           )
                           AND NOT EXISTS (
@@ -7362,8 +7379,8 @@ class NotificationCenter:
                                 AND edit.channel = 'telegram.edit'
                                 AND edit.status IN ('sent', 'superseded')
                                 AND json_valid(COALESCE(edit.result_json, '{{}}')) = 1
-                                AND COALESCE(CAST(json_extract(edit.result_json, '$.health_button_count') AS INTEGER), 0) = 3
-                                AND COALESCE(CAST(json_extract(edit.result_json, '$.health_signed_callback_count') AS INTEGER), 0) = 3
+                                AND COALESCE(CAST(json_extract(edit.result_json, '$.health_button_count') AS INTEGER), 0) BETWEEN 1 AND 4
+                                AND COALESCE(CAST(json_extract(edit.result_json, '$.health_signed_callback_count') AS INTEGER), 0) BETWEEN 1 AND 4
                           )
                         GROUP BY d.incident_id
                     ) AS reconciliation"""
@@ -7375,7 +7392,7 @@ class NotificationCenter:
                 }
                 # The aggregate SQL above covers lifecycle collisions.  A
                 # sent card is only safe when its receipt proves the exact
-                # latest three-plan bundle; otherwise re-enabling Health
+                # latest plan bundle; otherwise re-enabling Health
                 # could expose a stale or non-actionable card.
                 sent_rows = self._connection.execute(
                     """SELECT d.incident_id, d.id, d.result_json
@@ -7786,12 +7803,13 @@ class NotificationCenter:
             return False
         if not attached_plan_ids:
             return result.get("ai_button_count") == 1 and result.get("ai_signed_callback_count") == 1
-        if result.get("health_button_count") != 3 or result.get("health_signed_callback_count") != 3:
+        if any(result.get(field) != len(attached_plan_ids)
+               for field in ("health_button_count", "health_signed_callback_count")):
             return False
         sent_plan_ids = result.get("health_plan_ids")
         if not isinstance(sent_plan_ids, list):
             return False
-        return tuple(str(plan_id).strip() for plan_id in sent_plan_ids) == attached_plan_ids and len(set(attached_plan_ids)) == 3
+        return tuple(str(plan_id).strip() for plan_id in sent_plan_ids) == attached_plan_ids and len(set(attached_plan_ids)) == len(attached_plan_ids)
 
     @staticmethod
     def _health_message_migration_target(row: Mapping[str, Any]) -> dict[str, Any] | None:

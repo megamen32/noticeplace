@@ -278,73 +278,7 @@ class TelegramInteractionTests(unittest.TestCase):
         self.center.record_health_plan_selection(health["incident_id"], "repair", "telegram:42", f"{key_prefix}:select")
         return health
 
-    def test_health_reply_is_forwarded_into_the_live_agent_session(self) -> None:
-        health = self._health_incident_with_selected_plan("health-relay-1", "health-relay")
-        self.center.record_health_agent_session(
-            health["incident_id"],
-            f"{health['incident_id']}:health-remediation_session:opencode:ses-live-1:v3",
-            "repair",
-            "opencode",
-            "ses-live-1",
-            "https://agent.bezrabotnyi.com",
-            stage="health-remediation",
-        )
-        calls: list[tuple[str, dict[str, object]]] = []
-        poller = TelegramInteractionPoller(
-            self.center,
-            "bot-token",
-            {"42"},
-            TelegramActionCodec("x" * 32),
-            api=lambda method, payload: calls.append((method, payload)) or {"ok": True, "result": True},
-        )
-        relay_requests = []
 
-        def fake_relay(harness: str, session_id: str, incident_id: str, text: str, source_ref: str, runner=None) -> bool:
-            relay_requests.append((harness, session_id, incident_id, text, source_ref))
-            return True
-
-        with unittest.mock.patch("notification_center.agent_job_helper.relay_operator_reply", side_effect=fake_relay):
-            poller._handle_message({
-                "message_id": 74,
-                "from": {"id": 42, "is_bot": False},
-                "chat": {"id": -1001},
-                "text": "Перезапусти воркер и проверь.",
-                "reply_to_message": {"message_id": 73},
-            })
-
-        self.assertEqual([("opencode", "ses-live-1", health["incident_id"], "Перезапусти воркер и проверь.", "-1001:74")], relay_requests)
-        self.assertFalse(any(method == "sendMessage" for method, _ in calls), "native relay must not send another stage card")
-
-    def test_health_reply_falls_back_when_the_session_is_unreachable(self) -> None:
-        health = self._health_incident_with_selected_plan("health-relay-2", "health-relay-fallback")
-        self.center.record_health_agent_session(
-            health["incident_id"],
-            f"{health['incident_id']}:health-remediation_session:opencode:ses-dead-1:v3",
-            "repair",
-            "opencode",
-            "ses-dead-1",
-            "https://agent.bezrabotnyi.com",
-            stage="health-remediation",
-        )
-        calls: list[tuple[str, dict[str, object]]] = []
-        poller = TelegramInteractionPoller(
-            self.center,
-            "bot-token",
-            {"42"},
-            TelegramActionCodec("x" * 32),
-            api=lambda method, payload: calls.append((method, payload)) or {"ok": True, "result": True},
-        )
-
-        with unittest.mock.patch("notification_center.agent_job_helper.relay_operator_reply", return_value=False):
-            poller._handle_message({
-                "message_id": 75,
-                "from": {"id": 42, "is_bot": False},
-                "chat": {"id": -1001},
-                "text": "Проверь ещё раз.",
-                "reply_to_message": {"message_id": 73},
-            })
-
-        self.assertFalse(any(method == "sendMessage" for method, _ in calls), "incident replies stay on the original card")
 
     def test_mute_button_suppresses_same_scope_and_old_card_restores_it(self) -> None:
         self.assertIsNotNone(self.created["initial_delivery_id"])

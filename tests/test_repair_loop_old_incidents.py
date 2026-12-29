@@ -6,6 +6,7 @@ import pytest
 
 from notification_center.incident_lifecycle import expire_verification_requests
 from notification_center.repair_loop import expiry_speaks, attempt_counts
+from repair_pull_helpers import pull
 
 DIAGNOSIS = 'gptadmin.agent:health-diagnosis'
 ROUTE = json.dumps({'route_id': 'noticeplace-direct-health-diagnosis', 'status': 'running'})
@@ -58,7 +59,7 @@ def test_old_loops_stay_silent_and_new_incident_starts(case):
     for tick in range(100):
         at = now + tick
         expire_verification_requests(center, now=at, limit=20)
-        assert not center.claim_due_deliveries(channel_group='agent', limit=50)
+        assert not pull(center, 50)
         messages = center.claim_due_deliveries(channel_group='message', limit=50)
         assert not messages, messages
     count = center._connection.execute
@@ -69,8 +70,7 @@ def test_old_loops_stay_silent_and_new_incident_starts(case):
     fresh = incident(center, case.event, 'fresh')
     with center._connection:
         key = center._schedule_delivery(fresh, DIAGNOSIS, 'incident', time.time())
-    claimed = center.claim_due_deliveries(channel_group='agent')
-    assert [row['id'] for row in claimed] == [key]
+    assert [job['job_id'] for job in pull(center)] == [key]
 
 
 def test_fresh_loop_still_reports_expiry(case):
@@ -93,8 +93,8 @@ def test_stuck_loop_blocks_capacity_only_two_hours(case, monkeypatch):
     other = incident(center, case.event, 'other')
     with center._connection:
         key = center._schedule_delivery(other, DIAGNOSIS, 'incident', now)
-    assert not center.claim_due_deliveries(channel_group='agent', lease_seconds=DAY)
+    assert not pull(center)
     with center._connection:
         center._connection.execute("UPDATE deliveries SET created_at=?, claimed_at=? WHERE id='diag:stuck'", (now - 7300, now - 7300))
         center._connection.execute("UPDATE deliveries SET due_at=? WHERE id=?", (now, key))
-    assert [row['id'] for row in center.claim_due_deliveries(channel_group='agent', lease_seconds=DAY)] == [key]
+    assert [job['job_id'] for job in pull(center)] == [key]

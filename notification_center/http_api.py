@@ -28,7 +28,7 @@ from .core import (CONNECTION_TEST_EVENT, RECONCILIATION_PENDING,
                    AuthorizationError, IdempotencyConflict, NotificationCenter,
                    NotificationCenterError, ValidationError)
 from .gptadmin_phone import GptAdminPhoneAdapter
-from .gptadmin_agent import DirectHealthDiagnosisAdapter, DirectHealthRemediationAdapter, GptAdminAgentJobAdapter
+from .gptadmin_agent import GptAdminAgentJobAdapter
 from .health_workflow import HealthWorkflow, TelegramHealthPlanCodec, health_plan_keyboard as health_plan_keyboard_cards, normalize_health_recommendation, sanitize_bounded_text, validate_health_plans
 from .instructions import noticeplace_instructions
 from .incident_call_chain import (destination_mismatch, expected_request_id,
@@ -236,7 +236,7 @@ def telegram_inline_keyboard(action_codec: TelegramActionCodec, incident: dict[s
 
 
 def _health_plans_ready(payload: Mapping[str, Any]) -> bool:
-    """Require the exact three validated plans before a health card can send."""
+    """Require the validated plans before a health card can send."""
     try:
         validate_health_plans(payload.get("health_plans"))
     except ValidationError:
@@ -634,7 +634,7 @@ class TelegramSender:
         if isinstance(health_plans, list):
             receipt["health_plan_ids"] = [
                 str(plan.get("plan_id") or "").strip()
-                for plan in health_plans[:3]
+                for plan in health_plans[:4]
                 if isinstance(plan, dict) and str(plan.get("plan_id") or "").strip()
             ]
             buttons = [
@@ -1767,10 +1767,6 @@ class DeliveryWorker:
                     )
                 else:
                     receipt = adapter.send(payload, str(delivery["delivery_key"]))
-                if job_name == 'health-diagnosis' and receipt.get('route_id') == 'noticeplace-direct-health-diagnosis':
-                    from .repair_loop import finish_dispatch
-                    finish_dispatch(self._center, delivery, receipt)
-                    return
                 workflow_result = self._center.record_agent_job_result(
                     str(delivery["incident_id"]),
                     str(delivery["id"]),
@@ -1875,6 +1871,8 @@ class DeliveryWorker:
     def run_once(self) -> int:
         """Deliver a bounded batch and retry failures; returns claims processed."""
         self.replay_human_completions()
+        from .repair_pull_store import expire_leases
+        expire_leases(self._center)
         reconciled = self.reconcile_pending()
         # The task-question clock and durable controls use this existing worker
         # tick. Missing action-owner integration leaves revocation pending.
@@ -2373,7 +2371,7 @@ def deliver_human_completion(
     def read_task_receipt() -> dict[str, Any] | None:
         if not registry_request_id:
             return None
-        from .agent_job_helper import read_herder_human_request
+        from .herder_human_completion import read_herder_human_request
 
         try:
             record = read_herder_human_request(registry_request_id, runner)
@@ -2451,7 +2449,7 @@ def deliver_human_completion(
         return {"status": "retryable", "reason": "human completion route misconfigured"}
     if not center.claim_human_completion(request_id):
         return {"status": str(center.human_request_completion(request_id).get("state") or "unknown")}
-    from .agent_job_helper import NativeCompletionUnavailable, resume_bound_native_session
+    from .herder_human_completion import NativeCompletionUnavailable, resume_bound_native_session
 
     try:
         outcome = resume_bound_native_session(
@@ -3320,6 +3318,10 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                     return
                 token = _bearer(self)
                 body = _json_body(self)
+                if self.path.startswith('/v1/repair-jobs/'):
+                    from .repair_pull_http import handle as repair_pull
+                    self._reply(*repair_pull(center, token, self.path, body))
+                    return
                 if self.path == "/v1/events":
                     key = self.headers.get("Idempotency-Key") or ""
                     if body.get("action") == "resolve":
@@ -3911,7 +3913,7 @@ def call_adapters_from_environment(environment: Mapping[str, str] | None = None)
 def gptadmin_agent_jobs_from_environment() -> dict[str, Any]:
     """Build fixed signed agent-job routes from one root-owned JSON setting."""
     raw = os.environ.get("NOTIFY_GPTADMIN_AGENT_JOBS_JSON", "").strip()
-    if not raw and not os.environ.get('NOTIFY_HERDER_ORIGIN'):
+    if not raw:
         return {}
     try:
         configured = json.loads(raw or '{}')
@@ -3919,17 +3921,14 @@ def gptadmin_agent_jobs_from_environment() -> dict[str, Any]:
         raise RuntimeError("NOTIFY_GPTADMIN_AGENT_JOBS_JSON must be a JSON object") from error
     if not isinstance(configured, dict):
         raise RuntimeError("NOTIFY_GPTADMIN_AGENT_JOBS_JSON must be a JSON object")
-    if os.environ.get('NOTIFY_HERDER_ORIGIN') or not configured:
-        configured.update({'health-diagnosis': {}, 'health-remediation': {}})
     result: dict[str, Any] = {}
     for job_id, value in configured.items():
         if not isinstance(job_id, str) or not isinstance(value, dict):
             raise RuntimeError("each GPTAdmin agent job must be a named object")
-        if job_id == 'health-diagnosis':
-            result[job_id] = DirectHealthDiagnosisAdapter()
-            continue
-        if job_id == 'health-remediation':
-            result[job_id] = DirectHealthRemediationAdapter()
+        if job_id in ('health-diagnosis', 'health-remediation'):
+            # Pulled over /v1/repair-jobs. A leftover setting must not stop alarms.
+            _LOG.warning(
+                "%s in NOTIFY_GPTADMIN_AGENT_JOBS_JSON is ignored: the repair worker pulls it", job_id)
             continue
         result[job_id] = GptAdminAgentJobAdapter(
             job_id,

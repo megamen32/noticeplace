@@ -514,7 +514,7 @@ def _history_health_plans_display(item: dict[str, Any]) -> str:
     if not isinstance(plans, list) or not plans:
         return ""
     labels = []
-    for plan in plans[:3]:
+    for plan in plans[:4]:
         if not isinstance(plan, dict):
             continue
         plan_id = html.escape(str(plan.get("plan_id") or ""))
@@ -550,6 +550,9 @@ def _incident_model_block(model: dict[str, Any], csrf: str) -> str:
     selection is never presented as a real run.
     """
     state = model if isinstance(model, dict) else {}
+    if state.get("managed_elsewhere"):
+        return ('<div id="health-model" class="model-choice"><h3>Модель анализа инцидентов</h3>'
+                f'<p class="hint">{html.escape(str(state["managed_elsewhere"]))}</p></div>')
     stored = str(state.get("stored") or "").strip()
     effective = str(state.get("effective") or state.get("value") or "").strip()
     default = str(state.get("default") or "").strip()
@@ -633,7 +636,7 @@ def _health_dashboard(health: dict[str, Any], csrf: str) -> str:
             continue
         incident = item.get("incident") if isinstance(item.get("incident"), dict) else {}
         plans = item.get("plans") if isinstance(item.get("plans"), list) else []
-        plan_titles = ", ".join(str(plan.get("title") or plan.get("plan_id") or "") for plan in plans[:3] if isinstance(plan, dict))
+        plan_titles = ", ".join(str(plan.get("title") or plan.get("plan_id") or "") for plan in plans[:4] if isinstance(plan, dict))
         incidents.append(f'<tr><td>{_history_incident_link(incident.get("id"))}<br><strong>{html.escape(str(incident.get("title") or "Health incident"))}</strong><br>{_badge(incident.get("state"), _STATE_BADGE_CLASSES)}</td><td>{html.escape(plan_titles or "—")}</td><td>{html.escape(_health_value(item.get("selection"), "plan_id"))}</td><td>{html.escape(_health_value(item.get("progress"), "step", "observed_state", "status"))}<br><span class="hint">{html.escape(_health_value(item.get("progress"), "evidence_refs", "evidence"))}</span></td><td>{html.escape(_health_value(item.get("verification"), "observed_state", "status", "healthy"))}<br><span class="hint">{html.escape(_health_value(item.get("verification"), "verification_id", "evidence"))}</span></td></tr>')
     integration = health.get("integration", {}) if isinstance(health, dict) else {}
     model_block = _incident_model_block(health.get("incident_model", {}) if isinstance(health, dict) else {}, csrf)

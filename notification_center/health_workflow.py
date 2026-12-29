@@ -337,10 +337,13 @@ def normalize_health_signal(signal: Mapping[str, Any]) -> dict[str, Any]:
     return event
 
 
+MAX_HEALTH_PLANS = 4
+
+
 def validate_health_plans(plans: Any) -> list[dict[str, Any]]:
-    """Require exactly three unique bounded plans with stable IDs."""
-    if not isinstance(plans, list) or len(plans) != 3:
-        raise ValidationError("health plans must contain exactly three entries")
+    """Require one to four unique bounded plans with stable IDs."""
+    if not isinstance(plans, list) or not 1 <= len(plans) <= MAX_HEALTH_PLANS:
+        raise ValidationError(f"health plans must contain one to {MAX_HEALTH_PLANS} entries")
     normalized: list[dict[str, Any]] = []
     seen: set[str] = set()
     for raw in plans:
@@ -399,7 +402,7 @@ def health_plan_keyboard(
     plans: list[Mapping[str, Any]] | None = None,
     selected_plan_id: str | None = None,
 ) -> dict[str, list[list[dict[str, str]]]]:
-    """Render exactly three signed selection buttons."""
+    """Render one signed selection button per plan."""
     incident_id = str(incident.get("id") if isinstance(incident, Mapping) else incident)
     normalized = validate_health_plans(list(plans)) if plans is not None else _default_health_plans()
     buttons: list[list[dict[str, str]]] = []

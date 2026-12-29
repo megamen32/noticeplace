@@ -119,7 +119,7 @@ class ReadyBindingTests(unittest.TestCase):
             "TELEGRAM_BOT_TOKEN": "bot-token",
             "TELEGRAM_CHAT_ID": "-100",
             "TELEGRAM_CALLBACK_SECRET": "s" * 32,
-            "NOTIFY_HEALTH_REMEDIATION_URL": f"{herder_base}/api/sessions/new-or-resume",
+            "NOTIFY_HERDER_LOOPBACK_URL": herder_base,
             "NOTIFY_HEALTH_REMEDIATION_CWD": self.directory.name,
             "NOTIFY_MCP_HTTP_URL": "",
             "NOTIFY_MCP_HTTP_TOKEN": "",

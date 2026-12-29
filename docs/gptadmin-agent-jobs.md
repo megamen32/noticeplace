@@ -1,5 +1,7 @@
 # Allowlisted GPTAdmin agent jobs
 
+> Repair jobs (`health-diagnosis`, `health-remediation`) are no longer pushed: Agent Herder pulls them over `/v1/repair-jobs`, see [repair-worker-pull-api.md](repair-worker-pull-api.md).
+
 NoticePlace can turn a durable incident into one fixed GPTAdmin automation
 without giving an event control over a server, command, MCP tool, model, CWD,
 URL, credential, or prompt.

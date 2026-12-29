@@ -101,39 +101,20 @@ def saved_incident_model(center: Any) -> str | None:
     return None
 
 
+MODEL_IN_HERDER = 'Модель ремонта выбирается в Herder: он сам забирает задачи из Notice Place.'
+
+
 def write_incident_model(center: Any, value: Any, expected_revision: str = "") -> str:
-    """Update Herder's policy with its current ETag; never write SQLite."""
-    normalized = normalize_incident_model(value)
-    from .herder_policy_client import HerderPolicyClient
-    HerderPolicyClient().set_incident_model(normalized, expected_revision)
-    return normalized
+    """Notice Place no longer writes Herder's policy; Herder pulls repair jobs."""
+    raise ValueError(MODEL_IN_HERDER)
 
 
 def incident_model_state(center: Any) -> dict[str, Any]:
     """Return the display-safe model state for the operator console."""
-    from .herder_policy_client import HerderPolicyClient, HerderPolicyUnavailable
-    try:
-        policy, revision = HerderPolicyClient().read()
-        execution = policy.get('incidentExecution')
-        if not isinstance(execution, Mapping):
-            raise HerderPolicyUnavailable('Настройки модели Herder некорректны')
-        if not isinstance(execution.get('model'), str) or not isinstance(execution.get('provider'), str):
-            raise HerderPolicyUnavailable('Настройки модели Herder некорректны')
-        value = execution['model'].strip()
-        provider = execution['provider'].strip()
-        if provider and value and not value.startswith(provider + '/'):
-            value = provider + '/' + value
-        if not value:
-            raise HerderPolicyUnavailable('В настройках Herder не указана модель')
-        return {'value': value, 'label': value, 'route': value, 'effective': value,
-                'default': '', 'stored': None, 'stored_recognized': True,
-                'stored_error': None, 'migration_pending': False,
-                'migration_message': '', 'options': [], 'available': True, 'revision': revision}
-    except HerderPolicyUnavailable as error:
-        return {'value': '', 'label': 'Herder недоступен', 'route': '', 'effective': '',
-                'default': '', 'stored': None, 'stored_recognized': False,
-                'stored_error': str(error), 'migration_pending': False,
-                'migration_message': '', 'options': [], 'available': False}
+    return {'value': '', 'label': 'Выбирается в Herder', 'route': '', 'effective': '',
+            'default': '', 'stored': None, 'stored_recognized': False,
+            'stored_error': '', 'managed_elsewhere': MODEL_IN_HERDER, 'migration_pending': False,
+            'migration_message': '', 'options': [], 'available': False}
 
 def model_route_text(value: Any) -> str:
     """Return a short human route description without leaking internals."""

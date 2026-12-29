@@ -238,9 +238,8 @@ def expire_verification_requests(center, *, now=None, limit=20):
     return report
 
 
-def _migration_rows(center, columns, source, cursor, size, params=()):
+def _migration_rows(center, columns, source, cursor, size, params=(), after=0):
     """Keyset pages with a byte preflight; never buffer the full history."""
-    after = 0
     while True:
         candidates = center._connection.execute(
             f'SELECT {cursor} AS migration_cursor, {size} AS migration_bytes FROM {source} '
@@ -348,10 +347,14 @@ def initialize(center):
 
         # One joined historical scan, not an incident-by-incident lookup. No
         # recovery or attempt is inferred from existing cards or session status.
+        # Only events appended since the previous start are read.
+        from . import startup_watermark
+        degraded_after, degraded_through = startup_watermark.window(center._connection, 'lifecycle_health_degraded')
         rows = _migration_rows(center, 'i.id,i.consumer_id,e.payload_json,e.created_at', '''events e NOT INDEXED JOIN incidents i ON e.incident_id=i.id
-          WHERE e.event_type='health.degraded' AND NOT EXISTS
+          WHERE e.event_type='health.degraded' AND e.rowid<=? AND NOT EXISTS
             (SELECT 1 FROM incident_lifecycle l WHERE l.incident_id=i.id)''',
-          'e.rowid', 'length(CAST(e.payload_json AS BLOB))+length(CAST(i.id AS BLOB))+COALESCE(length(CAST(i.consumer_id AS BLOB)),0)')
+          'e.rowid', 'length(CAST(e.payload_json AS BLOB))+length(CAST(i.id AS BLOB))+COALESCE(length(CAST(i.consumer_id AS BLOB)),0)',
+          (degraded_through,), after=degraded_after)
         episodes = {}
         for row in rows:
             try:
@@ -374,6 +377,7 @@ def initialize(center):
               (incident_id,generation,source_principal,metadata_json,group_key,source_id,latest_observed_at)
               VALUES (?,?,'historical-unbound',?,?,?,?)""",
               (incident_id,generation,json.dumps(group,sort_keys=True),group_key(group),group['source_id'],observed))
+        startup_watermark.advance(center._connection, 'lifecycle_health_degraded', degraded_through)
 
 
         # Built-in profiles select a notification route, not a producer. Repair
@@ -550,12 +554,14 @@ def verifier(center, token, incident_id):
     return row
 
 
-def finish(center, token, incident_id, key, body):
+def finish(center, token, incident_id, key, body, executor=None):
+    """An executor token, or the repair worker API naming its own principal."""
     from .core import AuthorizationError, ValidationError, IdempotencyConflict
-    center.authorize_incident(token,incident_id)
-    scope = center._token_scope(token)
-    if not scope.get('principal_id') or scope.get('incident_role') != 'executor' or scope.get('verification_sources'):
-        raise AuthorizationError('source verification credentials cannot finish executor attempts')
+    if executor is None:
+        center.authorize_incident(token,incident_id)
+        scope = center._token_scope(token)
+        if not scope.get('principal_id') or scope.get('incident_role') != 'executor' or scope.get('verification_sources'):
+            raise AuthorizationError('source verification credentials cannot finish executor attempts')
     if not str(key).strip():
         raise ValidationError('Idempotency-Key is required')
     fields = ('attempt_id','session_id','harness')
@@ -602,7 +608,7 @@ def finish(center, token, incident_id, key, body):
                 late_completion=True, evidence_refs=payload['evidence_refs'])
             center._connection.execute('INSERT INTO incident_late_finish_keys VALUES (?,?,?,?,?)',
                 (key, incident_id, body['attempt_id'], encoded, json.dumps(late_result,sort_keys=True)))
-            center._audit(incident_id, 'health.work_finished_late', principal(center, token), late_result)
+            center._audit(incident_id, 'health.work_finished_late', executor or principal(center, token), late_result)
             return late_result
         bound = center.latest_health_agent_session(incident_id)
         if not bound:
@@ -613,7 +619,7 @@ def finish(center, token, incident_id, key, body):
         if row['session_id'] and (row['session_id'] != body['session_id'] or row['harness'] != body['harness']):
             raise ValidationError('continuation must preserve the incident native session')
         due = time.time()
-        executor = principal(center, token)
+        executor = executor or principal(center, token)
         completion_id = hashlib.sha256(json.dumps([row['group_key'], executor, *[body[f] for f in fields]], separators=(',', ':')).encode()).hexdigest()
         center._connection.execute('INSERT OR IGNORE INTO incident_group_completions(id) VALUES (?)', (completion_id,))
         # A group key alone is insufficient: historical cards and another native

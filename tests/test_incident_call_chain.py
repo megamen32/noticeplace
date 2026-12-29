@@ -86,7 +86,8 @@ class ChainTests(unittest.TestCase):
                 'host_id': host, 'correlation_id': host + '-episode',
             })
 
-        with patch('notification_center.core.time.time', return_value=now - 86400):
+        # A minute inside the one-day limit, or a tick of the real clock makes the card stale.
+        with patch('notification_center.core.time.time', return_value=now - 86400 + 60):
             original = new_episode('original')
             original_id = original['incident_id']
             delivery_id = original['initial_delivery_id']

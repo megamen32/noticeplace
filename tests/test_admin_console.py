@@ -18,7 +18,6 @@ from pathlib import Path
 from notification_center.admin import AdminConfigStore, _environment_json, parse_environment
 from notification_center.admin_http import build_admin_handler
 from notification_center.core import NotificationCenter, ValidationError
-from notification_center.herder_policy_client import HerderPolicyUnavailable
 from notification_center.health_workflow import HealthWorkflow
 
 
@@ -292,56 +291,6 @@ class AdminConsoleTests(unittest.TestCase):
         for expected in (b"roomhacker-server-100", b"Disk pressure", b"Repair", b"restart worker", b"healthy", b"ERROR", b"Monitor config loaded"):
             self.assertIn(expected, page)
 
-    def test_health_dashboard_offers_the_bounded_incident_model_choice(self) -> None:
-        route = "minimax-coding-plan/MiniMax-M3.1-Flash"
-        class FakeHerderPolicy:
-            def __init__(self) -> None:
-                self.revision = '"v1"'
-                self.route = route
-                self.writes: list[tuple[str, str]] = []
-
-            def read(self) -> tuple[dict[str, object], str]:
-                return ({"incidentExecution": {
-                    "runtime": "opencode",
-                    "provider": "minimax-coding-plan",
-                    "model": self.route,
-                }}, self.revision)
-
-            def set_incident_model(self, model: str, expected_revision: str) -> None:
-                if expected_revision != self.revision:
-                    raise HerderPolicyUnavailable("Настройки Herder изменились; обновите страницу")
-                if model != route:
-                    raise HerderPolicyUnavailable("Herder отклонил неподдерживаемый маршрут")
-                self.writes.append((model, expected_revision))
-                self.revision = '"v2"'
-
-        fake = FakeHerderPolicy()
-        with mock.patch("notification_center.herder_policy_client.HerderPolicyClient", return_value=fake):
-            status, page = self._request("GET", "/admin/")
-            self.assertEqual(200, status)
-            self.assertIn(b'id="health-model"', page)
-            self.assertIn(b'<input type="text" name="model"', page)
-            self.assertIn(b'<datalist id="incident-model-routes">', page)
-            self.assertIn(route.encode(), page)
-            csrf = re.search(rb'name="csrf" value="([^"]+)"', page).group(1).decode()
-            revision = html.unescape(re.search(rb'name="revision" value="([^"]*)"', page).group(1).decode())
-
-            status, page = self._request("POST", "/admin/health-model", {"csrf": csrf, "model": route, "revision": revision})
-            self.assertEqual(200, status)
-            self.assertIn(route.encode(), page)
-            status, _ = self._request("POST", "/admin/health-model", {
-                "csrf": csrf, "model": "omniroute/glm-5.3-flash-minimax-m3.1", "revision": '"v2"',
-            })
-            self.assertEqual(409, status)
-            status, page = self._request("GET", "/admin/")
-            self.assertEqual(200, status)
-            self.assertIn(route.encode(), page)
-            self.assertIn("Модель и ограничения задаются в".encode(), page)
-            self.assertIn("настройках Agent Herder".encode(), page)
-
-        self.assertEqual([(route, '"v1"')], fake.writes)
-        self.assertIsNone(self.store._consumer_notification_center().get_runtime_setting("health_incident_model"))
-        self.assertEqual(0, self.restarts)
 
     def test_automatic_health_diagnosis_policy_is_replicated_and_cas_controlled(self) -> None:
         self.primary.write_text(
@@ -675,7 +624,7 @@ class AdminConsoleTests(unittest.TestCase):
         for plan in (b"observe: Observe latest", b"repair: Repair latest", b"verify: Verify latest"):
             self.assertIn(plan, page)
 
-    def test_health_history_does_not_claim_three_plans_for_incomplete_audit(self) -> None:
+    def test_health_history_shows_only_complete_plan_entries(self) -> None:
         center = self.store._consumer_notification_center()
         workflow = HealthWorkflow(center, callback_secret="x" * 32)
         created = workflow.intake_signal(
@@ -693,18 +642,15 @@ class AdminConsoleTests(unittest.TestCase):
                 "signal_type": "disk",
             },
         )
-        center.record_health_update(
-            created["incident_id"],
-            "admin-health-incomplete-plans",
-            "health.plans_attached",
-            {"plans": [{"plan_id": "only", "title": "Only"}]},
-            actor="legacy",
-        )
-
-        status, page = self._request("GET", f"/admin/?history={created['incident_id']}")
-        self.assertEqual(200, status)
-        self.assertNotIn(b"Health plans (3)", page)
-        self.assertNotIn(b"only: Only", page)
+        for key, plan, shown in (("without-id", {"title": "Only"}, False),
+                                 ("complete", {"plan_id": "only", "title": "Only"}, True)):
+            with self.subTest(key):
+                center.record_health_update(created["incident_id"], key, "health.plans_attached",
+                                            {"plans": [plan]}, actor="worker")
+                status, page = self._request("GET", f"/admin/?history={created['incident_id']}")
+                self.assertEqual(200, status)
+                self.assertEqual(shown, b"Health plans (1)" in page)
+                self.assertEqual(shown, b"only: Only" in page)
 
     def test_health_history_rejects_duplicate_and_extra_plan_entries(self) -> None:
         center = self.store._consumer_notification_center()

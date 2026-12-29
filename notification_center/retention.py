@@ -143,11 +143,12 @@ class RetentionWorker:
             return RetentionResult(cutoff, days, 0, 0, storm_deleted, bool(dry_run))
         marks = ",".join("?" for _ in ids)
         sample_old = sum(1 for row in page if float(row[1]) < cutoff)
-        # CROSS JOIN keeps the page first. Left to itself SQLite started from
-        # every closed incident and read its whole history for each page.
+        # Drive from the page of ids; joining from incidents by state would
+        # walk the audit rows of every closed incident (the whole table).
         eligible_in_page = self.connection.execute(
-            "SELECT count(*) FROM audit_events a CROSS JOIN incidents i ON i.id=a.incident_id "
+            "SELECT count(*) FROM audit_events a "
             f"WHERE a.id IN ({marks}) AND a.created_at < ? AND a.type NOT IN ({replay_types}) "
+            "AND EXISTS (SELECT 1 FROM incidents i WHERE i.id=a.incident_id "
             "AND i.state IN ('resolved','closed','expired','archived') "
             "AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.incident_id=i.id "
             "AND lower(d.status) NOT IN ('sent','failed','cancelled','superseded')) "
@@ -155,7 +156,7 @@ class RetentionWorker:
             "AND (lower(h.state) IN ('pending','sending','unknown','uncertain','open') "
             "OR lower(coalesce(h.task_control_state,'clear')) IN ('pending','sending','unknown','uncertain','requested','stop') "
             "OR (lower(coalesce(h.task_control_state,'clear'))='acknowledged' "
-            "AND lower(coalesce(h.task_control_kind,''))='hold' AND h.task_resume_ref IS NULL)))",
+            "AND lower(coalesce(h.task_control_kind,''))='hold' AND h.task_resume_ref IS NULL))))",
             (*ids, cutoff, *REPLAY_GUARD_AUDIT_TYPES),
         ).fetchone()[0]
         eligible = int(eligible_in_page)

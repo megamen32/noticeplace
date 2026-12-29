@@ -14,6 +14,7 @@ from pathlib import Path
 
 from notification_center.core import AuthorizationError, IdempotencyConflict, NotificationCenter, ValidationError
 from notification_center.http_api import build_handler
+from repair_pull_helpers import pull
 
 
 class NotificationCenterTests(unittest.TestCase):
@@ -182,7 +183,9 @@ class NotificationCenterTests(unittest.TestCase):
         calls = self.center.claim_due_deliveries(now_epoch=10**12, channel_group="call")
 
         self.assertEqual(["telegram.main"], [item["channel"] for item in messages])
-        self.assertEqual(["gptadmin.agent:health-diagnosis"], [item["channel"] for item in agents])
+        # Herder pulls the repair job; the push agent pool no longer takes it.
+        self.assertEqual([], [item["channel"] for item in agents])
+        self.assertEqual(["diagnosis"], [job["kind"] for job in pull(self.center)])
         self.assertEqual(["matrix.call"], [item["channel"] for item in calls])
         with self.assertRaisesRegex(ValidationError, "channel group"):
             self.center.claim_due_deliveries(now_epoch=10**12, channel_group="unknown")
