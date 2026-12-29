@@ -568,7 +568,7 @@ class TelegramSender:
             method = 'editMessageText'
         else:
             sound_key = 'telegram_critical_sound_enabled' if incident['severity'] in {'critical', 'emergency'} else 'telegram_routine_sound_enabled'
-            request_data['disable_notification'] = 'false' if missed or setting(self._center, sound_key) else 'true'
+            request_data['disable_notification'] = 'false' if missed or (payload.get('target') or {}).get('owner_question') or setting(self._center, sound_key) else 'true'
             method = 'sendMessage'
         overflow_text = None
         data = urllib.parse.urlencode(request_data).encode()

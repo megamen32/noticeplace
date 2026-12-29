@@ -378,6 +378,9 @@ def _apply(center, row, effect: str, parsed, link, worker) -> None:
         center.record_health_update(incident_id, f"repair-pull:{row['id']}:plans", 'health.plans_attached',
                                     {'plans': [{'plan_id': o['id'], 'title': o['title']} for o in parsed['options']],
                                      'summary': parsed['summary']}, actor='repair-worker')
+        from .repair_loop import ask
+        with center._lock, center._connection:
+            ask(center, row['id'], incident_id, parsed['summary'], [o['title'] for o in parsed['options']])
         return
     if effect == 'finish':
         from .core import ValidationError

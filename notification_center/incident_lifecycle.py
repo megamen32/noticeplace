@@ -182,16 +182,17 @@ def continuation_can_retarget(center, continuation, incident_id):
 
 
 def expire_verification_requests(center, *, now=None, limit=20):
-    """Bounded server clock: unknown source, one continuation per finished attempt.
+    """Bounded server clock: a source that did not answer is asked again.
 
-    This records no source observation and never closes an incident. The usual
-    source/STOP admission fence still applies when the durable ticket executes.
+    This records no source observation, never closes an incident and never wakes
+    the repair: only a measured failure does. A silent source ends with the
+    loop's own deadline, which tells the owner once.
     """
     now = time.time() if now is None else now
     if not finite_timestamp(now) or not 1 <= limit <= 100:
         raise ValueError('bounded timestamp and limit required')
-    report = dict(expired=0, continuations=0)
-    from .repair_loop import expire, can_resume
+    report = dict(expired=0)
+    from .repair_loop import expire
     with center._lock, center._connection:
         expire(center, now, limit)
         rows = center._connection.execute("""SELECT l.* FROM incident_lifecycle l
@@ -203,38 +204,9 @@ def expire_verification_requests(center, *, now=None, limit=20):
         for old in rows:
             row = rearm_unknown(center, old, now)
             report['expired'] += 1
-            continuation = json.loads(row['continuation_json']) if row['continuation_json'] else None
-            if row['completion_id']:
-                shared = center._connection.execute(
-                    'SELECT continuation_json FROM incident_group_completions WHERE id=?',
-                    (row['completion_id'],)).fetchone()
-                if shared and shared['continuation_json']:
-                    continuation = json.loads(shared['continuation_json'])
-            if continuation_can_retarget(center, continuation, row['incident_id']):
-                continuation = None
-            if not continuation and all(row[f] for f in ('session_id','harness','attempt_id','executor_principal')) and can_resume(center, row['incident_id'], now):
-                continuation = {f:row[f] for f in ('session_id','harness','attempt_id','request_id','generation')}
-                continuation['incident_id'] = row['incident_id']
-                continuation['evidence_refs'] = [
-                    'Server verification deadline expired; source health is UNKNOWN. '
-                    'Investigate verifier availability; do not assert recovery.']
-                target = center._health_agent_delivery_target()
-                target['source_check_continuation'] = dict(continuation)
-                continuation['delivery_id'] = center._schedule_delivery(
-                    row['incident_id'], 'gptadmin.agent:health-diagnosis',
-                    'source-check:' + row['attempt_id'], now, target)
-                report['continuations'] += 1
-                if row['completion_id']:
-                    center._connection.execute(
-                        'UPDATE incident_group_completions SET continuation_json=? WHERE id=?',
-                        (json.dumps(continuation,sort_keys=True),row['completion_id']))
-            if continuation:
-                center._connection.execute('UPDATE incident_lifecycle SET continuation_json=? WHERE incident_id=?',
-                    (json.dumps(continuation,sort_keys=True),row['incident_id']))
             if str(old['verification_state']) != 'unknown':
                 center._audit(row['incident_id'],'health.verification_expired','server-clock',
-                              dict(request_id=old['request_id'],generation=old['generation'],
-                                   continuation_delivery_id=(continuation or {}).get('delivery_id')))
+                              dict(request_id=old['request_id'],generation=old['generation']))
     return report
 
 
