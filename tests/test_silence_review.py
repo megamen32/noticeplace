@@ -129,6 +129,15 @@ def test_weekly_summary_counts_every_repair(center, monkeypatch):
     assert week['average_repair_minutes'] == 59.0
 
 
+def test_weekly_causes_count_signals_not_agent_progress(center, monkeypatch):
+    monkeypatch.setenv('NOTICEPLACE_WEEKLY_SUMMARY', '1')
+    incident = center.create_event('p', 'one', dict(EVENT))['incident_id']
+    center.record_health_update(incident, 'session', 'health.diagnosis_session_started', {'status': 'running'})
+    assert console_overview(center, now=time.time())['owner_week']['repeated'] == []
+    center.create_event('p', 'two', dict(EVENT))
+    assert console_overview(center, now=time.time())['owner_week']['repeated'][0]['count'] == 2
+
+
 def agent_job(center, incident, created_at):
     delivery = center._schedule_delivery(incident, 'gptadmin.agent:health-diagnosis', 'job', time.time())
     with center._connection:

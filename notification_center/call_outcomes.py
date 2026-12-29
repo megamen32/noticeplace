@@ -58,10 +58,11 @@ def resume_pending(center):
     delay = delay_seconds(center)
     rows = center._connection.execute('''SELECT d.*, i.state FROM call_problem_budgets b
         JOIN deliveries d ON d.id=b.last_delivery_id JOIN incidents i ON i.id=d.incident_id
-        WHERE i.state='open' AND d.status='reconciliation_pending' AND d.updated_at<=? AND d.updated_at>?
+        WHERE (i.state='open' OR (i.state='snoozed' AND i.snoozed_until<=?))
+        AND d.status='reconciliation_pending' AND d.updated_at<=? AND d.updated_at>?
         AND d.delivery_key LIKE '%:voice-chain:%'
         AND NOT EXISTS (SELECT 1 FROM deliveries n WHERE n.delivery_key=d.incident_id||':telegram.message:calls-missed')
-        ''', (now-delay, now-call_chain_max_age_seconds(center))).fetchall()
+        ''', (now, now-delay, now-call_chain_max_age_seconds(center))).fetchall()
     from .incident_call_chain import advance
     for row in rows:
         advance(center, row, row['status'], receipt_of(row), now)

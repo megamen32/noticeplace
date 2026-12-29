@@ -140,10 +140,11 @@ def week_aggregates(db, *, since, now):
         f"SELECT title FROM incidents WHERE {_WEEK} AND state!='resolved' GROUP BY title "
         "ORDER BY max(updated_at) DESC LIMIT ?", (*window, PAGE)).fetchall()]
     causes = [dict(row) for row in db.execute(
-        f"SELECT i.title, min(i.created_at) AS created_at, max(i.updated_at) AS updated_at, count(*) AS occurrences "
-        "FROM incidents i JOIN events e ON e.incident_id=i.id WHERE i.kind='incident' AND i.state!='discarded' "
+        "SELECT i.title, min(i.created_at) AS created_at, max(i.updated_at) AS updated_at, count(*) AS occurrences "
+        "FROM incidents i JOIN audit_events a ON a.incident_id=i.id "
+        "AND a.type IN ('incident_created','incident_repeated') WHERE i.kind='incident' AND i.state!='discarded' "
         "AND i.updated_at BETWEEN ? AND ? "
-        "AND e.created_at BETWEEN ? AND ? GROUP BY i.title", (*window, *window)).fetchall()]
+        "AND a.created_at BETWEEN ? AND ? GROUP BY i.title", (*window, *window)).fetchall()]
     return {'resolved': (int(repaired[0]), repaired[1]), 'unrepaired': (int(unrepaired), titles), 'causes': causes}
 
 

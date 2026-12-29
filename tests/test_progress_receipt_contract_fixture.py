@@ -94,7 +94,7 @@ class ProgressReceiptContractFixture(unittest.TestCase):
         status, fresh = self.request(key="fixture-fresh-key")
         self.assertEqual(200, status, fresh)
         self.assertFalse(fresh['idempotent'])
-        self.assertEqual(before[3]+1, self.counts()[3])
+        self.assertEqual((before[0]+1, before[1]+1, before[2], before[3]+1), self.counts())
 
     def test_bound_receipt_refuses_other_principals_content_gate_and_legacy_writer(self):
         self.assertEqual(200, self.request()[0])

@@ -71,6 +71,23 @@ def test_plan_chosen_long_after_the_diagnosis_still_starts(case):
     assert [d['id'] for d in center.claim_due_deliveries(channel_group='agent')] == ['rem']
 
 
+def test_late_repair_has_its_own_two_hours(case):
+    center = case.center
+    now = time.time()
+    with center._connection:
+        insert(center, case.inc, 'diag', DIAGNOSIS, 'sent', now - 6 * HOUR)
+        center._connection.execute("UPDATE deliveries SET result_json=? WHERE id='diag'",
+                                   (json.dumps({'route_id': 'noticeplace-direct-health-diagnosis'}),))
+        insert(center, case.inc, 'rem', REMEDIATION, 'sent', now - 600)
+        expire(center, now, 10)
+        assert can_resume(center, case.inc, now) is True
+        center._connection.execute("UPDATE deliveries SET created_at=? WHERE id='rem'", (now - 3 * HOUR,))
+        notices = "SELECT count(*) FROM deliveries WHERE delivery_key LIKE '%:repair.limit'"
+        assert count(center, notices) == 0
+        expire(center, now, 10)
+        assert count(center, notices) == 1
+
+
 def test_just_admitted_old_job_holds_a_slot(case, monkeypatch):
     monkeypatch.setenv('NOTIFY_HERDER_CONCURRENCY', '1')
     center = case.center

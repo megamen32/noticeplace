@@ -267,6 +267,32 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(0,self.center._connection.execute(
             "SELECT count(*) FROM deliveries WHERE delivery_key LIKE '%:calls-missed'").fetchone()[0])
 
+    def test_late_refusal_does_not_make_an_old_chain_ring_again(self):
+        from notification_center.call_outcomes import resume_pending
+        self.matrix.result={'uncertain':True}
+        self.start(); self.step()
+        first=self.rows()[0]; now=time.time()
+        with patch('notification_center.call_outcomes.time.time',return_value=now+600):
+            resume_pending(self.center)
+        self.assertEqual(['reconciliation_pending','queued'],[r['status'] for r in self.rows()])
+        with self.center._connection:
+            self.center._connection.execute("UPDATE deliveries SET updated_at=? WHERE id=?",(now-7200,first['id']))
+            self.center._connection.execute("UPDATE call_problem_budgets SET last_attempt_at=?",(now-7200,))
+        self.center.complete_delivery(first['id'],'failed','late refusal',reconciliation=True,result=dict(MISSED))
+        self.step()
+        self.assertEqual(['matrix'],self.calls)
+
+    def test_uncertain_chain_goes_on_after_the_snooze_ends(self):
+        from notification_center.call_outcomes import resume_pending
+        self.matrix.result={'uncertain':True}
+        incident=self.start(); self.step(); now=time.time()
+        with self.center._connection:
+            self.center._connection.execute("UPDATE incidents SET state='snoozed',snoozed_until=? WHERE id=?",(now+900,incident))
+        for later,channels in ((600,1),(1200,2)):
+            with patch('notification_center.call_outcomes.time.time',return_value=now+later):
+                resume_pending(self.center)
+            self.assertEqual(channels,len(self.rows()))
+
     def test_chain_older_than_an_hour_keeps_its_attempt_on_readback_until_late_receipt(self):
         from notification_center.call_outcomes import resume_pending
         self.matrix.result={'uncertain':True}

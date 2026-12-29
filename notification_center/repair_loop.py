@@ -121,15 +121,21 @@ def notify(center, incident, reason):
                               {'health_outcome': {'status': 'failed', 'reason': reason, 'options': options}})
 
 
+# A repair chosen after the diagnosis starts its own two hours.
+_STARTED = '''COALESCE(
+    (SELECT min(r.created_at) FROM deliveries r WHERE r.incident_id=d.incident_id AND r.channel='gptadmin.agent:health-remediation'),
+    (SELECT min(r.created_at) FROM deliveries r WHERE r.incident_id=d.incident_id AND r.channel='gptadmin.agent:health-diagnosis'))'''
+
+
 def expire(center, now, limit):
-    rows = center._connection.execute("""SELECT DISTINCT d.incident_id FROM deliveries d
+    rows = center._connection.execute(f"""SELECT DISTINCT d.incident_id FROM deliveries d
         JOIN incidents i ON i.id=d.incident_id WHERE i.state IN ('open','acknowledged')
         AND d.channel='gptadmin.agent:health-diagnosis' AND d.created_at<=?
         AND json_valid(d.result_json) AND json_extract(d.result_json,'$.route_id')='noticeplace-direct-health-diagnosis'
-        AND d.status IN ('sent','sending','reconciliation_pending')
+        AND d.status IN ('sent','sending','reconciliation_pending') AND {_STARTED}<=?
         AND NOT EXISTS (SELECT 1 FROM deliveries n WHERE n.delivery_key=d.incident_id||':telegram.main:repair.limit')
         AND NOT EXISTS (SELECT 1 FROM audit_events a WHERE a.incident_id=d.incident_id AND a.type='repair_loop_expired_silently')
-        LIMIT ?""", (now-LOOP_SECONDS, limit)).fetchall()
+        LIMIT ?""", (now-LOOP_SECONDS, now-LOOP_SECONDS, limit)).fetchall()
     for row in rows:
         end_loop(center, row[0], now)
 
@@ -138,7 +144,7 @@ def can_resume(center, incident, now=None):
     rounds, started = center._connection.execute('''SELECT count(*),
         min(json_extract(result_json,'$.verification_requested_at'))
         FROM incident_verification_requests WHERE incident_id=?''', (incident,)).fetchone()
-    first = center._connection.execute("SELECT min(created_at) FROM deliveries WHERE incident_id=? AND channel='gptadmin.agent:health-diagnosis'", (incident,)).fetchone()[0]
+    first = center._connection.execute(f"SELECT {_STARTED} FROM (SELECT ? AS incident_id) d", (incident,)).fetchone()[0]
     if transition('degraded', rounds, (now or time.time()) - (first or started or time.time())) == 'resume':
         return True
     end_loop(center, incident, now or time.time(),

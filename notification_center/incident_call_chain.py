@@ -306,7 +306,9 @@ def continuation(center, row, budget, now=None):
         or previous['index'] + 1 != chain['index']
         or previous.get('fenced_plan') != chain.get('fenced_plan')): return False
     from .call_outcomes import call_chain_is_fresh, call_chain_max_age_seconds
-    if not call_chain_is_fresh(float(prior['updated_at']), time.time() if now is None else now,
+    # A late receipt refreshes the predecessor, never the chain itself.
+    age_from = min(float(prior['updated_at']), float(budget['last_attempt_at']))
+    if not call_chain_is_fresh(age_from, time.time() if now is None else now,
                                call_chain_max_age_seconds(center)):
         center._audit(str(row['incident_id']), 'call_chain_expired', 'policy', {'delivery_id': str(prior['id'])})
         return False
