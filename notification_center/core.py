@@ -4215,9 +4215,12 @@ class NotificationCenter:
             self._audit(str(row["incident_id"]), f"delivery_{outcome}", "worker", {"delivery_id": delivery_id, "error": safe_error})
             # A failed executor launch escalates regardless of the incident's
             # review state: the owner policy is about the executor, not the card.
-            # A receipt that merely ran out is no news about launches today.
+            # A receipt that merely ran out is no news about launches today, and
+            # a worker whose session ran and could not finish was launched: its
+            # incident's own card tells the owner, no phone rings.
             launch_failure = row if (outcome == "failed" and str(row["channel"]).startswith("gptadmin.agent:")
-                                     and safe_error and not day_limit_end) else None
+                                     and safe_error and not day_limit_end
+                                     and not (isinstance(result, Mapping) and result.get('agent_receipt'))) else None
         if launch_failure:
             # A failed shared executor route is a platform emergency, outside
             # the scheduling transaction to respect the store lock.
@@ -7081,13 +7084,13 @@ class NotificationCenter:
                 incident_model = self._delivery_incident_model(target)
                 if isinstance(target.get("health_session"), dict) or isinstance(target.get("health_outcome"), dict):
                     confirmed_card = self.original_telegram_card(str(incident["id"]))
-                    if confirmed_card is not None:
+                    if confirmed_card is not None and not target.get('owner_question'):
                         target["incident_card"] = confirmed_card
                 if isinstance(target.get("health_outcome"), dict):
                     payload["health_outcome"] = self._health_value(target["health_outcome"])
                 if isinstance(target.get("health_session"), dict):
                     payload["health_session"] = self._health_value(target["health_session"])
-        if confirmed_card is not None:
+        if confirmed_card is not None and not (payload.get('target') or {}).get('owner_question'):
             payload.setdefault("target", {})["incident_card"] = confirmed_card
         card = self.manual_ai_card(str(incident["id"]))
         if card is not None:

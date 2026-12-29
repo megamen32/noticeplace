@@ -35,7 +35,8 @@ The first `session` is recorded once and shown on the incident card.
 **`/v1/repair-jobs/{job_id}/report`** `{"request_key": "k1", "outcome": "done|not_done|needs_owner",
 "summary": "<=500 chars", "options": [{"id": "rollback", "title": "Откатить релиз"}], "session": {...}}`
 → `{job_id, recorded, effect, incident_state}`. At most four options.
-- diagnosis with options (`done`/`needs_owner`): the options become the plans
+- diagnosis with options (`done`/`needs_owner`): the owner gets one new Telegram message
+  with sound, the summary and a button for every option; the options become the plans
   the owner chooses on the card; the choice queues a `repair` job.
 - `done` (needs a recorded session): asks the source for its own check.
   `done` never resolves the incident; only the source check does.

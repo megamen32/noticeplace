@@ -100,6 +100,15 @@ def notify(center, incident, reason, options=()):
                               {'health_outcome': {'status': 'failed', 'reason': reason, 'options': options}})
 
 
+def ask(center, job_id, incident, summary, options):
+    """The owner's choice arrives once as a message of its own: an edit of the card makes no sound."""
+    from .health_workflow import sanitize_bounded_text
+    center._schedule_delivery(incident, 'telegram.main', 'repair.question:' + job_id, time.time(),
+                              {'owner_question': True, 'health_outcome': {
+                                  'status': 'plans_ready', 'reason': 'Нужен ваш выбор. ' + summary,
+                                  'options': [sanitize_bounded_text(o, 180) for o in options][:4]}})
+
+
 # A repair chosen after the diagnosis starts its own two hours.
 _STARTED = '''COALESCE(
     (SELECT min(r.created_at) FROM deliveries r WHERE r.incident_id=d.incident_id AND r.channel='gptadmin.agent:health-remediation'),
