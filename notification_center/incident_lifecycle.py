@@ -238,9 +238,8 @@ def expire_verification_requests(center, *, now=None, limit=20):
     return report
 
 
-def _migration_rows(center, columns, source, cursor, size, params=()):
+def _migration_rows(center, columns, source, cursor, size, params=(), after=0):
     """Keyset pages with a byte preflight; never buffer the full history."""
-    after = 0
     while True:
         candidates = center._connection.execute(
             f'SELECT {cursor} AS migration_cursor, {size} AS migration_bytes FROM {source} '
@@ -348,10 +347,14 @@ def initialize(center):
 
         # One joined historical scan, not an incident-by-incident lookup. No
         # recovery or attempt is inferred from existing cards or session status.
+        # Only events appended since the previous start are read.
+        from . import startup_watermark
+        degraded_after, degraded_through = startup_watermark.window(center._connection, 'lifecycle_health_degraded')
         rows = _migration_rows(center, 'i.id,i.consumer_id,e.payload_json,e.created_at', '''events e NOT INDEXED JOIN incidents i ON e.incident_id=i.id
-          WHERE e.event_type='health.degraded' AND NOT EXISTS
+          WHERE e.event_type='health.degraded' AND e.rowid<=? AND NOT EXISTS
             (SELECT 1 FROM incident_lifecycle l WHERE l.incident_id=i.id)''',
-          'e.rowid', 'length(CAST(e.payload_json AS BLOB))+length(CAST(i.id AS BLOB))+COALESCE(length(CAST(i.consumer_id AS BLOB)),0)')
+          'e.rowid', 'length(CAST(e.payload_json AS BLOB))+length(CAST(i.id AS BLOB))+COALESCE(length(CAST(i.consumer_id AS BLOB)),0)',
+          (degraded_through,), after=degraded_after)
         episodes = {}
         for row in rows:
             try:
@@ -374,6 +377,7 @@ def initialize(center):
               (incident_id,generation,source_principal,metadata_json,group_key,source_id,latest_observed_at)
               VALUES (?,?,'historical-unbound',?,?,?,?)""",
               (incident_id,generation,json.dumps(group,sort_keys=True),group_key(group),group['source_id'],observed))
+        startup_watermark.advance(center._connection, 'lifecycle_health_degraded', degraded_through)
 
 
         # Built-in profiles select a notification route, not a producer. Repair

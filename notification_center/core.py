@@ -749,8 +749,13 @@ class NotificationCenter:
             )
             # Older databases stored health selections only as events. Seed the
             # durable single-winner guard without rewriting or deleting history.
+            # Only events since the previous start are read, not the history.
+            from . import startup_watermark
+            selections_after, selections_through = startup_watermark.window(self._connection, "health_plan_selections")
             existing_health_selections = self._connection.execute(
-                "SELECT incident_id, event_id, idempotency_key, payload_json, created_at FROM events WHERE event_type = 'health.plan_selected' ORDER BY created_at"
+                "SELECT incident_id, event_id, idempotency_key, payload_json, created_at FROM events "
+                "WHERE rowid > ? AND rowid <= ? AND event_type = 'health.plan_selected' ORDER BY created_at",
+                (selections_after, selections_through),
             ).fetchall()
             for row in existing_health_selections:
                 try:
@@ -763,6 +768,7 @@ class NotificationCenter:
                         "INSERT OR IGNORE INTO health_plan_selections(incident_id, plan_id, event_id, idempotency_key, created_at) VALUES (?, ?, ?, ?, ?)",
                         (row["incident_id"], plan_id, row["event_id"], row["idempotency_key"], row["created_at"]),
                     )
+            startup_watermark.advance(self._connection, "health_plan_selections", selections_through)
             policy_columns = {str(row["name"]) for row in self._connection.execute("PRAGMA table_info(consumer_policy_stages)")}
             consumer_columns = {str(row["name"]) for row in self._connection.execute("PRAGMA table_info(consumers)")}
             if "quiet_hours_json" not in consumer_columns:
@@ -831,6 +837,12 @@ class NotificationCenter:
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS deliveries_incident_channel_status "
                 "ON deliveries(incident_id, channel, status)"
+            )
+            # Call health and the repair loop ask for one channel; without it
+            # every /health walks all sent deliveries.
+            self._connection.execute(
+                "CREATE INDEX IF NOT EXISTS deliveries_channel_status_updated "
+                "ON deliveries(channel, status, updated_at)"
             )
             self._connection.execute('CREATE INDEX IF NOT EXISTS incidents_telegram_owner ON incidents(telegram_card_owner_id)')
             self._connection.execute(
@@ -3686,6 +3698,9 @@ class NotificationCenter:
             compact_event_details(self._connection,cutoff=time.time()-worker._effective_days()*86400,batch_size=100)
             from .maintenance_expiry import maintain_expiry
             maintain_expiry(self._connection, dry_run=False, batch_size=1000)
+            # Old noise audit rows: one small batch per tick, off by default.
+            from .audit_retention import delete_batch
+            delete_batch(self._connection)
             return worker.run_batch(dry_run=False)
 
     def claim_due_deliveries(self, now_epoch: float | None = None, limit: int = 20, lease_seconds: float = 60, channel_group: str | None = None, delivery_id: str | None = None) -> list[dict[str, Any]]:
@@ -4673,7 +4688,8 @@ class NotificationCenter:
         with self._lock:
             owner_id = self.telegram_card_owner(incident_id)
             rows = self._connection.execute(
-                "SELECT result_json FROM deliveries WHERE incident_id IN (SELECT id FROM incidents WHERE id=? OR telegram_card_owner_id=?) AND status='sent' "
+                # +status: look up by incident, never walk every sent delivery.
+                "SELECT result_json FROM deliveries WHERE incident_id IN (SELECT id FROM incidents WHERE id=? OR telegram_card_owner_id=?) AND +status='sent' "
                 "AND delivery_key NOT LIKE '%:calls-missed' AND (channel LIKE 'telegram.%' AND channel NOT LIKE '%.call') ORDER BY updated_at, rowid", (owner_id, owner_id),
             ).fetchall()
         card = None
