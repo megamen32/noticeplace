@@ -232,6 +232,10 @@ def close_silent_incidents(connection: Any, *, now: float | None = None, batch_s
     ended = []
     tables = {row[0] for row in connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('human_requests','question_phone_calls')")}
+    columns = {
+        table: {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+        for table in tables
+    }
     protected = [
         "EXISTS (SELECT 1 FROM incident_lifecycle l WHERE l.incident_id=i.id)",
         "EXISTS (SELECT 1 FROM deliveries d WHERE d.incident_id=i.id AND d.channel LIKE 'gptadmin.agent:%' "
@@ -241,8 +245,13 @@ def close_silent_incidents(connection: Any, *, now: float | None = None, batch_s
         protected.append("EXISTS (SELECT 1 FROM human_requests h WHERE h.incident_id=i.id "
                          "AND lower(COALESCE(h.state,'')) IN ('pending','sending','unknown','uncertain','open'))")
     if 'question_phone_calls' in tables:
-        protected.append("EXISTS (SELECT 1 FROM question_phone_calls c WHERE c.incident_id=i.id "
-                         "AND lower(COALESCE(c.state,'')) NOT IN ('sent','failed','cancelled','resolved'))")
+        if 'incident_id' in columns['question_phone_calls']:
+            protected.append("EXISTS (SELECT 1 FROM question_phone_calls c WHERE c.incident_id=i.id "
+                             "AND lower(COALESCE(c.state,'')) NOT IN ('sent','failed','cancelled','resolved'))")
+        elif {'request_id', 'incident_id'} <= columns.get('human_requests', set()):
+            protected.append("EXISTS (SELECT 1 FROM question_phone_calls c "
+                             "JOIN human_requests h ON h.request_id=c.request_id WHERE h.incident_id=i.id "
+                             "AND lower(COALESCE(c.state,'')) NOT IN ('sent','failed','cancelled','resolved'))")
     protected_sql = ' OR '.join(protected)
     for row in rows:
         row = dict(row)

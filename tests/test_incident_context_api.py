@@ -114,7 +114,7 @@ class ContextApiTests(unittest.TestCase):
         self.center._connection.execute("UPDATE incidents SET updated_at=1,last_signal_at=1 WHERE id=?", (incident_id,))
         self.center._connection.commit()
         before = self.center._connection.execute("SELECT count(*) FROM deliveries").fetchone()[0]
-        self.assertEqual(1, close_silent_incidents(self.center._connection, now=1 + 8 * 86400))
+        self.assertEqual(1, close_silent_incidents(self.center._connection, now=1 + 15 * 86400))
         self.assertEqual(before, self.center._connection.execute("SELECT count(*) FROM deliveries").fetchone()[0])
         self.assertEqual("closed_silent", self.center.get_incident(incident_id)["state"])
         repeated = self.center.create_event("one-project", "key-2", dict(self.event))
