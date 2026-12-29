@@ -23,8 +23,8 @@ with the same `request_key` always gets the same job back, never a second one.
 **Mass failure** (`repair_batch.py`): a new incident waits two minutes, it may heal by itself. When three or
 more of one project wait together, they go out as one job: `also` lists the other incidents, the prompt asks
 for the common cause, and one report counts for all (each source still checks its own). The owner is asked
-once, on the card of the first incident. While that session runs, new incidents of the project wait. Sources
-that still fail afterwards come back to the same session as one `continuation`.
+once, on the card of the first incident. While that session runs, new incidents of the project wait. When it could not repair, one message names
+all of them. Sources that still fail afterwards come back to the same session as one `continuation`.
 
 **`/v1/repair-jobs/{job_id}/heartbeat`** `{"request_key": "k1", "lease_seconds": 600,
 "session": {"harness": "opencode", "id": "<native id>", "base_url": "https://<herder ui>"}}`

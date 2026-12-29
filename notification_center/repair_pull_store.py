@@ -312,15 +312,23 @@ def _carry_out(center, job_id: str, now: float) -> None:
                                  schedule_failure_neighbours=False)
     with center._lock:
         others = batch.members(db, row['incident_id'])
-    parsed = {**parsed, 'summary': batch.shared_summary(parsed['summary'], len(others))}
+        parsed = {**parsed, 'summary': batch.shared_summary(parsed['summary'], batch.titles(db, others))}
     _apply(center, row, effect, parsed, link, lease['worker'])
     if effect == 'finish':
         for incident_id in others:
             _finish_member(center, row, incident_id, parsed, link, lease['worker'])
     with center._lock, db:
+        if effect == 'stop':
+            _stopped_together(center, row['incident_id'], others)
         if effect != 'plans':
             batch.forget(db, row['incident_id'])
         db.execute('UPDATE repair_pull_leases SET applied_at=? WHERE delivery_id=?', (now, job_id))
+
+
+def _stopped_together(center, lead_incident: str, others) -> None:
+    """The one message of the lead names them all; a second session on the same cause would not help."""
+    for incident_id in others:
+        center._audit(incident_id, 'repair_joint_stopped', 'repair-worker', {'told_with': lead_incident})
 
 
 def _finish_member(center, row, incident_id: str, parsed, link, worker) -> None:
@@ -401,8 +409,9 @@ def expire_leases(center, now: float | None = None) -> int:
                     WHERE id=? AND status='sending' ''', (rule.DID_NOT_FINISH, now, lease['delivery_id']))
                 db.execute('UPDATE repair_pull_leases SET expiries=expiries+1, updated_at=? WHERE delivery_id=?',
                            (now, lease['delivery_id']))
-                notify(center, lease['incident_id'],
-                       batch.shared_summary(rule.DID_NOT_FINISH, len(batch.members(db, lease['incident_id']))))
+                others = batch.members(db, lease['incident_id'])
+                notify(center, lease['incident_id'], batch.shared_summary(rule.DID_NOT_FINISH, batch.titles(db, others)))
+                _stopped_together(center, lease['incident_id'], others)
                 batch.forget(db, lease['incident_id'])
             changed += decision is not None
     return changed

@@ -62,8 +62,12 @@ def brief(facts: Sequence[Mapping[str, Any]]) -> str:
             "checked every one, and name in the summary those that have another cause.\n")
 
 
-def shared_summary(summary: str, members: int) -> str:
-    return summary if not members else f'Общий разбор {members + 1} инцидентов. {summary}'[:500]
+def shared_summary(summary: str, titles: Sequence[str]) -> str:
+    """One message speaks for all: it names the joined incidents, so none ends in silence."""
+    if not titles:
+        return summary
+    named = '; '.join(title[:60] for title in titles[:3]) + (f' и ещё {len(titles) - 3}' if len(titles) > 3 else '')
+    return f'Общий разбор {len(titles) + 1} инцидентов, вместе с: {named}. {summary}'[:700]
 
 
 # --- effects: call inside the claim or report transaction ---------------------
@@ -92,6 +96,10 @@ def members(db, lead_incident: str) -> list[str]:
     return [row[0] for row in db.execute('''SELECT m.incident_id FROM repair_pull_members m
         JOIN incidents i ON i.id=m.incident_id WHERE m.lead_incident=? AND i.state IN ('open','acknowledged','snoozed')
         ORDER BY i.created_at, m.incident_id''', (lead_incident,))]
+
+
+def titles(db, incidents: Sequence[str]) -> list[str]:
+    return [db.execute('SELECT title FROM incidents WHERE id=?', (i,)).fetchone()[0] for i in incidents]
 
 
 def release(db, lead_incident: str, now: float) -> None:

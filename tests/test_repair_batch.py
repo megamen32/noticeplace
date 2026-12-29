@@ -1,4 +1,5 @@
 """A mass failure goes out as one repair; a few incidents go one by one."""
+import json
 import time
 
 import pytest
@@ -45,8 +46,9 @@ def test_words():
     assert batch.brief([]) == ''
     text = batch.brief([{'title': 'Site A', 'severity': 'critical', 'source_id': 's', 'host_id': 'h'}])
     assert 'covers 2 incidents' in text and '- Site A (critical; s on h)' in text
-    assert batch.shared_summary('x', 0) == 'x'
-    assert batch.shared_summary('x', 2) == 'Общий разбор 3 инцидентов. x'
+    assert batch.shared_summary('x', []) == 'x'
+    assert batch.shared_summary('x', ['A', 'B']) == 'Общий разбор 3 инцидентов, вместе с: A; B. x'
+    assert batch.shared_summary('x', list('ABCDE')) == 'Общий разбор 6 инцидентов, вместе с: A; B; C и ещё 2. x'
 
 
 @pytest.fixture
@@ -115,6 +117,16 @@ def test_lost_worker_gives_all_back_once(storm):
     expire_leases(center, time.time() + 61)
     told = center._connection.execute("SELECT count(*) FROM deliveries WHERE delivery_key LIKE '%:repair.limit'").fetchone()[0]
     assert told == 1
+
+
+def test_a_failed_joint_repair_names_every_incident_once(storm):
+    center, worker, ids = storm
+    job = take(center, worker, 'k1')
+    report(center, worker, job['job_id'], {'request_key': 'k1', 'outcome': 'not_done', 'summary': 'no access'})
+    told = center._connection.execute("SELECT target_json FROM deliveries WHERE delivery_key LIKE '%:repair.limit'").fetchall()
+    assert len(told) == 1 and 'Общий разбор 4 инцидентов' in json.loads(told[0][0])['health_outcome']['reason']
+    marked = center._connection.execute("SELECT count(*) FROM audit_events WHERE type='repair_joint_stopped'").fetchone()[0]
+    assert marked == 3 and take(center, worker, 'k2') is None
 
 
 def test_two_incidents_go_one_by_one(api):  # noqa: F811
