@@ -138,4 +138,3 @@ def can_resume(center, incident, now=None):
     end_loop(center, incident, now or time.time(),
              'Проверка источника не подтвердила восстановление. Автоматический ремонт остановлен.')
     return False
-

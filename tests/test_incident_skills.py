@@ -229,4 +229,3 @@ class SkillTests(unittest.TestCase):
         self.assertEqual({'learn':True,'publish':True},skill_policy())
         self.assertEqual({'learn':False,'publish':False},skill_policy({'learn':False,'publish':True}))
         with self.assertRaises(ValueError): skill_policy({'learn':'false','publish':True})
-
