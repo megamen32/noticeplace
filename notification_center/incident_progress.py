@@ -2,15 +2,32 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
+import urllib.parse
 import urllib.request
 from typing import Any, Mapping
 
 from .agent_job_helper import _read_json_request, _session_endpoint
-from .health_session_lifecycle import _archive_profile
 from .health_workflow import sanitize_bounded_text
 from .incident_card import setting
+
+
+def _herder_profile() -> dict[str, str]:
+    from .repair_loop import origin
+    if origin():
+        return {'url': origin() + '/api/sessions/new-or-resume', 'cwd': '/', 'harness': 'codex'}
+    # Reuse the Notice service's existing direct-Herder seam. Hub helper
+    # profiles belong to roomhacker/0600 and are unreadable by this daemon.
+    url = os.environ.get('NOTIFY_HEALTH_REMEDIATION_URL', 'http://127.0.0.1:18787/api/sessions/new-or-resume')
+    cwd = os.environ.get('NOTIFY_HEALTH_REMEDIATION_CWD', '/home/roomhacker/ServersAdministartion')
+    parsed = urllib.parse.urlsplit(url)
+    if (parsed.scheme != 'http' or parsed.hostname not in {'127.0.0.1', '::1', 'localhost'}
+            or parsed.path != '/api/sessions/new-or-resume' or parsed.query or parsed.fragment
+            or not os.path.isabs(cwd) or '\x00' in cwd):
+        raise ValueError('Session reading requires the configured local Herder seam')
+    return {'url': url, 'cwd': os.path.normpath(cwd), 'harness': 'codex'}
 
 
 def safe_projection(details: Mapping[str, Any]) -> dict[str, Any]:
@@ -64,7 +81,7 @@ class IncidentProgressReader:
                 if claimed.rowcount != 1:
                     continue
             try:
-                profile = dict(self.profile or _archive_profile())
+                profile = dict(self.profile or _herder_profile())
                 profile['harness'] = session['harness']
                 request = urllib.request.Request(_session_endpoint(profile, session['session_id'], '/details?limit=5&history=auto'),
                                                  headers={'Accept': 'application/json'})

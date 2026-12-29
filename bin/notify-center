@@ -17,7 +17,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from notification_center.core import NotificationCenter
 from notification_center.agentcall_phone import AgentCallPhoneAdapter
-from notification_center.health_session_lifecycle import HealthSessionArchiver
 from notification_center.incident_progress import IncidentProgressReader
 from notification_center.http_api import DeliveryWorker, android_phone_from_environment, call_adapters_from_environment, gptadmin_agent_jobs_from_environment, matrix_call_from_environment, message_adapters_from_environment, run_http, telegram_action_codec_from_environment, telegram_from_environment, telegram_interactions_from_environment
 from notification_center.herder_action_owner import HerderActionOwner
@@ -37,7 +36,7 @@ def load_tokens() -> dict[str, dict[str, str]]:
     return tokens
 
 
-def worker_iteration(worker: DeliveryWorker, channel_group: str, max_workers: int, inflight: set, completion_future, archive, archive_due, progress, progress_due, executor):
+def worker_iteration(worker: DeliveryWorker, channel_group: str, max_workers: int, inflight: set, completion_future, progress, progress_due, executor):
     """One iteration remains restartable after a distributed leader change."""
     if channel_group == "agent":
         # The production loop intentionally does not call run_once because it
@@ -73,10 +72,7 @@ def worker_iteration(worker: DeliveryWorker, channel_group: str, max_workers: in
             inflight.add(executor.submit(worker.reconcile_pending, 20, 'agent'))
             inflight.add(executor.submit(progress.run_once, 2))
             progress_due = time.monotonic() + 5
-        if archive is not None and len(inflight) < max_workers and time.monotonic() >= archive_due:
-            inflight.add(executor.submit(archive.run_once))
-            archive_due = time.monotonic() + 60
-    return inflight, completion_future, archive_due, progress_due
+    return inflight, completion_future, progress_due
 
 
 def worker_loop(worker: DeliveryWorker, channel_group: str, max_workers: int,
@@ -87,8 +83,6 @@ def worker_loop(worker: DeliveryWorker, channel_group: str, max_workers: int,
     admission_lock = admission_lock or threading.Lock()
     with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="notify-delivery") as executor:
         inflight = set()
-        archive = HealthSessionArchiver(worker._center) if channel_group == "agent" else None
-        archive_due = time.monotonic() + 60
         completion_future = None
         progress = IncidentProgressReader(worker._center) if channel_group == 'agent' else None
         progress_due = time.monotonic()
@@ -100,9 +94,9 @@ def worker_loop(worker: DeliveryWorker, channel_group: str, max_workers: int,
                 with admission_lock:
                     if shutdown_event.is_set():
                         break
-                    inflight, completion_future, archive_due, progress_due = worker_iteration(
+                    inflight, completion_future, progress_due = worker_iteration(
                         worker, channel_group, max_workers, inflight, completion_future,
-                        archive, archive_due, progress, progress_due, executor)
+                        progress, progress_due, executor)
             except sqlite3.Error:
                 # Keep previously admitted futures; never replay their side
                 # effects. A new iteration only claims durable queued work.
