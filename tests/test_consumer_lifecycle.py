@@ -37,29 +37,57 @@ class SourceVerifierTests(unittest.TestCase):
                     client.tick(lambda _: self.fail('must not probe without supersession proof'))
                 self.assertEqual(1, len(posts))
 
-    def test_other_http_errors_and_unknown_changed_nonce_remain_fenced(self):
-        for code, message in ((400, 'invalid evidence'), (500, 'stale verification request or generation'),
-                              (None, None)):
-            with self.subTest(code=code), tempfile.TemporaryDirectory(
-                    dir=Path(__file__).resolve().parents[1] / '.tmp') as directory:
-                posts = []
-                def transport(method, path, body=None, key=None):
-                    if method == 'POST':
-                        posts.append(key)
-                        if code is None:
-                            raise TimeoutError('unknown')
-                        raise urllib.error.HTTPError('http://test', code, 'Error', {},
-                            io.BytesIO(json.dumps({'error': message}).encode()))
-                    if path.startswith('/v1/incidents/'):
-                        return {'lifecycle': dict(self.request(), request_id='check_2', generation=3)}
-                    return {'requests': [self.request()]}
-                client = SourceVerifier('http://test', 'secret', 'health', 'host:100', '100',
-                                        directory, transport=transport)
-                with self.assertRaises((urllib.error.HTTPError, TimeoutError)):
-                    client.tick(lambda _: dict(observed_state='healthy', evidence_refs=['fresh']))
+    def lost_answer(self, directory, answers, current=None):
+        """A client whose POSTs answer in turn: a receipt, or an error to raise."""
+        posts, answers = [], list(answers)
+        def transport(method, path, body=None, key=None):
+            if method == 'POST':
+                posts.append((key, json.dumps(body, sort_keys=True)))
+                answer = answers.pop(0)
+                if isinstance(answer, tuple):
+                    raise urllib.error.HTTPError('http://test', answer[0], 'Error', {},
+                        io.BytesIO(json.dumps({'error': answer[1]}).encode()))
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+            if path.startswith('/v1/incidents/'):
+                return {'lifecycle': current or self.request()}
+            return {'requests': [current or self.request()]}
+        return SourceVerifier('http://test', 'secret', 'health', 'host:100', '100',
+                              directory, transport=transport), posts
+
+    def scratch(self):
+        return tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / '.tmp')
+
+    def healthy(self, _group):
+        return dict(observed_state='healthy', evidence_refs=['fresh'])
+
+    def test_lost_answer_is_settled_by_the_same_key_and_checks_go_on(self):
+        # One lost answer used to silence a source for good: found on
+        # 30.12.2026 in six live sources, the oldest silent for a month.
+        fresh = dict(self.request(), request_id='check_2', generation=3)
+        for refusal in ('stale verification request or generation', 'incident is terminal',
+                        'verification request already has a terminal result'):
+            with self.subTest(refusal=refusal), self.scratch() as directory:
+                receipt = {'observed_state': 'healthy', 'generation': 3}
+                client, posts = self.lost_answer(
+                    directory, [TimeoutError('lost'), (400, refusal), receipt], current=fresh)
+                with self.assertRaises(TimeoutError):
+                    client.tick(self.healthy)
+                self.assertEqual([receipt], client.tick(self.healthy))
+                self.assertEqual(posts[0], posts[1])
+                self.assertNotEqual(posts[0][0], posts[2][0])
+
+    def test_unsettled_answer_stays_fenced_and_is_never_measured_anew(self):
+        for again in (TimeoutError('lost'), (500, 'stale verification request or generation'),
+                      (401, 'invalid bearer token')):
+            with self.subTest(again=again), self.scratch() as directory:
+                client, posts = self.lost_answer(directory, [TimeoutError('lost'), again])
+                with self.assertRaises(TimeoutError):
+                    client.tick(self.healthy)
                 with self.assertRaises(VerificationPending):
-                    client.tick(lambda _: self.fail('unknown must remain fenced even after nonce rotation'))
-                self.assertEqual(1, len(posts))
+                    client.tick(lambda _: self.fail('the first submission is not settled yet'))
+                self.assertEqual(posts[0], posts[1])
 
     def test_definitive_stale_rejection_can_check_new_generation_without_replay(self):
         from notification_center.core import NotificationCenter, ValidationError
@@ -128,20 +156,14 @@ class SourceVerifierTests(unittest.TestCase):
             self.assertEqual(calls, ['GET', 'probe:disk', 'POST'])
             self.assertNotIn('secret', Path(directory, 'verification.json').read_text())
 
-    def test_ambiguous_post_is_not_replayed(self):
-        calls = []
-        def transport(method, *args):
-            calls.append(method)
-            if method == 'GET':
-                return {'requests': [self.request()]}
-            raise TimeoutError('ambiguous')
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / '.tmp') as directory:
-            client = SourceVerifier('http://test', 'secret', 'health', 'host:100', '100', directory, transport=transport)
-            with self.assertRaises(TimeoutError):
-                client.tick(lambda _: {'observed_state': 'healthy', 'evidence_refs': ['fresh:disk:40']})
-            with self.assertRaises(VerificationPending):
-                client.tick(lambda _: self.fail('must not re-probe'))
-            self.assertEqual(calls, ['GET', 'POST', 'GET'])
+    def test_server_that_never_saw_the_submission_accepts_the_same_one(self):
+        with self.scratch() as directory:
+            receipt = {'observed_state': 'healthy', 'generation': 2}
+            client, posts = self.lost_answer(directory, [ConnectionResetError('lost'), receipt, receipt])
+            with self.assertRaises(ConnectionResetError):
+                client.tick(self.healthy)
+            self.assertEqual(receipt, client.tick(self.healthy)[0])
+            self.assertEqual(posts[0], posts[1])
 
     def test_wrong_host_never_probes_or_posts(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / '.tmp') as directory:
