@@ -390,7 +390,7 @@ def _validate_off_watch(center, row) -> None:
 def _dismiss_repair_question(center, incident_id: str, job_id: str, now: float) -> None:
     """Edit a delivered plan question in place; queued questions are cancelled."""
     db = center._connection
-    row = db.execute("SELECT * FROM deliveries WHERE incident_id=? AND delivery_key LIKE '%:telegram.main:repair.question:%' ORDER BY created_at DESC LIMIT 1",
+    row = db.execute("SELECT * FROM deliveries WHERE incident_id=? AND channel='telegram.main' AND delivery_key LIKE '%:telegram.main:repair.question:%' ORDER BY created_at DESC LIMIT 1",
                      (incident_id,)).fetchone()
     if row is None:
         return

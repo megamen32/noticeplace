@@ -122,6 +122,10 @@ def test_owner_off_watch_report_closes_without_source_check_or_failure(api):
     inc = incident(center)
     path, body = diagnosed(call, options=[{'id': 'retire', 'title': 'Снять с наблюдения'}], session=SESSION)
     assert call(path + '/report', body)[0] == 200
+    center._connection.execute(
+        "UPDATE deliveries SET status='sent', result_json=? WHERE incident_id=? AND delivery_key LIKE ?",
+        (json.dumps({'chat_id': 'chat-1', 'message_id': 7}), inc, '%:repair.question:%'),
+    )
     center.select_health_plan(inc, 'owner-choice', 'retire', 'telegram:42')
     repair = call('/v1/repair-jobs/claim', {'request_key': 'off-1'})[1]['job']
     status, answer = call(f"/v1/repair-jobs/{repair['job_id']}/report", {
@@ -137,6 +141,19 @@ def test_owner_off_watch_report_closes_without_source_check_or_failure(api):
     assert center._connection.execute(
         "SELECT count(*) FROM deliveries WHERE incident_id=? AND delivery_key LIKE '%:repair.limit'", (inc,)
     ).fetchone()[0] == 0
+    question_job_id = path.rsplit('/', 1)[1]
+    question = center._connection.execute(
+        "SELECT status FROM deliveries WHERE incident_id=? AND delivery_key LIKE ?", (inc, '%:repair.question:' + question_job_id)
+    ).fetchone()
+    assert question['status'] == 'cancelled'
+    clear = center._connection.execute(
+        "SELECT * FROM deliveries WHERE incident_id=? AND delivery_key LIKE ?", (inc, '%:repair.question.clear:' + repair['job_id'])
+    ).fetchone()
+    assert clear is not None
+    from notification_center.incident_card import render
+    from notification_center.health_workflow import TelegramHealthPlanCodec
+    keyboard = render(center.delivery_payload(clear), TelegramHealthPlanCodec('fixture-secret-long-enough'))[1]
+    assert not any('Снять с наблюдения' in button.get('text', '') for row in keyboard['inline_keyboard'] for button in row)
 
 
 def test_off_watch_without_owner_selection_is_invalid(api):
