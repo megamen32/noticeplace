@@ -6,6 +6,8 @@ import re
 import stat
 import time
 import uuid
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from urllib.parse import urlsplit
 
 
@@ -15,37 +17,49 @@ def setting(name):
 
 def key():
     from py_vapid import Vapid
-    with os.fdopen(os.open(setting('KEY'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+    with open(setting('KEY'), 'rb') as stream:
         mode = os.fstat(stream.fileno()).st_mode
-        if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o600:
+        if not stat.S_ISREG(mode) or stat.S_IMODE(mode) & 0o007:
             raise ValueError('invalid key permissions')
-        return Vapid.from_pem(stream.read(8192))
+        encoded = stream.read(256).decode('ascii').strip()
+    if not re.fullmatch(r'[A-Za-z0-9_-]{43}', encoded):
+        raise ValueError('invalid key format')
+    return Vapid.from_string(encoded)
 
 
 def config():
-    if all(setting(k) for k in ('KEY', 'OWNER', 'TOKEN')) and setting('SUBJECT').startswith(('mailto:', 'https://')):
-        try:
-            import pywebpush
-            from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-            raw = key().public_key.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
-            if len(raw) == 65:
-                return {'enabled': True, 'applicationServerKey': base64.urlsafe_b64encode(raw).decode().rstrip('=')}
-        except Exception:
-            pass  # Never include key material or paths in health.
-    return {'enabled': False}
-
-
+    if not setting('KEY'):
+        return {'enabled': False, 'reason': 'no_key'}
+    if not setting('OWNER'):
+        return {'enabled': False, 'reason': 'no_owner'}
+    if not all(setting(k) for k in ('TOKEN',)) or not setting('SUBJECT').startswith(('mailto:', 'https://')):
+        return {'enabled': False, 'reason': 'no_owner'}
+    try:
+        import pywebpush
+    except ImportError:
+        return {'enabled': False, 'reason': 'no_library'}
+    try:
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        raw = key().public_key.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+        if len(raw) != 65:
+            raise ValueError('invalid public key')
+    except Exception:
+        return {'enabled': False, 'reason': 'bad_key'}
+    return {'enabled': True, 'reason': '', 'applicationServerKey': base64.urlsafe_b64encode(raw).decode().rstrip('=')}
 def allowed(endpoint):
     if not isinstance(endpoint, str) or not re.fullmatch(r'https://[a-z0-9.-]+/[!-~]+', endpoint) or len(endpoint) > 2048:
         return False
     url = urlsplit(endpoint)
-    return not url.fragment and (url.hostname in {'fcm.googleapis.com', 'updates.push.services.mozilla.com', 'web.push.apple.com'}
-                                 or url.hostname.endswith('.push.apple.com'))
+    return not url.fragment and (
+        url.hostname in {'fcm.googleapis.com', 'updates.push.services.mozilla.com', 'web.push.apple.com'}
+        or url.hostname.endswith('.push.apple.com')
+        or url.hostname.endswith('.notify.windows.com')
+    )
 
 
 def validate(keys):
     from cryptography.hazmat.primitives.asymmetric import ec
-    if not isinstance(keys, dict) or set(keys) != {'auth', 'p256dh'}:
+    if not isinstance(keys, dict) or not {'auth', 'p256dh'} <= keys.keys():
         raise ValueError
     for name, size in [('auth', 22), ('p256dh', 87)]:
         if not isinstance(keys[name], str) or not re.fullmatch(r'[A-Za-z0-9_-]{%d}' % size, keys[name]):
@@ -53,6 +67,9 @@ def validate(keys):
     ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), base64.urlsafe_b64decode(keys['p256dh'] + '='))
 
 
+def ensure_name_column(db):
+    if 'name' not in {row['name'] for row in db.execute('PRAGMA table_info(push_subscriptions)')}:
+        db.execute('ALTER TABLE push_subscriptions ADD COLUMN name TEXT')
 def api(center, method, route, body):
     settings = config()
     if method == 'GET' and route == 'config':
@@ -63,13 +80,19 @@ def api(center, method, route, body):
     db = center._connection
     with center._lock, db:
         if method == 'GET' and route == 'subscriptions':
-            return {'devices': [dict(row) for row in db.execute('SELECT id,created_at FROM push_subscriptions WHERE owner=? ORDER BY created_at', (owner,))]}
+            ensure_name_column(db)
+            return {'devices': [dict(row) for row in db.execute('SELECT id,created_at,name FROM push_subscriptions WHERE owner=? ORDER BY created_at', (owner,))]}
         endpoint = body.get('endpoint')
         if method == 'POST' and route == 'subscriptions' and allowed(endpoint):
-            validate(body.get('keys'))
-            db.execute('INSERT INTO push_subscriptions(id,owner,endpoint,keys_json,created_at) VALUES(?,?,?,?,?) '
-                       'ON CONFLICT(owner,endpoint) DO UPDATE SET keys_json=excluded.keys_json',
-                       (uuid.uuid4().hex, owner, endpoint, json.dumps(body['keys']), time.time()))
+            keys = body.get('keys')
+            validate(keys)
+            keys = {name: keys[name] for name in ('auth', 'p256dh')}
+            name = body.get('name')
+            name = name.strip()[:80] if isinstance(name, str) else None
+            ensure_name_column(db)
+            db.execute('INSERT INTO push_subscriptions(id,owner,endpoint,keys_json,created_at,name) VALUES(?,?,?,?,?,?) '
+                       'ON CONFLICT(owner,endpoint) DO UPDATE SET keys_json=excluded.keys_json,name=coalesce(excluded.name,push_subscriptions.name)',
+                       (uuid.uuid4().hex, owner, endpoint, json.dumps(keys), time.time(), name))
             return dict(db.execute('SELECT id FROM push_subscriptions WHERE owner=? AND endpoint=?', (owner, endpoint)).fetchone())
         device = db.execute('SELECT id FROM push_subscriptions WHERE owner=? AND (endpoint=? OR id=?)',
                             (owner, str(endpoint), str(body.get('id')))).fetchone()
@@ -107,7 +130,7 @@ def schedule(center, ident, now, resolved=False):
 
 def notification(row, state, count):
     title = ' '.join(row['title'].split())[:150]
-    since = time.strftime('%H:%M UTC', time.gmtime(row['created_at']))
+    since = datetime.fromtimestamp(row['created_at'], timezone.utc).astimezone(ZoneInfo(setting('TZ') or 'Europe/Moscow')).strftime('%H:%M')
     body = 'С ' + since + ' · ' + ' '.join((row['operator_note'] or row['body'] or 'Ожидает проверки').split())[:260]
     if state == 'resolved':
         title, body = 'Починено: ' + title, 'Инцидент закрыт · начало в ' + since

@@ -3105,7 +3105,8 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                 try:
                     health = center.service_health()
                     from .web_push import config
-                    health['web.push'] = {'enabled': config()['enabled']}
+                    push_health = config()
+                    health['web.push'] = {'enabled': push_health['enabled'], 'reason': push_health['reason']}
                 except Exception:
                     self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {"schema": "notify.health.v1", "service": "notification-center", "status": "degraded", "storage_ready": False, "dispatcher_ready": False})
                     return
