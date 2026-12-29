@@ -21,7 +21,7 @@ telegram_cleanup telegram_format telegram_interactions voice_recipient watchdog 
 INPUTS = (
     *(f'notification_center/push/{name}' for name in ('index.html', 'sw.js', 'manifest.webmanifest', '192.png', '512.png')),
     'VERSION', 'LICENSE', 'server/COPYING.API', 'server/native_source.py',
-    'bin/noticeplace-runtime', 'deploy/container/Dockerfile.runtime',
+    'bin/noticeplace-runtime', 'deploy/container/Dockerfile.runtime', 'deploy/container/requirements-web-push.txt',
     'deploy/container/README.runtime.md', 'deploy/container/runtime_healthcheck.py',
     'bin/notify-center', 'bin/notify-center-admin', 'bin/notify-center-admin-apply', 'bin/noticeplace-queue-preflight', 'bin/noticeplace-legacy-queue-hold',
     'bin/noticeplace-api-rollout', 'scripts/sync-health-callback-tokens.py',
