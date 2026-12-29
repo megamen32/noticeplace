@@ -96,6 +96,13 @@ class AgentJobHelperTests(unittest.TestCase):
             agent_job_helper._launch_policy_profile(profile, lambda *_a, **_k: _Response({"version": 1, "preferredHarness": "zcode", "allowedHarnesses": ["zcode"], "models": {"zcode": "account:zai-individual-coding-plan/GLM-5.3-Flash$high"}}))
 
     def test_model_less_intent_uses_herder_project_admission_without_local_route(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            callback = Path(tempdir) / "health-callback.json"
+            callback.write_text(json.dumps({"url": "http://127.0.0.1:8091", "token": "fixture-health-token"}))
+            callback.chmod(0o600)
+            self._assert_model_less_intent_uses_herder_project_admission(callback)
+
+    def _assert_model_less_intent_uses_herder_project_admission(self, callback: Path) -> None:
         calls: list[object] = []
         selected_model = "herder-selected/model"
         def runner(request, **_kwargs):
@@ -121,10 +128,11 @@ class AgentJobHelperTests(unittest.TestCase):
         event = {"schema": "notify.agent-job.v1", "job_id": "health-diagnosis",
                  "incident": {"id": "inc-intent", "project": "fleet-health"},
                  "health": {"incident_model": "herder/project-route"}}
-        result = run_profile("health-diagnosis", event, Path("unused"),
-            profile_override={"url": "http://127.0.0.1:18787/api/sessions/new-or-resume", "harness": "opencode",
-                "model": "obsolete-local-model", "health_launch_token": "fixture-health-token",
-                "name": "intent", "cwd": "/tmp", "instruction": "Read only."}, runner=owner_aware_runner(runner))
+        with mock.patch.dict("os.environ", {"GPTADMIN_HEALTH_CALLBACK_FILE": str(callback)}):
+            result = run_profile("health-diagnosis", event, Path("unused"),
+                profile_override={"url": "http://127.0.0.1:18787/api/sessions/new-or-resume", "harness": "opencode",
+                    "model": "obsolete-local-model", "health_launch_token": "fixture-health-token",
+                    "name": "intent", "cwd": "/tmp", "instruction": "Read only."}, runner=owner_aware_runner(runner))
         self.assertEqual(selected_model, result["model"])
         self.assertEqual("opencode", result["harness"])
         self.assertEqual(1, len([request for request in calls if request.full_url.endswith("/api/automation/project-launch")]))

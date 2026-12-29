@@ -4,6 +4,7 @@ No live server, runtime config, plugin install, notification or question replay.
 Run with unittest; HTTP integration uses the official Hermes PM-selected interpreter.
 """
 import json
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -123,6 +124,14 @@ else:
 
 
 class HermesPortablePluginTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not (HERMES / 'hermes_cli/agent_plugins.py').is_file():
+            raise unittest.SkipTest('requires the external official Hermes agent program checkout')
+        sys.path.insert(0, str(HERMES))
+        if importlib.util.find_spec('pm') is None:
+            raise unittest.SkipTest('requires the external Hermes program module pm')
+
     def package(self, data):
         # Before the fix, exercise the existing release (not a missing-file error).
         return loader()(NEW if NEW.exists() else OLD, data)
