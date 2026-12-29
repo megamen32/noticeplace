@@ -592,7 +592,12 @@ class ProgressReceiptContractFixture(unittest.TestCase):
             "SELECT progress_receipt_version FROM events WHERE idempotency_key=?", ("fixture-legacy-new",)).fetchone()[0])
         self.assertEqual(before[3], self.counts()[3])
         self.reattach()
-        self.assertEqual(200, self.request()[0])
+        settled = self.counts()
+        status, replay = self.request()
+        self.assertEqual(200, status, replay)
+        self.assertEqual(first["event_id"], replay["event_id"])
+        self.assertTrue(replay["idempotent"])
+        self.assertEqual(settled, self.counts())
 
     def test_failed_audit_rolls_back_event_and_new_receipt(self):
         before = self.counts()

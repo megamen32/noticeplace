@@ -1,4 +1,5 @@
 """Repair decisions over the durable delivery and source receipt history."""
+import ipaddress
 import json
 import os
 import time
@@ -39,11 +40,14 @@ def last_attempt(db, incident):
         (incident,)).fetchone()[0]
 
 
-def end_loop(center, incident, now):
-    """Speak about a recent loop; end an old one with an audit row only."""
+def end_loop(center, incident, now, reason=EXPIRED):
+    """Speak about a recent loop; end an old one with an audit row only, once."""
+    if center._connection.execute("SELECT 1 FROM audit_events WHERE incident_id=? AND type='repair_loop_expired_silently'",
+                                  (incident,)).fetchone():
+        return
     last = last_attempt(center._connection, incident)
     if expiry_speaks(last, now):
-        notify(center, incident, EXPIRED)
+        notify(center, incident, reason)
     else:
         center._audit(incident, 'repair_loop_expired_silently', 'policy',
                       {'last_attempt_at': last, 'reason': 'repair loop older than one day'})
@@ -52,24 +56,26 @@ def end_loop(center, incident, now):
 def claim_allowed(center, row, now):
     db = center._connection
     incident = row['incident_id']
-    if row['channel'] == 'gptadmin.agent:health-diagnosis':
-        first = db.execute("SELECT min(created_at) FROM deliveries WHERE incident_id=? AND channel=?", (incident, row['channel'])).fetchone()[0]
-        if transition('new', 0, now-first) == 'owner':
-            db.execute("UPDATE deliveries SET status='cancelled',last_error='repair deadline' WHERE id=?", (row['id'],))
-            end_loop(center, incident, now)
-            return False
+    # The loop deadline covers diagnosis and remediation alike, before capacity.
+    first = db.execute("""SELECT min(created_at) FROM deliveries WHERE incident_id=?
+        AND channel IN ('gptadmin.agent:health-diagnosis','gptadmin.agent:health-remediation')""", (incident,)).fetchone()[0]
+    if transition('new', 0, now-first) == 'owner':
+        db.execute("UPDATE deliveries SET status='cancelled',last_error='repair deadline' WHERE id=?", (row['id'],))
+        end_loop(center, incident, now)
+        return False
     try:
         capacity = max(1, int(os.getenv('NOTIFY_HERDER_CONCURRENCY', '2')))
     except ValueError:
         capacity = 2
     # Called inside the claim transaction, after its conditional write. Only
-    # attempts a loop may still be running hold a slot, also after a restart.
+    # attempts a loop may still be running hold a slot, also after a restart;
+    # a job admitted recently runs now whatever its creation time.
     since = now - LOOP_SECONDS
     active, same = db.execute('''SELECT count(DISTINCT d.incident_id), max(d.incident_id=?)
         FROM deliveries d JOIN incidents i ON i.id=d.incident_id
         WHERE d.channel IN ('gptadmin.agent:health-diagnosis','gptadmin.agent:health-remediation')
         AND d.id<>? AND d.status IN ('claimed','sending','reconciliation_pending')
-        AND d.created_at>? AND i.state NOT IN ('resolved','discarded')''', (incident, row['id'], since)).fetchone()
+        AND max(d.created_at, coalesce(d.claimed_at, 0))>? AND i.state NOT IN ('resolved','discarded')''', (incident, row['id'], since)).fetchone()
     continuation = ':source-check:' in row['delivery_key']
     if same and continuation:
         return not db.execute("SELECT 1 FROM deliveries WHERE incident_id=? AND id<>? AND channel LIKE 'gptadmin.agent:%' AND status IN ('claimed','sending') AND created_at>?", (incident, row['id'], since)).fetchone()
@@ -135,19 +141,36 @@ def can_resume(center, incident, now=None):
     first = center._connection.execute("SELECT min(created_at) FROM deliveries WHERE incident_id=? AND channel='gptadmin.agent:health-diagnosis'", (incident,)).fetchone()[0]
     if transition('degraded', rounds, (now or time.time()) - (first or started or time.time())) == 'resume':
         return True
-    notify(center, incident, 'Проверка источника не подтвердила восстановление. Автоматический ремонт остановлен.')
+    end_loop(center, incident, now or time.time(),
+             'Проверка источника не подтвердила восстановление. Автоматический ремонт остановлен.')
     return False
 
 
-def origin():
-    value = os.environ.get('NOTIFY_HERDER_ORIGIN', '').rstrip('/')
+def inside_cluster(host):
+    """Plain http is for loopback, private addresses and in-cluster service names."""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return '.' not in host or host.endswith(('.svc', '.svc.cluster.local'))
+    return address.is_loopback or address.is_private
+
+
+def herder_origin(value):
+    """Return the checked origin; the bearer token never travels in clear text off-cluster."""
+    value = value.rstrip('/')
     if value:
         url = urllib.parse.urlsplit(value)
         if (url.scheme not in ('http', 'https') or not url.hostname or url.username is not None
                 or url.path or url.query or url.fragment or '\\' in value or url.geturl() != value):
             raise ValueError('invalid Herder origin')
         _ = url.port
+        if url.scheme == 'http' and not inside_cluster(url.hostname):
+            raise ValueError('Herder origin outside the cluster needs https')
     return value
+
+
+def origin():
+    return herder_origin(os.environ.get('NOTIFY_HERDER_ORIGIN', ''))
 
 
 def token():

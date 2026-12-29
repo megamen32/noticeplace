@@ -3911,10 +3911,10 @@ def call_adapters_from_environment(environment: Mapping[str, str] | None = None)
 def gptadmin_agent_jobs_from_environment() -> dict[str, Any]:
     """Build fixed signed agent-job routes from one root-owned JSON setting."""
     raw = os.environ.get("NOTIFY_GPTADMIN_AGENT_JOBS_JSON", "").strip()
-    if not raw:
+    if not raw and not os.environ.get('NOTIFY_HERDER_ORIGIN'):
         return {}
     try:
-        configured = json.loads(raw)
+        configured = json.loads(raw or '{}')
     except json.JSONDecodeError as error:
         raise RuntimeError("NOTIFY_GPTADMIN_AGENT_JOBS_JSON must be a JSON object") from error
     if not isinstance(configured, dict):
