@@ -15,6 +15,7 @@ DEFAULT_RETENTION_DAYS = 7
 DEFAULT_BATCH_SIZE = 100
 RETENTION_SETTING_KEY = "history_retention_days"
 CURSOR_SETTING_KEY = "history_retention_cursor"
+STORM_AUDIT_TYPES = ("delivery_reconciliation_pending",)
 
 # These audit rows are queried as durable behavioral guards by Core/lifecycle.
 REPLAY_GUARD_AUDIT_TYPES = (
@@ -67,6 +68,15 @@ class RetentionWorker:
                   full_preview: bool = False) -> RetentionResult:
         days = self._effective_days()
         cutoff = (time.time() if now is None else float(now)) - days * 86400
+        storm_deleted = 0
+        if not dry_run:
+            storm_marks = ",".join("?" for _ in STORM_AUDIT_TYPES)
+            with self.connection:
+                storm_deleted = max(0, int(self.connection.execute(
+                    "DELETE FROM audit_events WHERE id IN (SELECT id FROM audit_events "
+                    "WHERE created_at < ? AND type IN (" + storm_marks + ") ORDER BY rowid LIMIT ?)",
+                    (cutoff, *STORM_AUDIT_TYPES, self.batch_size),
+                ).rowcount))
         replay_types = ",".join("?" for _ in REPLAY_GUARD_AUDIT_TYPES)
         cursor_row = self.connection.execute(
             "SELECT value FROM runtime_settings WHERE key = ?", (CURSOR_SETTING_KEY,)
@@ -111,12 +121,12 @@ class RetentionWorker:
                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
                         (CURSOR_SETTING_KEY, "", time.time()),
                     )
-            return RetentionResult(cutoff, days, 0, 0, 0, bool(dry_run), has_more=False)
+            return RetentionResult(cutoff, days, 0, 0, storm_deleted, bool(dry_run), has_more=False)
         has_more = len(rows) > self.batch_size
         page = rows[:self.batch_size]
         ids = [str(row[0]) for row in page]
         if not ids:
-            return RetentionResult(cutoff, days, 0, 0, 0, bool(dry_run))
+            return RetentionResult(cutoff, days, 0, 0, storm_deleted, bool(dry_run))
         marks = ",".join("?" for _ in ids)
         sample_old = sum(1 for row in page if float(row[1]) < cutoff)
         eligible_in_page = self.connection.execute(
@@ -159,4 +169,4 @@ class RetentionWorker:
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
                     (CURSOR_SETTING_KEY, next_cursor, time.time()),
                 )
-        return RetentionResult(cutoff, days, eligible, protected, deleted, bool(dry_run), has_more=has_more)
+        return RetentionResult(cutoff, days, eligible, protected, deleted + storm_deleted, bool(dry_run), has_more=has_more)

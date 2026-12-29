@@ -1876,6 +1876,8 @@ class DeliveryWorker:
 
     def reconcile_pending(self, limit: int = 20, channel_group: str = '') -> int:
         """Resolve persisted provider attempts through query-only adapters."""
+        from .reconciliation_policy import reconciliation_decision
+        import time
         resolved = 0
         adapters = {**self._call_adapters, **self._message_adapters,
                     **{f'gptadmin.agent:{name}': adapter for name, adapter in self._agent_jobs.items()}}
@@ -1887,6 +1889,25 @@ class DeliveryWorker:
         elif channel_group == 'message':
             channels = [channel for channel in channels if not channel.startswith('gptadmin.agent:')]
         for delivery in self._center.reconciliation_pending_deliveries(limit, channels):
+            now = time.time()
+            previous_full = json.loads(delivery.get("result_json") or "{}")
+            if not isinstance(previous_full, Mapping):
+                previous_full = {}
+            meta = previous_full.get("_reconciliation", {}) if isinstance(previous_full, Mapping) else {}
+            checks = int(meta.get("checks", 0)) if isinstance(meta, Mapping) else 0
+            due, delay = reconciliation_decision(float(delivery["created_at"]), now, checks)
+            if delay == 0:
+                self._center.complete_delivery(
+                    str(delivery["id"]), "failed",
+                    "Outcome never confirmed within 24 hours; delivery was not resent",
+                    reconciliation=True,
+                    schedule_failure_neighbours=False,
+                    result={**previous_full, "outcome": "unconfirmed"},
+                )
+                resolved += 1
+                continue
+            if not due:
+                continue
             channel = str(delivery["channel"])
             if channel in {'matrix.call','telegram.call'} and 'fenced_plan' in (call_chain_metadata(delivery) or {}):
                 # The synchronous fenced attempt never reopens a lost write;
@@ -1900,7 +1921,7 @@ class DeliveryWorker:
                 continue
             try:
                 payload = self._center.delivery_payload(delivery)
-                previous = json.loads(delivery.get("result_json") or "{}")
+                previous = {k: v for k, v in previous_full.items() if k != "_reconciliation"}
                 result = reconcile(payload, str(delivery["delivery_key"]), previous)
             except Exception as error:
                 _LOG.warning("delivery reconciliation failed (%s)", type(error).__name__)
@@ -1914,6 +1935,8 @@ class DeliveryWorker:
                 result = {**previous, **result}
             elif outcome == RECONCILIATION_PENDING:
                 result = {**previous, **result}
+            if outcome == RECONCILIATION_PENDING:
+                result["_reconciliation"] = {"checks": checks + 1, "next_at": now + delay}
             self._center.complete_delivery(
                 str(delivery["id"]), outcome,
                 str(result.get("reason") or "provider readback"),
