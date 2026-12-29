@@ -191,10 +191,12 @@ def heartbeat(center, worker, job_id: str, body: Mapping[str, Any], now: float |
                    (max(lease['lease_until'], now + seconds), now, job_id))
     if link and not lease['session_json']:
         _link_session(center, row, link)
-    replies = db.execute('''SELECT payload_json, created_at FROM audit_events WHERE incident_id=?
-        AND type='telegram_reply_recorded' AND created_at>=? ORDER BY created_at LIMIT 20''',
-        (row['incident_id'], row['claimed_at'] or 0)).fetchall()
-    return {'job_id': job_id, 'lease_until': _lease(db, job_id)['lease_until'],
+    with center._lock:
+        replies = db.execute('''SELECT payload_json, created_at FROM audit_events WHERE incident_id=?
+            AND type='telegram_reply_recorded' AND created_at>=? ORDER BY created_at LIMIT 20''',
+            (row['incident_id'], row['claimed_at'] or 0)).fetchall()
+        lease_until = _lease(db, job_id)['lease_until']
+    return {'job_id': job_id, 'lease_until': lease_until,
             'operator_replies': [{'text': json.loads(r['payload_json']).get('text', ''), 'at': r['created_at']}
                                  for r in replies]}
 
@@ -230,7 +232,8 @@ def report(center, worker, job_id: str, body: Mapping[str, Any], now: float | No
             raise LeaseLost('the job is no longer running')
     if parsed['session'] and not lease['session_json']:
         _link_session(center, row, parsed['session'])
-        lease = _lease(db, job_id)
+        with center._lock:
+            lease = _lease(db, job_id)
     job_kind = rule.kind(row['channel'], row['delivery_key'])
     effect = rule.report_effect(job_kind, parsed)
     if effect == 'finish' and not lease['session_json']:

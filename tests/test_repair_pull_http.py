@@ -182,3 +182,25 @@ def test_expired_lease_with_a_started_session_is_not_retried(api):
     from notification_center.repair_pull_store import expire_leases
     expire_leases(center, time.time() + 61)
     assert call('/v1/repair-jobs/claim', {'request_key': 'k2'})[1]['job'] is None
+
+
+def test_no_statement_runs_outside_the_store_lock(api):
+    """One connection serves all threads: an unlocked read spoils a neighbour's statement."""
+    center, call, _ = api
+    incident(center)
+    unlocked = []
+
+    def seen(statement):
+        if not center._lock._is_owned():
+            unlocked.append(' '.join(statement.split())[:120])
+    job = call('/v1/repair-jobs/claim', {'request_key': 'k1'})[1]['job']
+    center._connection.set_trace_callback(seen)
+    try:
+        call('/v1/repair-jobs/claim', {'request_key': 'k1'})
+        call(f"/v1/repair-jobs/{job['job_id']}/heartbeat", {'request_key': 'k1'})
+        status, answer = call(f"/v1/repair-jobs/{job['job_id']}/report",
+                              {'request_key': 'k1', 'outcome': 'done', 'summary': 'Готово', 'session': SESSION})
+    finally:
+        center._connection.set_trace_callback(None)
+    assert status == 200, answer
+    assert unlocked == []
