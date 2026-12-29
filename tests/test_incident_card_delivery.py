@@ -16,6 +16,7 @@ from unittest.mock import patch
 from notification_center.core import NotificationCenter
 from notification_center.http_api import DeliveryWorker, TelegramSender
 from notification_center.telegram_interactions import TelegramActionCodec
+from repair_pull_helpers import pull
 
 
 class IncidentCardDeliveryTests(unittest.TestCase):
@@ -102,7 +103,7 @@ class IncidentCardDeliveryTests(unittest.TestCase):
         with patch('notification_center.core.time.time',return_value=future+16):
             for delivery in worker.claim_due(limit=8,channel_group='message'): worker.deliver(delivery)
         self.assertEqual(1,sum(m=='editMessageText' for m,_ in self.calls),'identical latest projection is coalesced without another edit')
-        self.assertEqual(1,len(worker.claim_due(limit=2,channel_group='agent')))
+        self.assertEqual(1,len(pull(self.center, 2)))
 
     def test_grouping_preserves_individual_repairs_and_does_not_ack_every_host(self):
         # An explicit issue family permits grouping across hosts. Other checks
@@ -122,8 +123,8 @@ class IncidentCardDeliveryTests(unittest.TestCase):
         self.assertEqual(members[0]['incident_id'],self.center.telegram_card_owner(members[1]['incident_id']))
         self.center.acknowledge(members[0]['incident_id'],'human')
         self.assertEqual('open',self.center.get_incident(members[1]['incident_id'])['state'])
-        claimed = self.center.claim_due_deliveries(channel_group='agent')
-        self.assertEqual(2, len({d['incident_id'] for d in claimed}))
+        claimed = pull(self.center)
+        self.assertEqual(2, len({d['incident']['id'] for d in claimed}))
         self.assertEqual(1, self.center._connection.execute("SELECT count(*) FROM deliveries WHERE channel LIKE 'gptadmin.agent:%' AND status='queued'").fetchone()[0])
         self.center.set_incident_notifications_muted(members[0]['incident_id'],True,'human')
         self.assertTrue(self.center.get_incident(members[1]['incident_id'])['notifications_muted'])

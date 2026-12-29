@@ -243,20 +243,6 @@ class IncidentOutcomesTests(unittest.TestCase):
         self.center.complete_delivery(edits[0]['id'], 'sent', result={'message_id':901,'chat_id':'-1001','health_button_count':3,'health_signed_callback_count':3,'health_plan_ids':['observe','repair','verify']})
         self.assertEqual(0, self.center.health()['reconciliation_required'])
 
-    def test_transport_timeout_reports_unknown_once_never_fixed(self):
-        created, _ = self.episode()
-        with self.center._lock, self.center._connection:
-            delivery_id = self.center._schedule_delivery(created['incident_id'], 'gptadmin.agent:health-diagnosis', 'test-job', 0)
-        class Agent:
-            def send(self, payload, key):
-                raise RuntimeError('timeout')
-        worker = DeliveryWorker(self.center, object(), agent_jobs={'health-diagnosis':Agent()})
-        worker.deliver(self.center.claim_due_deliveries(now_epoch=self.now+1, channel_group='agent')[0])
-        self.assertEqual([], self.center.claim_due_deliveries(now_epoch=self.now+100, channel_group='agent'))
-        self.assertEqual('reconciliation_pending', self.center._connection.execute(
-            'SELECT status FROM deliveries WHERE id=?', (delivery_id,)).fetchone()[0])
-        self.assertEqual([], self.outcomes(created['incident_id']))
-        self.assertEqual('open', self.center.get_incident(created['incident_id'])['state'])
 
     @staticmethod
     def render(payload):

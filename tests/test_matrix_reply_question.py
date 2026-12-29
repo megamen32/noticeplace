@@ -142,7 +142,7 @@ class MatrixReplyQuestionTests(unittest.TestCase):
 
     def test_room_answer_completes_the_bound_question_and_resumes_the_session(self) -> None:
         consumer, incident_id, request_id = self._notice_with_question()
-        with mock.patch("notification_center.agent_job_helper.resume_bound_native_session") as resume:
+        with mock.patch("notification_center.herder_human_completion.resume_bound_native_session") as resume:
             resume.side_effect = lambda rid, harness, session, cwd, result_ref, runner, answer=None: {"status": "resuming"}
             status, body = self._reply(self._reply_payload("$reply-1"))
         self.assertEqual(200, status)
@@ -169,7 +169,7 @@ class MatrixReplyQuestionTests(unittest.TestCase):
                 {"label": "Нет", "value": "no"},
             ],
         )
-        with mock.patch("notification_center.agent_job_helper.resume_bound_native_session") as resume:
+        with mock.patch("notification_center.herder_human_completion.resume_bound_native_session") as resume:
             status, body = self._reply(self._reply_payload("$reply-3"))
         self.assertEqual(200, status)
         self.assertTrue(body["bound"])
@@ -181,7 +181,7 @@ class MatrixReplyQuestionTests(unittest.TestCase):
     def test_route_declared_sender_completes_a_question_that_names_other_actors(self) -> None:
         """The incident's own consumer route declares who may answer in that room."""
         consumer, incident_id, request_id = self._notice_with_question(actors=["telegram:owner"])
-        with mock.patch("notification_center.agent_job_helper.resume_bound_native_session") as resume:
+        with mock.patch("notification_center.herder_human_completion.resume_bound_native_session") as resume:
             resume.side_effect = lambda rid, harness, session, cwd, result_ref, runner, answer=None: {"status": "resuming"}
             status, body = self._reply(self._reply_payload("$reply-6"))
         self.assertEqual(200, status)
@@ -200,7 +200,7 @@ class MatrixReplyQuestionTests(unittest.TestCase):
 
         consumer, incident_id, request_id = self._notice_with_question(actors=["telegram:owner"])
         bound = {"incident_id": incident_id, "actor": "matrix:@stranger:example", "bound": True}
-        with mock.patch("notification_center.agent_job_helper.resume_bound_native_session") as resume:
+        with mock.patch("notification_center.herder_human_completion.resume_bound_native_session") as resume:
             out = complete_bound_matrix_question(self.center, bound, "да, подтверждаю")
         self.assertEqual("sender_not_allowed", out["status"])
         pending = self.center.get_human_request(consumer["intake_token"], request_id)
@@ -209,7 +209,7 @@ class MatrixReplyQuestionTests(unittest.TestCase):
 
     def test_repeat_reply_event_never_resumes_twice(self) -> None:
         consumer, incident_id, request_id = self._notice_with_question()
-        with mock.patch("notification_center.agent_job_helper.resume_bound_native_session") as resume:
+        with mock.patch("notification_center.herder_human_completion.resume_bound_native_session") as resume:
             resume.side_effect = lambda rid, harness, session, cwd, result_ref, runner, answer=None: {"status": "resuming"}
             status, body = self._reply(self._reply_payload("$reply-4"))
             self.assertEqual(200, status)
@@ -258,7 +258,7 @@ class MatrixReplyQuestionTests(unittest.TestCase):
                 ("historical-matrix", created["incident_id"], "matrix.message", "historical-matrix", now,
                  json.dumps({"room_id": ROOM, "participants": [BOT_B], "senders": [BOT_B], "target": BOT_B}),
                  json.dumps({"event_id": "$notice-plain", "room_id": ROOM}), now, now))
-        with mock.patch("notification_center.agent_job_helper.resume_bound_native_session") as resume:
+        with mock.patch("notification_center.herder_human_completion.resume_bound_native_session") as resume:
             status, body = self._reply({
                 "reply_event_id": "$reply-5",
                 "reply_to_event_id": "$notice-plain",

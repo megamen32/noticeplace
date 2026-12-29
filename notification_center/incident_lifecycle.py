@@ -550,12 +550,14 @@ def verifier(center, token, incident_id):
     return row
 
 
-def finish(center, token, incident_id, key, body):
+def finish(center, token, incident_id, key, body, executor=None):
+    """An executor token, or the repair worker API naming its own principal."""
     from .core import AuthorizationError, ValidationError, IdempotencyConflict
-    center.authorize_incident(token,incident_id)
-    scope = center._token_scope(token)
-    if not scope.get('principal_id') or scope.get('incident_role') != 'executor' or scope.get('verification_sources'):
-        raise AuthorizationError('source verification credentials cannot finish executor attempts')
+    if executor is None:
+        center.authorize_incident(token,incident_id)
+        scope = center._token_scope(token)
+        if not scope.get('principal_id') or scope.get('incident_role') != 'executor' or scope.get('verification_sources'):
+            raise AuthorizationError('source verification credentials cannot finish executor attempts')
     if not str(key).strip():
         raise ValidationError('Idempotency-Key is required')
     fields = ('attempt_id','session_id','harness')
@@ -602,7 +604,7 @@ def finish(center, token, incident_id, key, body):
                 late_completion=True, evidence_refs=payload['evidence_refs'])
             center._connection.execute('INSERT INTO incident_late_finish_keys VALUES (?,?,?,?,?)',
                 (key, incident_id, body['attempt_id'], encoded, json.dumps(late_result,sort_keys=True)))
-            center._audit(incident_id, 'health.work_finished_late', principal(center, token), late_result)
+            center._audit(incident_id, 'health.work_finished_late', executor or principal(center, token), late_result)
             return late_result
         bound = center.latest_health_agent_session(incident_id)
         if not bound:
@@ -613,7 +615,7 @@ def finish(center, token, incident_id, key, body):
         if row['session_id'] and (row['session_id'] != body['session_id'] or row['harness'] != body['harness']):
             raise ValidationError('continuation must preserve the incident native session')
         due = time.time()
-        executor = principal(center, token)
+        executor = executor or principal(center, token)
         completion_id = hashlib.sha256(json.dumps([row['group_key'], executor, *[body[f] for f in fields]], separators=(',', ':')).encode()).hexdigest()
         center._connection.execute('INSERT OR IGNORE INTO incident_group_completions(id) VALUES (?)', (completion_id,))
         # A group key alone is insufficient: historical cards and another native

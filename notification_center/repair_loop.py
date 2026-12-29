@@ -1,11 +1,10 @@
 """Repair decisions over the durable delivery and source receipt history."""
-import ipaddress
 import json
 import os
 import time
-import urllib.parse
-import urllib.request
-from pathlib import Path
+
+# Pulled jobs and rows written before the pull API share the loop clock.
+LOOP_ROUTES = ('noticeplace-direct-health-diagnosis', 'noticeplace-repair-pull')
 
 
 def transition(state, rounds, elapsed, failures=0):
@@ -78,37 +77,17 @@ def claim_allowed(center, row, now):
         AND max(d.created_at, coalesce(d.claimed_at, 0))>? AND i.state NOT IN ('resolved','discarded')''', (incident, row['id'], since)).fetchone()
     continuation = ':source-check:' in row['delivery_key']
     if same and continuation:
-        return not db.execute("SELECT 1 FROM deliveries WHERE incident_id=? AND id<>? AND channel LIKE 'gptadmin.agent:%' AND status IN ('claimed','sending') AND created_at>?", (incident, row['id'], since)).fetchone()
+        return not db.execute("SELECT 1 FROM deliveries WHERE incident_id=? AND id<>? AND channel LIKE 'gptadmin.agent:%' AND status IN ('claimed','sending','reconciliation_pending') AND created_at>?", (incident, row['id'], since)).fetchone()
     return not same and active < capacity
 
 
-def finish_dispatch(center, delivery, receipt):
-    from .core import RECONCILIATION_PENDING
-    diagnostic = receipt.get('diagnostic') or {}
-    outcome, error, delay = RECONCILIATION_PENDING, None, 0
-    if diagnostic.get('error') == 'owner_stopped':
-        outcome, error = 'cancelled', 'Запуск остановлен владельцем.'
-    elif diagnostic.get('stage') == 'pre_request':
-        error = 'Herder недоступен. Автоматический ремонт не запущен.'
-        attempt = delivery['attempt']
-        decision = transition('new', 0, time.time() - delivery['created_at'], attempt)
-        outcome = 'failed' if decision == 'owner' else 'retry'
-        delay = 30 * attempt ** 2
-    center.complete_delivery(delivery['id'], outcome, error, retry_after_seconds=delay,
-        claimed_at=delivery['claimed_at'], attempt=delivery['attempt'], result=receipt,
-        schedule_failure_neighbours=False)
-    if outcome == 'failed':
-        with center._lock, center._connection:
-            notify(center, delivery['incident_id'], error)
-
-
-def notify(center, incident, reason):
+def notify(center, incident, reason, options=()):
     from .health_workflow import sanitize_bounded_text
+    options = [sanitize_bounded_text(o, 180) for o in options][:4]
     row = center._connection.execute("""SELECT result_json FROM deliveries WHERE incident_id=?
         AND channel='gptadmin.agent:health-diagnosis' AND result_json IS NOT NULL
         ORDER BY created_at DESC LIMIT 1""", (incident,)).fetchone()
-    options = []
-    if row:
+    if row and not options:
         try:
             result = json.loads(row[0]).get('result') or {}
             steps = result.get('next_steps', [])
@@ -131,7 +110,7 @@ def expire(center, now, limit):
     rows = center._connection.execute(f"""SELECT DISTINCT d.incident_id FROM deliveries d
         JOIN incidents i ON i.id=d.incident_id WHERE i.state IN ('open','acknowledged')
         AND d.channel='gptadmin.agent:health-diagnosis' AND d.created_at<=?
-        AND json_valid(d.result_json) AND json_extract(d.result_json,'$.route_id')='noticeplace-direct-health-diagnosis'
+        AND json_valid(d.result_json) AND json_extract(d.result_json,'$.route_id') IN {LOOP_ROUTES}
         AND d.status IN ('sent','sending','reconciliation_pending') AND {_STARTED}<=?
         AND NOT EXISTS (SELECT 1 FROM deliveries n WHERE n.delivery_key=d.incident_id||':telegram.main:repair.limit')
         AND NOT EXISTS (SELECT 1 FROM audit_events a WHERE a.incident_id=d.incident_id AND a.type='repair_loop_expired_silently')
@@ -151,53 +130,3 @@ def can_resume(center, incident, now=None):
              'Проверка источника не подтвердила восстановление. Автоматический ремонт остановлен.')
     return False
 
-
-def inside_cluster(host):
-    """Plain http is for loopback, private addresses and in-cluster service names."""
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return '.' not in host or host.endswith(('.svc', '.svc.cluster.local'))
-    return address.is_loopback or address.is_private
-
-
-def herder_origin(value):
-    """Return the checked origin; the bearer token never travels in clear text off-cluster."""
-    value = value.rstrip('/')
-    if value:
-        url = urllib.parse.urlsplit(value)
-        if (url.scheme not in ('http', 'https') or not url.hostname or url.username is not None
-                or url.path or url.query or url.fragment or '\\' in value or url.geturl() != value):
-            raise ValueError('invalid Herder origin')
-        _ = url.port
-        if url.scheme == 'http' and not inside_cluster(url.hostname):
-            raise ValueError('Herder origin outside the cluster needs https')
-    return value
-
-
-def origin():
-    return herder_origin(os.environ.get('NOTIFY_HERDER_ORIGIN', ''))
-
-
-def token():
-    path = os.environ.get('NOTIFY_HERDER_TOKEN_FILE')
-    if not path:
-        raise ValueError('missing Herder token file')
-    value = Path(path).read_text().strip()
-    if not value or not value.isascii() or any(not 32 < ord(c) < 127 for c in value):
-        raise ValueError('invalid Herder token file')
-    return value
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
-
-
-def herder_open(request, **kwargs):
-    base = origin()
-    if base:
-        if not request.full_url.startswith(base + '/'):
-            raise ValueError('unexpected Herder origin')
-        request.add_unredirected_header('Authorization', 'Bearer ' + token())
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open(request, **kwargs)

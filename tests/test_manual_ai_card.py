@@ -135,26 +135,6 @@ class ManualAiCardTests(unittest.TestCase):
         self.assertEqual(["12"], request["message_id"])
         self.assertIn("Подтверждения создания сессии нет", request["text"][0])
 
-    def test_worker_interruption_updates_manual_card_and_repeat_does_not_launch_again(self):
-        calls = []
-        class Adapter:
-            def send(self, payload, key):
-                calls.append(key)
-                raise RuntimeError("fixture: launch result unavailable")
-        job = self.request_ai()
-        worker = DeliveryWorker(self.center, None, agent_jobs={"health-diagnosis": Adapter()})
-        claimed = worker.claim_due()
-        self.assertEqual([job["agent_job_delivery_id"]], [row["id"] for row in claimed])
-        worker.deliver(claimed[0])
-        repeated = self.request_ai()
-        self.assertTrue(repeated["idempotent"])
-        self.assertEqual(job["agent_job_delivery_id"], repeated["agent_job_delivery_id"])
-        self.assertEqual(1, len(calls))
-        messages = self.center.claim_due_deliveries(channel_group="message")
-        self.assertEqual(1, len(messages))
-        request = self.send(self.center.delivery_payload(messages[0]))
-        self.assertIn("Подтверждения создания сессии нет", request["text"][0])
-        self.assertEqual(["12"], request["message_id"])
 
     def test_completed_job_without_session_does_not_claim_launch_success(self):
         job = self.request_ai()

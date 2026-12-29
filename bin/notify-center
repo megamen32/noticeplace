@@ -17,8 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from notification_center.core import NotificationCenter
 from notification_center.agentcall_phone import AgentCallPhoneAdapter
-from notification_center.health_session_lifecycle import HealthSessionArchiver
-from notification_center.incident_progress import IncidentProgressReader
+from notification_center.repair_pull_store import LeaseClock
 from notification_center.http_api import DeliveryWorker, android_phone_from_environment, call_adapters_from_environment, gptadmin_agent_jobs_from_environment, matrix_call_from_environment, message_adapters_from_environment, run_http, telegram_action_codec_from_environment, telegram_from_environment, telegram_interactions_from_environment
 from notification_center.herder_action_owner import HerderActionOwner
 from notification_center import web_push
@@ -87,10 +86,10 @@ def worker_loop(worker: DeliveryWorker, channel_group: str, max_workers: int,
     admission_lock = admission_lock or threading.Lock()
     with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="notify-delivery") as executor:
         inflight = set()
-        archive = HealthSessionArchiver(worker._center) if channel_group == "agent" else None
+        archive = None
         archive_due = time.monotonic() + 60
         completion_future = None
-        progress = IncidentProgressReader(worker._center) if channel_group == 'agent' else None
+        progress = LeaseClock(worker._center) if channel_group == 'agent' else None
         progress_due = time.monotonic()
         while not shutdown_event.is_set():
             try:

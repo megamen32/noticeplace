@@ -228,10 +228,10 @@ class TaskDecisionTests(unittest.TestCase):
             "receipt": f"agent-herder://opencode/opencode-session-17/{idem}",
         }
         with mock.patch("notification_center.http_api._human_completion_runner", return_value=object()), \
-             mock.patch("notification_center.agent_job_helper.resume_bound_native_session", return_value={
+             mock.patch("notification_center.herder_human_completion.resume_bound_native_session", return_value={
                  "request_id": herder_request_id, "status": "resumed",
              }) as resume, \
-             mock.patch("notification_center.agent_job_helper.read_herder_human_request", return_value=herder_record):
+             mock.patch("notification_center.herder_human_completion.read_herder_human_request", return_value=herder_record):
             dispatch = deliver_human_completion(self.center, current_request, "exmanager-board", runner=object())
         with mock.patch("notification_center.core.time.time", return_value=2000.0):
             duplicate = self.center.resolve_task_decision_from_board("token", task_decision_ref, "board-proposal-1")

@@ -159,6 +159,9 @@ DEFAULT_CONSUMER_QUIET_HOURS = (
     {"start": "01:00", "end": "09:00", "timezone": "Europe/Moscow", "suppress": ["call"]},
 )
 HEALTH_PLAN_IDS = ("observe", "repair", "verify")
+from .repair_loop import LOOP_ROUTES  # noqa: E402
+# Herder pulls these jobs over /v1/repair-jobs; no push adapter calls it.
+_NOT_PULLED = "d.channel NOT IN ('gptadmin.agent:health-diagnosis','gptadmin.agent:health-remediation')"
 HEALTH_UPDATE_EVENT_TYPES = {
     "plans": "health.plans_attached",
     "plan_selection": "health.plan_selected",
@@ -3696,10 +3699,10 @@ class NotificationCenter:
         """
         now = time.time() if now_epoch is None else now_epoch
         channel_filters = {
-            None: "d.channel != 'web.push'",
+            None: "d.channel != 'web.push' AND " + _NOT_PULLED,
             "message": "(d.channel IN ('telegram.main', 'telegram.message', 'telegram.edit') OR d.channel LIKE 'telegram.consumer:%' OR d.channel LIKE '%.message')",
             "call": "d.channel LIKE '%.call'",
-            "agent": "d.channel LIKE 'gptadmin.agent:%'",
+            "agent": "d.channel LIKE 'gptadmin.agent:%' AND " + _NOT_PULLED,
         }
         if channel_group not in channel_filters:
             raise ValidationError("unsupported delivery channel group")
@@ -4109,7 +4112,7 @@ class NotificationCenter:
                 safe_error='Результат звонка не подтверждён'
             direct_diagnosis = (str(row['channel']) == 'gptadmin.agent:health-diagnosis'
                                 and isinstance(bounded_result, Mapping)
-                                and bounded_result.get('route_id') == 'noticeplace-direct-health-diagnosis')
+                                and bounded_result.get('route_id') in LOOP_ROUTES)
             result_json = json.dumps(dict(bounded_result), ensure_ascii=False, sort_keys=True) if isinstance(bounded_result, Mapping) else None
             if result_json is not None and not direct_diagnosis:
                 result_json = result_json[:4000]
@@ -4568,11 +4571,6 @@ class NotificationCenter:
                     or proof.get('agent_job') != HEALTH_DIAGNOSIS_AGENT_JOB
                     or not self._explicit_agent_prelaunch_negative(proof, incident_id)):
                 return False
-            # The canonical owner gate is read again now, not inferred from the
-            # past refusal. The helper repeats this gate before its actual POST.
-            from .agent_job_helper import require_herder_owner_running, _herder_loopback_profile
-            import urllib.request
-            require_herder_owner_running(_herder_loopback_profile(), urllib.request.urlopen)
         except Exception:
             return False
         return True
@@ -4785,7 +4783,7 @@ class NotificationCenter:
 
     def record_health_agent_progress(self, incident_id: str, delivery_id: str, payload: Mapping[str, Any], job: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Persist useful progress snapshots observed while a remediation runs."""
-        if job.get('route_id') == 'noticeplace-direct-health-diagnosis':
+        if job.get('route_id') in LOOP_ROUTES:
             with self._lock, self._connection:
                 self._connection.execute("UPDATE deliveries SET result_json=? WHERE id=? AND incident_id=? AND status='sending'",
                                          (json.dumps(dict(job), ensure_ascii=False, sort_keys=True), delivery_id, incident_id))
@@ -4878,7 +4876,8 @@ class NotificationCenter:
             raise ValidationError("health remediation session identity is invalid")
         if stage == "health-remediation":
             selected = self.latest_health_selection(incident_id) or {}
-            if safe_plan not in HEALTH_PLAN_IDS or str(selected.get("plan_id") or "") != safe_plan:
+            known = (*HEALTH_PLAN_IDS, *self._health_plan_candidates(incident_id))
+            if safe_plan not in known or str(selected.get("plan_id") or "") != safe_plan:
                 raise ValidationError("health remediation session plan does not match the selected plan")
         elif safe_plan and self._health_plan_candidates(incident_id):
             # With a plan card present a plan id on the diagnosis stage would
@@ -6374,7 +6373,7 @@ class NotificationCenter:
                         receipt = json.loads(job['result_json'] or '{}')
                     except (ValueError, TypeError):
                         receipt = {}
-                    if not isinstance(receipt, dict) or receipt.get('route_id') != 'noticeplace-direct-health-diagnosis':
+                    if not isinstance(receipt, dict) or receipt.get('route_id') not in LOOP_ROUTES:
                         continue
                     agent = receipt.get('agent_receipt') if isinstance(receipt.get('agent_receipt'), dict) else {}
                     incident['diagnosis_jobs'].append({'delivery_id': job['id'], 'delivery_status': job['status'],

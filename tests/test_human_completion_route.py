@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from unittest.mock import patch
 
-from notification_center.agent_job_helper import read_herder_human_request, resume_bound_native_session
+from notification_center.herder_human_completion import read_herder_human_request, resume_bound_native_session
 from notification_center.http_api import _completion_answer, _human_completion_runner, deliver_human_completion
 
 
@@ -31,7 +31,7 @@ class CompletionRouteTests(unittest.TestCase):
             wrapped(urllib.request.Request(OLD, data=body, method="POST"), timeout=2)
             self.assertEqual([(NEW, "POST", body, 2)], calls)
             with self.assertRaisesRegex(ValueError, "another action"):
-                wrapped(urllib.request.Request("http://127.0.0.1:18787/api/sessions/new-or-resume", data=body, method="POST"), timeout=2)
+                wrapped(urllib.request.Request("http://127.0.0.1:18787/api/other-action", data=body, method="POST"), timeout=2)
             with self.assertRaisesRegex(ValueError, "another action"):
                 wrapped(urllib.request.Request(OLD, method="GET"), timeout=2)
             self.assertEqual(1, len(calls))
@@ -39,7 +39,7 @@ class CompletionRouteTests(unittest.TestCase):
     def test_rejects_remote_or_broad_callback_configuration(self) -> None:
         for value in [
             "https://agent.bezrabotnyi.com/internal/human-requests/ask-user-completion",
-            "http://127.0.0.1:19187/api/sessions/new-or-resume",
+            "http://127.0.0.1:19187/api/other-action",
             NEW + "?unsafe=1",
         ]:
             with self.subTest(value=value), patch.dict(os.environ, {"NOTIFY_HUMAN_COMPLETION_URL": value}):
@@ -74,7 +74,7 @@ class CompletionRouteTests(unittest.TestCase):
             return {"status": "resumed"}
 
         with patch.dict(os.environ, {"NOTIFY_HUMAN_COMPLETION_URL": NEW}), \
-                patch("notification_center.agent_job_helper.resume_bound_native_session", side_effect=native_resume):
+                patch("notification_center.herder_human_completion.resume_bound_native_session", side_effect=native_resume):
             result = deliver_human_completion(Center(), {"request_id": "fixture"}, "fixture", runner)
         self.assertEqual("resumed", result["status"])
         self.assertEqual([(NEW, None)], called)
@@ -106,10 +106,8 @@ class CompletionRouteTests(unittest.TestCase):
                 return io.BytesIO(b'data: {"id":1,"result":{"isError":true}}\n\n')
             return Response()
 
-        with patch("notification_center.agent_job_helper._herder_http_token", return_value="fixture-herder-token"), \
-                patch("notification_center.agent_job_helper._herder_loopback_profile", return_value={
-            "url": "http://127.0.0.1:18787/api/sessions/new-or-resume",
-        }):
+        with patch("notification_center.herder_human_completion._herder_http_token", return_value="fixture-herder-token"), \
+                patch("notification_center.herder_human_completion._herder_base", return_value="http://127.0.0.1:18787"):
             self.assertEqual(record, read_herder_human_request(request_id, runner))
         self.assertEqual(1, len(calls))
         request, timeout = calls[0]
@@ -134,9 +132,8 @@ class CompletionRouteTests(unittest.TestCase):
                     calls.append(json.loads(request.data))
                     return io.BytesIO(('data: ' + json.dumps({"id": 1, "result": result}) + '\n\n').encode())
 
-                with patch("notification_center.agent_job_helper._herder_http_token", return_value=""), \
-                        patch("notification_center.agent_job_helper._herder_loopback_profile", return_value={
-                            "url": "http://127.0.0.1:18787/api/sessions/new-or-resume"}):
+                with patch("notification_center.herder_human_completion._herder_http_token", return_value=""), \
+                        patch("notification_center.herder_human_completion._herder_base", return_value="http://127.0.0.1:18787"):
                     with self.assertRaises(RuntimeError):
                         read_herder_human_request(request_id, runner)
                 self.assertEqual(1, len(calls))
@@ -157,9 +154,7 @@ class CompletionRouteTests(unittest.TestCase):
             bodies.append(json.loads(request.data))
             return Response()
 
-        with patch("notification_center.agent_job_helper._herder_http_token", return_value="fixture-herder-token"),                 patch("notification_center.agent_job_helper._herder_loopback_profile", return_value={
-                    "url": "http://127.0.0.1:18787/api/sessions/new-or-resume",
-                }):
+        with patch("notification_center.herder_human_completion._herder_http_token", return_value="fixture-herder-token"),                 patch("notification_center.herder_human_completion._herder_base", return_value="http://127.0.0.1:18787"):
             resume_bound_native_session(request_id, "opencode", "session-1", "/tmp", result_ref, runner,
                                         answer={"value": "yes\x07" + "a" * 600, "label": "Да"})
             resume_bound_native_session(request_id, "opencode", "session-1", "/tmp", result_ref, runner)
@@ -187,10 +182,8 @@ class CompletionRouteTests(unittest.TestCase):
             captured.append((request, timeout))
             return Response()
 
-        with patch("notification_center.agent_job_helper._herder_http_token", return_value="fixture-herder-token"), \
-                patch("notification_center.agent_job_helper._herder_loopback_profile", return_value={
-                    "url": "http://127.0.0.1:18787/api/sessions/new-or-resume",
-                }):
+        with patch("notification_center.herder_human_completion._herder_http_token", return_value="fixture-herder-token"), \
+                patch("notification_center.herder_human_completion._herder_base", return_value="http://127.0.0.1:18787"):
             result = resume_bound_native_session(request_id, "opencode", "session-1", "/tmp", result_ref, runner)
 
         request, timeout = captured[0]
@@ -200,7 +193,7 @@ class CompletionRouteTests(unittest.TestCase):
         self.assertEqual(10, timeout)
 
     def test_protected_herder_token_loader_reads_configured_file(self) -> None:
-        from notification_center.agent_job_helper import _herder_http_token
+        from notification_center.herder_human_completion import _herder_http_token
         import tempfile
         from pathlib import Path
 
@@ -213,16 +206,16 @@ class CompletionRouteTests(unittest.TestCase):
                 self.assertEqual("", _herder_http_token())
 
     def test_herder_bearer_is_never_added_outside_exact_loopback_routes(self) -> None:
-        from notification_center.agent_job_helper import _herder_authorized_headers
+        from notification_center.herder_human_completion import _herder_authorized_headers
 
         denied = [
             "http://127.0.0.1:18788/mcp",
-            "http://127.0.0.1:18787/api/sessions/new-or-resume",
+            "http://127.0.0.1:18787/api/other-action",
             "http://127.0.0.1:18787/mcp?extra=1",
             "https://127.0.0.1:18787/mcp",
             "http://example.com:18787/mcp",
         ]
-        with patch("notification_center.agent_job_helper._herder_http_token", side_effect=AssertionError("must not load credentials")):
+        with patch("notification_center.herder_human_completion._herder_http_token", side_effect=AssertionError("must not load credentials")):
             for url in denied:
                 with self.subTest(url=url):
                     self.assertNotIn("Authorization", _herder_authorized_headers(url, {"Accept": "application/json"}))
@@ -234,10 +227,8 @@ class CompletionRouteTests(unittest.TestCase):
             self.assertFalse(request.has_header("Authorization"))
             raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", {}, io.BytesIO(b""))
 
-        with patch("notification_center.agent_job_helper._herder_http_token", return_value=""), \
-                patch("notification_center.agent_job_helper._herder_loopback_profile", return_value={
-                    "url": "http://127.0.0.1:18787/api/sessions/new-or-resume",
-                }):
+        with patch("notification_center.herder_human_completion._herder_http_token", return_value=""), \
+                patch("notification_center.herder_human_completion._herder_base", return_value="http://127.0.0.1:18787"):
             with self.assertRaises(urllib.error.HTTPError) as denied:
                 read_herder_human_request(request_id, runner)
             self.assertEqual(401, denied.exception.code)
@@ -274,8 +265,8 @@ class CompletionRouteTests(unittest.TestCase):
                   "idempotencyKey": key, "receipt": transport_receipt}
         center = Center()
         with patch.dict(os.environ, {"NOTIFY_HUMAN_COMPLETION_URL": NEW}), \
-                patch("notification_center.agent_job_helper.resume_bound_native_session", return_value={"status": "resumed"}), \
-                patch("notification_center.agent_job_helper.read_herder_human_request", return_value=record) as readback:
+                patch("notification_center.herder_human_completion.resume_bound_native_session", return_value={"status": "resumed"}), \
+                patch("notification_center.herder_human_completion.read_herder_human_request", return_value=record) as readback:
             result = deliver_human_completion(center, {"request_id": request_id}, "qa")
 
         input_id = "herder-resume-" + hashlib.sha256(key.encode()).hexdigest()[:32]
@@ -321,8 +312,8 @@ class CompletionRouteTests(unittest.TestCase):
                 center = Center()
                 record = {**valid_record, **changed}
                 with patch.dict(os.environ, {"NOTIFY_HUMAN_COMPLETION_URL": NEW}), \
-                        patch("notification_center.agent_job_helper.resume_bound_native_session", return_value={"status": "resumed"}) as resume, \
-                        patch("notification_center.agent_job_helper.read_herder_human_request", return_value=record):
+                        patch("notification_center.herder_human_completion.resume_bound_native_session", return_value={"status": "resumed"}) as resume, \
+                        patch("notification_center.herder_human_completion.read_herder_human_request", return_value=record):
                     result = deliver_human_completion(center, {"request_id": request_id}, "qa")
                     repeated = deliver_human_completion(center, {"request_id": request_id}, "qa")
 

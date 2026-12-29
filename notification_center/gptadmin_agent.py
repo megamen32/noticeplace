@@ -5,14 +5,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
 import socket
 import time
 from datetime import datetime
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .health_workflow import HEALTH_EXECUTION_PROFILE, bounded_health_execution, sanitize_bounded_text
@@ -87,7 +85,6 @@ def _agent_job_event(job_id: str, payload: Mapping[str, Any], delivery_key: str 
     if isinstance(target, Mapping) and 'source_check_continuation' in target:
         if not delivery_key:
             raise RuntimeError('source-check continuation requires its server delivery key')
-        from .agent_job_helper import _source_check_continuation
         event['source_check_continuation'] = _source_check_continuation(
             target['source_check_continuation'], str(incident.get('id') or ''))
     health_context = payload.get("health_context")
@@ -146,251 +143,28 @@ def _agent_job_event(job_id: str, payload: Mapping[str, Any], delivery_key: str 
     return event
 
 
-def direct_diagnosis_identity(payload: Mapping[str, Any], delivery_key: str) -> dict[str, str]:
-    """Stable operation identity before crossing the Herder boundary."""
-    from .agent_job_helper import _operation_id
-    event = _agent_job_event('health-diagnosis', payload, delivery_key)
-    incident = event['incident']
-    if not incident.get('id') or not incident.get('project'):
-        raise RuntimeError('diagnosis requires an incident and project')
-    return {'project': incident['project'], 'operation_id': _operation_id(event, 'health-diagnosis')}
+def _source_check_continuation(value: Any, incident_id: str) -> dict[str, Any]:
+    """Bound server-delivery authority; never read this marker from telemetry."""
+    if not isinstance(value, Mapping):
+        raise RuntimeError('invalid source-check continuation authority')
+    bounded: dict[str, Any] = {}
+    for field in ('incident_id', 'session_id', 'harness', 'attempt_id', 'request_id'):
+        item = value.get(field)
+        if (not isinstance(item, str) or not item.strip() or len(item) > 128
+                or any(character in item for character in '\r\n\0')):
+            raise RuntimeError('invalid source-check continuation authority')
+        bounded[field] = item
+    generation = value.get('generation')
+    if (bounded['incident_id'] != incident_id or isinstance(generation, bool)
+            or not isinstance(generation, int) or generation < 1):
+        raise RuntimeError('invalid source-check continuation binding')
+    bounded['generation'] = generation
+    refs = value.get('evidence_refs', [])
+    if not isinstance(refs, list):
+        raise RuntimeError('invalid source-check continuation evidence')
+    bounded['evidence_refs'] = [str(ref)[:512] for ref in refs[:16] if isinstance(ref, str) and ref.strip()]
+    return bounded
 
-
-def direct_diagnosis_readback(identity: Mapping[str, Any], previous: Mapping[str, Any], response: Any) -> dict[str, Any]:
-    """Accept only an exact, authoritative operation and session readback."""
-    pending = {'outcome': 'reconciliation_pending', 'status': 'unknown'}
-    if not isinstance(response, dict) or response.get('schema_version') != 1:
-        return pending
-    if (response.get('canonical_project_key') != identity['project']
-            or response.get('operation_id') != identity['operation_id']):
-        return pending
-    evidence = response.get('evidence')
-    if (response.get('source') == 'durable-attempt-log' and response.get('admission_state') == 'not_started'
-            and response.get('execution_state') == 'unknown' and isinstance(evidence, list) and len(evidence) == 1
-            and isinstance(evidence[0], dict) and evidence[0].get('harness') == 'opencode'
-            and evidence[0].get('outcome') == 'pre_admission_rejected'
-            and evidence[0].get('inputId') == 'herder-launch:opencode:' + identity['operation_id']
-            and evidence[0].get('delivery') == 'not_attempted' and evidence[0].get('created') is False
-            and all(isinstance(evidence[0].get(key), str) and evidence[0][key].strip() for key in ('at', 'atCompleted'))
-            and not any(key in response for key in ('session', 'core_session_ref', 'result', 'error'))
-            and not any(key in evidence[0] for key in ('sessionId', 'session_id', 'core_session_ref', 'result', 'error'))
-            and not any(previous.get(key) for key in ('session_id', 'core_session_ref', 'session'))):
-        return {'outcome': 'failed', 'status': 'admission_failed',
-                'admission_failure': {'reason': 'pre_admission_rejected'}}
-    if response.get('admission_state') != 'admitted':
-        return pending
-    session = response.get('session')
-    if not isinstance(session, dict) or not isinstance(session.get('id'), str) or not session['id'] or session.get('harness') != 'opencode':
-        return pending
-    if previous.get('session_id') and previous['session_id'] != session['id']:
-        return pending
-    if previous.get('harness') and previous['harness'] != session['harness']:
-        return pending
-    receipt = {**previous, **identity, 'session_id': session['id'], 'harness': session['harness']}
-    state = response.get('execution_state')
-    if state == 'running':
-        return {**pending, 'status': 'running', 'agent_receipt': receipt}
-    field = {'succeeded': 'result', 'failed': 'error'}.get(state)
-    if field and isinstance(response.get(field), dict) and response[field]:
-        return {'outcome': 'sent' if state == 'succeeded' else 'failed', 'status': state,
-                'agent_receipt': receipt, field: response[field]}
-    return {**pending, 'agent_receipt': receipt}
-
-
-def direct_diagnosis_local_error(error: Exception) -> dict[str, str]:
-    """Use fixed labels only; exception messages can contain credentials."""
-    names = set()
-    trace = error.__traceback__
-    while trace is not None:
-        names.add(trace.tb_frame.f_code.co_name)
-        trace = trace.tb_next
-    components = (('_load_health_callback', 'callback'), ('_validate_profile', 'profile'),
-                  ('protected_launch_token', 'launch_credential'), ('source_launch_fields', 'source_context'))
-    component = next((label for name, label in components if name in names), 'local')
-    error_type = type(error).__name__ if type(error) in (RuntimeError, ValueError, TypeError, OSError, PermissionError, FileNotFoundError, TimeoutError) else 'OtherError'
-    return {'stage': 'pre_request', 'error': 'local_failure', 'component': component, 'error_type': error_type}
-
-
-def direct_diagnosis_transport_error(error: Exception) -> bool:
-    while error is not None:
-        if isinstance(error, (OSError, urllib.error.URLError, TimeoutError)):
-            return True
-        error = error.__cause__
-    return False
-
-
-class DirectHealthDiagnosisAdapter:
-    job_id = 'health-diagnosis'
-
-    def send_with_progress(self, payload: dict[str, Any], idempotency_key: str,
-                           progress_callback: Callable[[Mapping[str, Any]], None] | None = None) -> dict[str, Any]:
-        from .agent_job_helper import default_profile_path, run_profile
-        from .repair_loop import origin, token, herder_open
-        event = _agent_job_event(self.job_id, payload, idempotency_key)
-        identity = direct_diagnosis_identity(payload, idempotency_key)
-        result = {'job_id': 'direct-agent-herder', 'route_id': 'noticeplace-direct-health-diagnosis',
-                  'status': 'unknown', 'agent_receipt': identity}
-        if progress_callback is not None:
-            progress_callback(result)
-        def admitted(session: Mapping[str, Any]) -> None:
-            result.update(status='running', agent_receipt={**identity, **session})
-            if progress_callback is not None:
-                progress_callback(result)
-
-        request_state: dict[str, Any] = {}
-
-        def runner(request: urllib.request.Request, **options: Any) -> Any:
-            path = urllib.parse.urlsplit(request.full_url).path
-            admission = request.get_method() == 'POST' and (path == '/api/automation/project-launch' or path.endswith('/resume'))
-            if admission:
-                request_state['started'] = True
-            try:
-                response = herder_open(request, **options)
-            except urllib.error.HTTPError as error:
-                if admission:
-                    request_state['http_status'] = error.code
-                raise
-            if admission:
-                request_state['response_received'] = True
-            return response
-
-        try:
-            config_path = default_profile_path()
-            if not origin():
-                raise ValueError('Herder is not configured')
-            profile = {'url': origin() + '/api/sessions/new-or-resume',
-                       'name': 'health_diagnosis_direct', 'harness': HEALTH_EXECUTION_PROFILE['runtime'],
-                       'cwd': os.environ.get('NOTIFY_HEALTH_DIAGNOSIS_CWD', '/'),
-                       'mode': 'queue', 'instruction': 'Investigate the incident.', 'model': '',
-                       'health_launch_token': token()}
-            receipt = run_profile(self.job_id, event, config_path, runner=runner, profile_override=profile,
-                                  session_callback=admitted, admission_only=True)
-        except Exception as error:
-            result['status'] = 'unknown'
-            if isinstance(request_state.get('http_status'), int) and 100 <= request_state['http_status'] <= 599:
-                result['diagnostic'] = {'stage': 'request', 'error': 'http_rejection', 'http_status': request_state['http_status']}
-            elif request_state.get('started') and (not request_state.get('response_received') or direct_diagnosis_transport_error(error)):
-                result['diagnostic'] = {'stage': 'request', 'error': 'transport_uncertain'}
-            elif request_state.get('response_received'):
-                result['diagnostic'] = {'stage': 'response', 'error': 'response_or_processing_failed'}
-            else:
-                result['diagnostic'] = direct_diagnosis_local_error(error)
-            return result
-        if receipt.get('admission') == 'not_attempted':
-            reason = receipt.get('reason')
-            error = {'herder_owner_state_unknown': 'owner_state_unavailable',
-                     'herder_owner_stop': 'owner_stopped'}.get(reason, 'admission_not_attempted')
-            result['diagnostic'] = {'stage': 'pre_request', 'error': error}
-        return {**result, 'status': 'running' if receipt.get('status') == 'running' else 'unknown',
-                'agent_receipt': {**identity, **receipt}}
-
-    def send(self, payload: dict[str, Any], idempotency_key: str) -> dict[str, Any]:
-        return self.send_with_progress(payload, idempotency_key)
-
-    def reconcile(self, payload: dict[str, Any], idempotency_key: str, previous: Mapping[str, Any]) -> dict[str, Any]:
-        identity = direct_diagnosis_identity(payload, idempotency_key)
-        receipt = previous.get('agent_receipt')
-        if not isinstance(receipt, Mapping) or any(receipt.get(k) != v for k, v in identity.items()):
-            return {'outcome': 'reconciliation_pending', 'status': 'unknown'}
-        canonical = identity['project']
-        if (not canonical.startswith('/') or canonical.startswith('//') or os.path.normpath(canonical) != canonical
-                or (receipt.get('canonical_project_key') and receipt['canonical_project_key'] != canonical)):
-            return {'outcome': 'reconciliation_pending', 'status': 'unknown'}
-        from .repair_loop import origin, herder_open
-        base = origin()
-        if not base:
-            return {'outcome': 'reconciliation_pending', 'status': 'unknown'}
-        headers = {'Accept': 'application/json'}
-        try:
-            query = urllib.parse.urlencode({'project': canonical, 'operation_id': identity['operation_id']})
-            request = urllib.request.Request(f'{base}/api/automation/project-launch?{query}', headers=headers)
-            with herder_open(request, timeout=10) as response:
-                body = response.read(_RESPONSE_LIMIT + 1)
-            if len(body) > _RESPONSE_LIMIT:
-                raise ValueError('oversized response')
-            data = json.loads(body)
-        except (OSError, ValueError):
-            return {'outcome': 'reconciliation_pending', 'status': 'unknown'}
-        result = direct_diagnosis_readback({**identity, 'project': canonical}, receipt, data)
-        if 'agent_receipt' in result:
-            result['agent_receipt']['project'] = identity['project']
-            result['agent_receipt']['canonical_project_key'] = canonical
-        return result
-
-
-class DirectHealthRemediationAdapter:
-    """Run the existing helper locally, bypassing GPTAdmin Hub for remediation."""
-
-    job_id = "health-remediation"
-
-    def __init__(self, config_path: Path | None = None, runner: Any = urllib.request.urlopen) -> None:
-        self._config_path = config_path
-        self._runner = runner
-
-    def send(self, payload: dict[str, Any], idempotency_key: str) -> dict[str, Any]:
-        return self.send_with_progress(payload, idempotency_key)
-
-    def send_with_progress(
-        self,
-        payload: dict[str, Any],
-        idempotency_key: str,
-        progress_callback: Callable[[Mapping[str, Any]], None] | None = None,
-    ) -> dict[str, Any]:
-        if not idempotency_key.strip() or len(idempotency_key) > 512:
-            raise RuntimeError("direct health remediation requires a bounded idempotency key")
-        from .agent_job_helper import (default_profile_path, post_health_session_started, protected_launch_token,
-                                       run_profile)
-        started_at = time.monotonic()
-        config_path = self._config_path or default_profile_path()
-        direct_profile = {
-            "url": os.environ.get("NOTIFY_HEALTH_REMEDIATION_URL", "http://127.0.0.1:18787/api/sessions/new-or-resume"),
-            "harness": HEALTH_EXECUTION_PROFILE["runtime"],
-            "name": "health_remediation_direct_v2",
-            "cwd": os.environ.get("NOTIFY_HEALTH_REMEDIATION_CWD", "/home/roomhacker/ServersAdministartion"),
-            # Return the durable session id immediately. NoticePlace owns the
-            # longer remediation polling window below.
-            "mode": "queue",
-            "instruction": "Выполни только выбранный план устранения инцидента и сообщай полезный прогресс. Пользовательские объяснения пиши по-русски. Последним сообщением верни только JSON: {\"status\":\"completed\",\"plan_id\":\"<selected>\",\"step\":\"<done>\",\"observed_state\":\"healthy|degraded|unknown\",\"verification_id\":\"<id>\",\"source_id\":\"<id>\",\"source_fingerprint\":\"<fingerprint>\",\"verifier_id\":\"<distinct id>\",\"evidence_refs\":[\"<ref>\"],\"trace_refs\":[\"<ref>\"]}. Для плана observe допустим observed_state=unknown с непустым evidence_refs без выдуманных verification_id, source_fingerprint и verifier_id; такой результат не закрывает инцидент.",
-            "model": "",
-            "reasoning": HEALTH_EXECUTION_PROFILE["reasoning"],
-            "topic": "health",
-            "poll_seconds": os.environ.get("NOTIFY_HEALTH_REMEDIATION_POLL_SECONDS", "1"),
-            "remediation_timeout_seconds": os.environ.get("NOTIFY_HEALTH_REMEDIATION_TIMEOUT_SECONDS", "1200"),
-            # The direct route reuses the same protected field as the Hub
-            # route. The value stays inside the launch request and never
-            # reaches a receipt, a log line or an error message.
-            "health_launch_token": protected_launch_token(self.job_id, config_path),
-        }
-        receipt = run_profile(
-            self.job_id,
-            _agent_job_event(self.job_id, payload, idempotency_key),
-            config_path,
-            runner=self._runner,
-            profile_override=direct_profile,
-            session_callback=(
-                (lambda session: progress_callback({"agent_session": dict(session)}))
-                if progress_callback is not None
-                else (lambda session: post_health_session_started(_agent_job_event(self.job_id, payload, idempotency_key), session))
-            ),
-        )
-        if receipt.get("status") == "source_blocked":
-            return {"job_id": "direct-agent-herder", "route_id": "noticeplace-direct-health-remediation",
-                    "status": "completed", "agent_receipt": receipt}
-        if progress_callback is not None:
-            progress_callback({"status": "completed", "agent_receipt": receipt})
-        return {
-            "job_id": "direct-agent-herder",
-            "route_id": "noticeplace-direct-health-remediation",
-            "status": "completed",
-            "agent_receipt": receipt,
-            "elapsed_ms": max(0, int((time.monotonic() - started_at) * 1000)),
-            "supervision": {
-                "state": "terminal",
-                "useful_progress": receipt.get("useful_progress") is True,
-                "progress_fingerprint": _safe_health_ref(receipt.get("progress_fingerprint"), 128),
-                "evidence_refs": receipt.get("evidence_refs", [])[:16],
-            },
-        }
 
 
 def _safe_health_ref(value: Any, limit: int = 128) -> str:

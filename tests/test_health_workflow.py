@@ -15,6 +15,7 @@ from notification_center.telegram_interactions import TelegramActionCodec, Teleg
 
 from notification_center import health_workflow
 from notification_center.health_workflow import HealthWorkflow, TelegramHealthPlanCodec
+from repair_pull_helpers import pull
 
 
 class HealthWorkflowTests(unittest.TestCase):
@@ -699,10 +700,12 @@ class HealthWorkflowTests(unittest.TestCase):
         self.assertTrue(selected["remediation_delivery_id"])
         self.assertTrue(selected["remediation_event_id"])
 
-        due = self.center.claim_due_deliveries(now_epoch=10**12)
-        remediation = [item for item in due if item["channel"] == "gptadmin.agent:health-remediation"]
+        jobs = pull(self.center)
+        remediation = [job for job in jobs if job["kind"] == "repair"]
         self.assertEqual(1, len(remediation))
-        payload = self.center.delivery_payload(remediation[0])
+        self.assertEqual("repair", remediation[0]["plan"]["id"])
+        row = self.center._connection.execute("SELECT * FROM deliveries WHERE id=?", (remediation[0]["job_id"],)).fetchone()
+        payload = self.center.delivery_payload(dict(row))
         self.assertEqual("repair", payload["health_selection"]["plan_id"])
         self.assertEqual(expected_execution, payload["health_selection"]["execution"])
 

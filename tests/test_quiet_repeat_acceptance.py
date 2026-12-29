@@ -180,11 +180,13 @@ def facts(center, incident, adapter, trap):
 
 
 def test_1000_concurrent_intakes_one_attempt_across_api_restart(sandbox):
+    from notification_center.repair_pull_store import authenticate, claim, issue_worker_token
     api = sandbox.api()
     responses = api.batch(0, 500)
     center = sandbox.center()
-    first_claim = center.claim_due_deliveries(channel_group='agent')[0]
-    assert first_claim['attempt'] == 1
+    projects = [row[0] for row in center._connection.execute('SELECT DISTINCT project FROM incidents')]
+    scope = authenticate(center, issue_worker_token(center, 'acceptance-worker', projects))
+    first_claim = claim(center, scope, {'request_key': 'first'})
     center._connection.close()
     old_pid = api.pid
     api.close()
@@ -192,57 +194,24 @@ def test_1000_concurrent_intakes_one_attempt_across_api_restart(sandbox):
     assert api.pid != old_pid
     center = sandbox.center()
     adapter, trap = LocalExecutor(), HumanTrap()
-    dispatcher = worker(center, adapter, trap)
     rival_center = sandbox.center()
-    # Competing workers and fresh API intake overlap the preserved claim.
+    # A rival claim and fresh API intake overlap the preserved claim.
     with ThreadPoolExecutor(max_workers=3) as pool:
         intake = pool.submit(api.batch, 500, 1000)
-        rival = pool.submit(rival_center.claim_due_deliveries, channel_group='agent')
-        delivery = pool.submit(dispatcher.deliver, first_claim)
+        rival = pool.submit(claim, rival_center, scope, {'request_key': 'rival'})
+        again = pool.submit(claim, center, scope, {'request_key': 'first'})
         responses.extend(intake.result())
-        assert rival.result() == []
-        delivery.result()
+        assert rival.result() is None
+        assert again.result()['job_id'] == first_claim['job_id']
     assert len({response['incident_id'] for response in responses}) == 1
     incident = responses[0]['incident_id']
     assert center.get_incident(incident)['occurrences'] == 1000
     assert center._connection.execute('SELECT COUNT(*) FROM events').fetchone()[0] == 1000
-    assert len(adapter.intended) == 1
-    dispatcher.deliver(first_claim)  # stale worker cannot cross reservation twice
-    assert center.claim_due_deliveries(now_epoch=time.time()+86400) == []
     proof = facts(center, incident, adapter, trap)
-    assert proof['intended_executor_calls'] == 1
-    assert proof['deliveries'][0]['status'] == 'sent'
+    assert proof['deliveries'][0]['status'] == 'sending'
     assert proof['deliveries'][0]['attempt'] == 1
     proof.update(http_requests=1000, concurrent_clients=8, unique_idempotency_keys=1000,
                  api_process_restarted=True, durable_claim_preserved=True)
     print('QUIET_REPEAT_PROOF=' + json.dumps(proof, sort_keys=True))
 
 
-@pytest.mark.parametrize('mode,status,expected_calls', [
-    ('unknown', 'reconciliation_pending', 1), ('crash', 'sending', 1), ('stop', 'cancelled', 0)])
-def test_stop_unknown_and_sending_crash_not_replayed(sandbox, mode, status, expected_calls):
-    api = sandbox.api()
-    created = api.post(0)
-    center = sandbox.center()
-    claim = center.claim_due_deliveries(channel_group='agent')[0]
-    adapter, trap = LocalExecutor(mode), HumanTrap()
-    dispatcher = worker(center, adapter, trap)
-    if mode == 'crash':
-        with pytest.raises(SimulatedCrash):
-            dispatcher.deliver(claim)
-    else:
-        dispatcher.deliver(claim)
-    before = facts(center, created['incident_id'], adapter, trap)
-    assert before['deliveries'][0]['status'] == status
-    center._connection.close()
-    api.close()
-    api = sandbox.api()
-    assert {r['incident_id'] for r in api.batch(1, 41)} == {created['incident_id']}
-    center = sandbox.center()
-    assert center.claim_due_deliveries(now_epoch=time.time()+86400) == []
-    worker(center, adapter, trap).deliver(claim)
-    after = facts(center, created['incident_id'], adapter, trap)
-    assert after == before
-    assert len(adapter.intended) == expected_calls
-    assert adapter.gate_checks == 1
-    print('QUIET_FENCE_PROOF=' + json.dumps(dict(mode=mode, **after), sort_keys=True))

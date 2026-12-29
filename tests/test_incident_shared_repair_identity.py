@@ -81,24 +81,6 @@ class SharedRepairIdentityTests(unittest.TestCase):
         incident = self.center.create_event('source', 'node-a', self._event('roomhacker-server-100'))
         self.assertEqual('', self._lifecycle(incident['incident_id'])['group']['service'])
 
-    def test_the_executor_facts_carry_the_shared_target(self):
-        from notification_center.agent_job_helper import _repair_first_message
-        incident = {
-            'id': 'inc_fixture', 'project': 'omniroute-guard', 'severity': 'emergency',
-            'title': 'OmniRoute', 'body': 'body', 'dedup_key': 'omniroute-unavailable',
-            'consumer_id': 'omniroute-guard+host:roomhacker-server-100',
-            'lifecycle': {'group': {'consumer_id': 'omniroute-guard+host:roomhacker-server-100',
-                                    'problem_type': 'omniroute-unavailable',
-                                    'service': 'omniroute',
-                                    'source_id': 'host:roomhacker-server-100',
-                                    'host_id': 'roomhacker-server-100'}},
-        }
-        message = _repair_first_message({'instruction': 'repair'}, {'health': {
-            'source_id': 'host:roomhacker-server-100', 'host_id': 'roomhacker-server-100'}}, incident)
-        facts = json.loads(message.strip().splitlines()[-1])
-        self.assertEqual('omniroute', facts['service'])
-        self.assertEqual('host:roomhacker-server-100', facts['source_id'],
-                         'the per-source evidence stays exact')
 
     def test_one_green_does_not_close_the_episode(self):
         incident = self.center.create_event('source', 'node-a', self._event('roomhacker-server-100', 'omniroute'))['incident_id']

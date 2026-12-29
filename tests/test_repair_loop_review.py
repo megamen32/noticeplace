@@ -1,14 +1,10 @@
-"""Review repairs for the repair loop: origin-only setup, deadlines, silent end, plain-http origins."""
+"""Review repairs for the repair loop: deadlines, silent end, plain-http Herder origins."""
 import json
-import os
 import time
-from unittest import mock
 
 import pytest
 
-from notification_center.gptadmin_agent import DirectHealthDiagnosisAdapter, DirectHealthRemediationAdapter
-from notification_center.http_api import gptadmin_agent_jobs_from_environment
-from notification_center import repair_loop
+from notification_center import herder_human_completion as repair_loop
 from notification_center.repair_loop import can_resume, expire
 
 DIAGNOSIS = 'gptadmin.agent:health-diagnosis'
@@ -37,17 +33,16 @@ def insert(center, incident_id, key, channel, status, created, claimed=None):
         (key, incident_id, channel, key, created, status, claimed, created, created))
 
 
+def pulled(center):
+    """Job ids the pulled repair worker gets now, one claim per key."""
+    from notification_center.repair_pull_store import authenticate, claim, issue_worker_token
+    worker = authenticate(center, issue_worker_token(center, 'review-worker', ['test']))
+    jobs = [claim(center, worker, {'request_key': f'k{n}'}) for n in range(3)]
+    return [job['job_id'] for job in jobs if job]
+
+
 def count(center, sql, *args):
     return center._connection.execute(sql, args).fetchone()[0]
-
-
-def test_origin_only_setup_registers_direct_adapters():
-    with mock.patch.dict(os.environ, {'NOTIFY_HERDER_ORIGIN': 'http://herder'}, clear=True):
-        jobs = gptadmin_agent_jobs_from_environment()
-    assert isinstance(jobs['health-diagnosis'], DirectHealthDiagnosisAdapter)
-    assert isinstance(jobs['health-remediation'], DirectHealthRemediationAdapter)
-    with mock.patch.dict(os.environ, {}, clear=True):
-        assert gptadmin_agent_jobs_from_environment() == {}
 
 
 def test_overdue_remediation_is_cancelled_not_claimed(case, monkeypatch):
@@ -58,7 +53,7 @@ def test_overdue_remediation_is_cancelled_not_claimed(case, monkeypatch):
     with center._connection:
         for name, incident_id in zip('ab', incidents):
             insert(center, incident_id, 'rem:' + name, REMEDIATION, 'queued', old)
-    assert center.claim_due_deliveries(channel_group='agent') == []
+    assert pulled(center) == []
     assert count(center, "SELECT count(*) FROM deliveries WHERE id LIKE 'rem:%' AND status='cancelled'") == 2
 
 
@@ -68,7 +63,7 @@ def test_plan_chosen_long_after_the_diagnosis_still_starts(case):
     with center._connection:
         insert(center, case.inc, 'diag', DIAGNOSIS, 'sent', now - 6 * HOUR)
         insert(center, case.inc, 'rem', REMEDIATION, 'queued', now - 5)
-    assert [d['id'] for d in center.claim_due_deliveries(channel_group='agent')] == ['rem']
+    assert pulled(center) == ['rem']
 
 
 def test_late_repair_has_its_own_two_hours(case):
@@ -97,7 +92,7 @@ def test_just_admitted_old_job_holds_a_slot(case, monkeypatch):
         # Created long ago, admitted a moment ago: it runs now and holds the only slot.
         insert(center, running, 'rem:running', REMEDIATION, 'claimed', now - 3 * HOUR, now - 5)
         center._schedule_delivery(fresh, DIAGNOSIS, 'incident', now)
-    assert center.claim_due_deliveries(channel_group='agent', lease_seconds=86400) == []
+    assert pulled(center) == []
 
 
 @pytest.mark.parametrize('age, notices', [(48 * HOUR, 0), (3 * HOUR, 1)])
