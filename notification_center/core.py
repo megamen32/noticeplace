@@ -6274,7 +6274,9 @@ class NotificationCenter:
         # The separate mesh read connection serializes itself; a shared SQLite
         # connection still needs the center lock. The two statements may then
         # observe different instants, which a bounded context view tolerates.
+        from .open_incidents import broken_window_seconds, project_open_incidents
         with (self._lock if self._read_connection is self._connection else nullcontext()):
+            window = broken_window_seconds(self._read_connection)
             total = self._read_connection.execute(
                 "SELECT count(*) FROM incidents WHERE " + where, params).fetchone()[0]
             rows = self._read_connection.execute(
@@ -6292,9 +6294,6 @@ class NotificationCenter:
                 "updated_at": float(row["updated_at"] or 0),
                 "resolved_at": float(row["resolved_at"]) if row["resolved_at"] else None,
             })
-        from .open_incidents import broken_window_seconds, project_open_incidents
-        with self._lock:
-            window = broken_window_seconds(self._read_connection)
         triage = project_open_incidents([dict(item, occurrences=row['occurrences']) for item, row in zip(items, rows)],
                                         now=time.time(), broken_window=window)
         triage["folded_count"] += max(0, int(total) - len(items))
