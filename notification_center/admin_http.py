@@ -630,12 +630,23 @@ def _health_dashboard(health: dict[str, Any], csrf: str) -> str:
 def _dashboard(snapshot: dict[str, Any], csrf: str) -> str:
     overview = snapshot.get("open_incident_overview", {})
     broken_rows = "".join(
-        f'<li><strong>{html.escape(str(item.get("title") or "Без названия"))}</strong> · {html.escape(str(item.get("project") or ""))} · {html.escape(str(item.get("severity") or ""))}</li>'
+        f'<li><strong>{html.escape(str(item.get("title") or "Без названия"))}</strong> · {html.escape(str(item.get("project") or ""))} · {"экстренно" if item.get("severity") == "emergency" else "критично"}</li>'
         for item in overview.get("broken", [])[:100]) or '<li>Сейчас критичных проблем нет.</li>'
     repeat_rows = "".join(
         f'<li><strong>{html.escape(str(item["title"]))}</strong> · {int(item["count"])} раз · впервые {html.escape(_history_time_display(item["first_at"]))} · последний раз {html.escape(_history_time_display(item["last_at"]))}</li>'
         for item in overview.get("repeated", [])[:100]) or '<li>Повторяющихся причин пока нет.</li>'
     folded_count = int(overview.get("folded_count", 0))
+    folded_rows = ''.join(f'<li>{html.escape(str(r.get("title") or "Без названия"))}</li>'
+                          for r in overview.get('folded', []))
+    weekly = ''
+    if week := snapshot.get('owner_week'):
+        repairs = week['repair_minutes']
+        duration = f'В среднем на устранение уходило {sum(repairs)/len(repairs):.1f} мин.' if repairs else ''
+        causes = ', '.join(f'{r["title"]} ({r["count"]})' for r in week['repeated']) or 'нет'
+        outstanding = ', '.join(str(t) for t in week['unrepaired'][:10]) or 'нет'
+        weekly = (f'<h2>За последние семь дней</h2><p>Частые причины: {html.escape(causes)}.</p>'
+                  f'<p>Устранено: {len(repairs)}. {duration}</p>'
+                  f'<p>Без подтверждения исправления ({len(week["unrepaired"])}): {html.escape(outstanding)}</p>')
     health_dashboard = _health_dashboard(snapshot.get("health", {}), csrf)
     options = "".join(f'<option value="{severity}">{severity}</option>' for severity in SEVERITIES)
     project_rows = "".join(
@@ -747,7 +758,7 @@ document.getElementById('add-adapter-step').onclick = addStep;
 </script>"""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NoticePlace Admin</title><style>{_ADMIN_CSS}</style></head><body><header class="topbar"><span class="brand">NoticePlace <small>admin console</small></span><span class="shield">Protected operator route</span></header><main>
 <div class="page-head"><h1>NoticePlace</h1><p>Producer scopes, delivery chains, and Telegram topics. Delivery credentials remain server-only.</p></div>
-<section class="card" id="incident-overview"><h2>Сейчас сломано</h2><ul>{broken_rows}</ul><h2>Повторяется</h2><ul>{repeat_rows}</ul><details><summary>Остальное — {folded_count}</summary></details></section>
+<section class="card" id="incident-overview" style="overflow-wrap:anywhere"><h2>Сейчас сломано</h2><ul>{broken_rows}</ul><h2>Повторяется</h2><ul>{repeat_rows}</ul><details><summary>Остальное — {folded_count}</summary><ul>{folded_rows}</ul></details>{weekly}</section>
 {health_dashboard}
 <section class="card" id="telegram-cleanup"><div class="card-head"><h2>Удаление закрытых Telegram-карточек</h2><p class="hint">По умолчанию выключено для каждого проекта. После подтверждённого восстановления карточка удаляется из Telegram; история и результаты остаются в Notice Place. Общая карточка сохраняется, пока есть открытая проблема или вопрос. Включение также уберёт до 100 недавних закрытых карточек проекта. Сообщения старше 48 часов и неподтверждённые удаления сохраняются.</p></div>{cleanup_forms}</section>
 <section class="card" id="add-producer"><div class="card-head"><h2>Add producer</h2></div><form class="card-form" method="post" action="/admin/projects"><input type="hidden" name="csrf" value="{html.escape(csrf)}"><input required name="project" pattern="[A-Za-z0-9._-]+" placeholder="my-service"><select name="max_severity">{options}</select><button>Create one-time token</button></form></section>

@@ -1,5 +1,27 @@
 import sqlite3
 
+
+def test_owner_week_ignores_old_repairs_and_separates_silence(monkeypatch):
+    from notification_center.open_incidents import owner_week
+    monkeypatch.delenv('NOTICEPLACE_WEEKLY_SUMMARY', raising=False)
+    row = dict(kind='incident', title='База 1', state='resolved', created_at=900000,
+               updated_at=900120, resolved_at=900120)
+    rows = [row, dict(row, title='База 2', state='closed_silent'),
+            dict(row, title='Сеть', state='open', resolved_at=None),
+            dict(row, created_at=1, updated_at=2, resolved_at=2)]
+    assert owner_week(rows, now=1000000) is None
+    monkeypatch.setenv('NOTICEPLACE_WEEKLY_SUMMARY', '1')
+    week = owner_week(rows, now=1000000)
+    assert week['repeated'][0]['count'] == 2
+    assert week['repair_minutes'] == [2]
+    assert week['unrepaired'] == ['База 2', 'Сеть']
+
+
+def test_unique_critical_is_not_folded():
+    view = project_open_incidents([dict(state='open', severity='critical', title='Сеть')])
+    assert view['folded_count'] == 0
+    assert project_open_incidents([dict(state='open', title='Сеть', occurrences=4)])['repeated'][0]['count'] == 4
+
 from notification_center.open_incidents import incident_end, project_open_incidents
 from notification_center.retention import close_silent_incidents
 

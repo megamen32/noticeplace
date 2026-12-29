@@ -1,6 +1,7 @@
 """Small, side-effect-free rules for ending and presenting open incidents."""
 from __future__ import annotations
 
+import os
 import re
 from collections import defaultdict
 from typing import Any, Mapping, Sequence
@@ -51,13 +52,46 @@ def project_open_incidents(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         else:
             others.append(row)
     repeated = []
-    folded = 0
     for key, items in groups.items():
-        if len(items) > 1:
-            repeated.append({"title": str(items[-1].get("title") or key)[:600], "count": len(items),
+        count = sum(int(item.get('occurrences') or 1) for item in items)
+        if count > 1:
+            repeated.append({"title": str(items[0].get("title") or key)[:600], "count": count,
                              "first_at": min(float(item.get("created_at") or 0) for item in items),
                              "last_at": max(float(item.get("updated_at") or 0) for item in items)})
         else:
-            folded += 1
+            others.append(items[0])
+    others = [item for item in others if item.get('severity') not in ('critical', 'emergency')]
     return {"broken": broken, "repeated": sorted(repeated, key=lambda item: (-item["count"], -item["last_at"])),
-            "folded_count": folded + len(others)}
+            "folded_count": len(others), "folded": others[:100]}
+
+
+def console_overview(center, *, now):
+    weekly = os.getenv('NOTICEPLACE_WEEKLY_SUMMARY') == '1'
+    since = now - 7 * DAY
+    with center._lock:
+        rows = [dict(row) for row in center._read_connection.execute(
+            "SELECT project,kind,title,severity,state,created_at,updated_at,resolved_at,occurrences,id FROM incidents "
+            "WHERE state IN ('open','acknowledged','snoozed') OR (? AND updated_at >= ?) ORDER BY updated_at DESC",
+            (int(weekly), since)).fetchall()]
+        counts = {r[0]: r[1] for r in center._read_connection.execute(
+            'SELECT incident_id,count(*) FROM events WHERE created_at BETWEEN ? AND ? GROUP BY incident_id',
+            (since, now)).fetchall()} if weekly else {}
+    overview = project_open_incidents(rows)
+    if weekly:
+        for row in rows:
+            row['week_count'] = counts.get(row['id'], 0)
+    return {'open_incident_overview': overview, 'owner_week': owner_week(rows, now=now)}
+
+
+def owner_week(rows, *, now):
+    if os.getenv('NOTICEPLACE_WEEKLY_SUMMARY') != '1':
+        return None
+    recent = [r for r in rows if r['kind'] == 'incident' and r['state'] != 'discarded'
+              and now - 7 * DAY <= r['updated_at'] <= now]
+    repeated = project_open_incidents([dict(r, state='open', occurrences=r.get('week_count', 1))
+                                       for r in recent if r.get('week_count', 1)])['repeated']
+    return {'repeated': repeated[:5],
+            'repair_minutes': [round((r['resolved_at'] - r['created_at']) / 60, 1)
+                               for r in recent if r['state'] == 'resolved' and r['resolved_at']
+                               and now - 7 * DAY <= r['resolved_at'] <= now],
+            'unrepaired': list(dict.fromkeys(r['title'] for r in recent if r['state'] != 'resolved'))}

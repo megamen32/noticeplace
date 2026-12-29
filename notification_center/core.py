@@ -6246,7 +6246,7 @@ class NotificationCenter:
             total = self._read_connection.execute(
                 "SELECT count(*) FROM incidents WHERE " + where, params).fetchone()[0]
             rows = self._read_connection.execute(
-                "SELECT id, project, state, severity, title, body, created_at, updated_at, resolved_at FROM incidents WHERE "
+                "SELECT id, project, state, severity, title, body, created_at, updated_at, resolved_at, occurrences FROM incidents WHERE "
                 + where + " ORDER BY CASE severity WHEN 'emergency' THEN 6 WHEN 'critical' THEN 5 "
                 "WHEN 'important' THEN 4 WHEN 'notice' THEN 3 WHEN 'info' THEN 2 ELSE 1 END DESC, updated_at DESC LIMIT ?",
                 (*params, bound)).fetchall()
@@ -6261,7 +6261,7 @@ class NotificationCenter:
                 "resolved_at": float(row["resolved_at"]) if row["resolved_at"] else None,
             })
         from .open_incidents import project_open_incidents
-        triage = project_open_incidents(items)
+        triage = project_open_incidents([dict(item, occurrences=row['occurrences']) for item, row in zip(items, rows)])
         triage["folded_count"] += max(0, int(total) - len(items))
         return {
             "schema": "noticeplace.incident.context.v1", "project": str(project),
