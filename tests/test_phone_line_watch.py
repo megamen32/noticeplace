@@ -4,15 +4,16 @@ import os
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from notification_center.agentcall_phone import AgentCallPhoneAdapter
-from notification_center.core import NotificationCenter
-from notification_center.http_api import DeliveryWorker
+from notification_center.core import AuthorizationError, NotificationCenter
+from notification_center.http_api import DeliveryWorker, _bearer
 from notification_center.phone_line import (
-    DOWN_AFTER_SECONDS, EMPTY_STATE, decide, parse_status, watch_tick,
+    DOWN_AFTER_SECONDS, EMPTY_STATE, GAP_SECONDS, ask_gate, decide, parse_status, watch_tick,
 )
 
 OLD_GATE_REFUSAL = {"ok": False, "admitted": False, "error": "only a plain Notice Place call request is accepted"}
@@ -74,6 +75,14 @@ class DecideTests(unittest.TestCase):
         state, action = decide(state, parse_status(b'{"ok":true,"mode":"on","registered":false}'), 400)
         self.assertIsNone(action)
 
+    def test_a_long_gap_between_checks_starts_the_run_again(self):
+        down = parse_status(b'{"ok":true,"mode":"on","registered":false}')
+        state, _ = decide(EMPTY_STATE, down, 0)
+        restarted, action = decide(state, down, DOWN_AFTER_SECONDS)
+        self.assertEqual(("open", 0), (action, restarted["down_since"]))
+        late, action = decide(state, down, GAP_SECONDS + 1)
+        self.assertEqual((None, GAP_SECONDS + 1), (action, late["down_since"]))
+
     def test_switched_off_is_no_incident(self):
         state = EMPTY_STATE
         for minute in range(20):
@@ -81,7 +90,7 @@ class DecideTests(unittest.TestCase):
             self.assertIsNone(action)
 
     def test_old_gate_and_garbage_are_unknown(self):
-        for raw in (json.dumps(OLD_GATE_REFUSAL).encode(), b"", b"not json", b'{"ok":true,"mode":"on","registered":null}'):
+        for raw in (json.dumps(OLD_GATE_REFUSAL).encode(), b"", b'{"ok":true,"mode":[],"registered":false}', b"not json", b'{"ok":true,"mode":"on","registered":null}'):
             self.assertEqual("unknown", parse_status(raw)["status"])
         state = EMPTY_STATE
         for minute in range(20):
@@ -126,6 +135,48 @@ class FakeGateWatchTests(unittest.TestCase):
         self.assertEqual("registered", self.center.health()["phone_line"]["status"])
         self.assertFalse(any(channel.endswith(".call") for channel in self.channels()))
         self.assertEqual([], self.gate.call_requests)
+
+    def test_a_restart_during_the_outage_does_not_start_the_five_minutes_again(self):
+        self.gate.reply = {"ok": True, "mode": "on", "registered": False}
+        now = self.run_minutes(10_000, 4)
+        self.center = NotificationCenter(Path(self.directory.name) / "n.sqlite3", {}, default_quiet_hours=[])
+        self.run_minutes(now + 200, 1)  # the lease of the old process has run out
+        self.assertEqual(1, len(self.incidents()))
+
+    def test_no_severity_rule_turns_the_warning_into_a_call(self):
+        self.gate.reply = {"ok": True, "mode": "on", "registered": False}
+        self.run_minutes(10_000, 8)
+        incident = self.incidents()[0]["id"]
+        with self.center._connection:
+            self.center._connection.execute("UPDATE incidents SET severity='emergency' WHERE id=?", (incident,))
+        for channel in ("android.phone.call", "phone.call", "matrix.call", "telegram.call"):
+            self.assertEqual("quiet_incident_work", self.center._delivery_denial_reason(incident, channel, {}), channel)
+
+    def test_a_gate_that_drips_bytes_does_not_hold_the_worker(self):
+        path = os.path.join(self.directory.name, "drip.sock")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(path)
+            server.listen(1)
+
+            def drip():
+                connection, _ = server.accept()
+                with connection:
+                    for _ in range(40):
+                        try:
+                            connection.sendall(b" ")
+                        except OSError:
+                            return
+                        time.sleep(0.05)
+            threading.Thread(target=drip, daemon=True).start()
+            started = time.monotonic()
+            with self.assertRaises(OSError):
+                ask_gate(path, timeout=0.3)
+            self.assertLess(time.monotonic() - started, 1)
+
+    def test_the_stores_own_token_does_not_open_the_http_door(self):
+        handler = mock.Mock(headers={"Authorization": "Bearer " + self.center._STORE_TOKEN})
+        with self.assertRaises(AuthorizationError):
+            _bearer(handler)
 
     def test_switched_off_gives_none_and_is_shown_in_health(self):
         self.gate.reply = {"ok": True, "mode": "off", "registered": False}

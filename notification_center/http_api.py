@@ -2098,6 +2098,9 @@ def _bearer(handler: BaseHTTPRequestHandler) -> str:
     prefix, _, token = header.partition(" ")
     if prefix.lower() != "bearer" or not token:
         raise AuthorizationError("Bearer authorization is required")
+    if any(ord(char) < 32 for char in token):
+        # The store names itself with a control-character token; it never comes over HTTP.
+        raise AuthorizationError("Bearer authorization is malformed")
     return token
 
 

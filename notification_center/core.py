@@ -3442,6 +3442,8 @@ class NotificationCenter:
         incident = self._connection.execute(
             'SELECT kind,severity,event_type FROM incidents WHERE id=?', (incident_id,),
         ).fetchone()
+        if incident is not None and incident['event_type'] == 'noticeplace.phone_line_down' and channel.endswith('.call'):
+            return 'quiet_incident_work'  # whatever severity the operator gave it: that very line is down
         if incident is None or incident['severity'] == 'emergency':
             return None
         if self._pending_operator_question(incident_id):

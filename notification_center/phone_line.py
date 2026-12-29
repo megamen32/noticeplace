@@ -19,11 +19,13 @@ from typing import Any, Mapping
 
 DOWN_AFTER_SECONDS = 300
 CHECK_INTERVAL_SECONDS = 60
+GAP_SECONDS = 600  # no check for longer than this: "in a row" is no longer known
+STATE_KEY = "phone_line_watch_state"
 DEDUP_KEY = "phone-line-down"
 PROJECT = "noticeplace"
 RECIPIENT = "me"
 EVENT_TYPE = "noticeplace.phone_line_down"
-EMPTY_STATE: Mapping[str, Any] = {"down_since": None, "incident_open": False}
+EMPTY_STATE: Mapping[str, Any] = {"down_since": None, "seen": None, "incident_open": False}
 UNKNOWN = {"status": "unknown", "mode": None, "registered": None}
 
 
@@ -36,7 +38,7 @@ def parse_status(raw: bytes | str) -> dict[str, Any]:
     if not isinstance(reply, dict) or reply.get("ok") is not True:
         return dict(UNKNOWN)
     mode, registered = reply.get("mode"), reply.get("registered")
-    if mode not in {"off", "test", "on"}:
+    if not isinstance(mode, str) or mode not in {"off", "test", "on"}:
         return dict(UNKNOWN)
     if mode == "off":
         return {"status": "off", "mode": mode, "registered": registered if isinstance(registered, bool) else None}
@@ -50,14 +52,15 @@ def decide(state: Mapping[str, Any], reading: Mapping[str, Any], now: float) -> 
     status = reading.get("status")
     incident_open = bool(state.get("incident_open"))
     if status == "unregistered":
-        down_since = state.get("down_since")
-        down_since = now if down_since is None else down_since
+        down_since, seen = state.get("down_since"), state.get("seen")
+        if down_since is None or seen is None or now - seen > GAP_SECONDS:
+            down_since = now
         due = not incident_open and now - down_since >= DOWN_AFTER_SECONDS
-        return {"down_since": down_since, "incident_open": incident_open}, "open" if due else None
+        return {"down_since": down_since, "seen": now, "incident_open": incident_open}, "open" if due else None
     if status in {"registered", "off"}:
-        return {"down_since": None, "incident_open": incident_open}, "resolve" if incident_open else None
+        return {"down_since": None, "seen": None, "incident_open": incident_open}, "resolve" if incident_open else None
     # Unknown breaks the run and changes nothing that is already open.
-    return {"down_since": None, "incident_open": incident_open}, None
+    return {"down_since": None, "seen": None, "incident_open": incident_open}, None
 
 
 def down_event(down_since: float) -> dict[str, Any]:
@@ -75,13 +78,18 @@ def down_event(down_since: float) -> dict[str, Any]:
 
 
 def ask_gate(socket_path: str, timeout: float = 5) -> bytes:
-    """Send the read-only status request to the call socket."""
+    """Send the read-only status request to the call socket; ``timeout`` covers the whole exchange."""
+    deadline = time.monotonic() + timeout
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout)
         client.connect(socket_path)
         client.sendall(b'{"method":"status"}\n')
         reply = bytearray()
         while b"\n" not in reply and len(reply) <= 4096:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("the phone gate did not finish its answer")
+            client.settimeout(left)
             chunk = client.recv(1024)
             if not chunk:
                 break
@@ -96,6 +104,25 @@ def _incident_open(center: Any) -> str | None:
             "AND state NOT IN ('resolved','discarded','closed_silent') LIMIT 1",
             (PROJECT, RECIPIENT, DEDUP_KEY)).fetchone()
     return str(row[0]) if row else None
+
+
+def _load_state(center: Any) -> dict[str, Any]:
+    """The run of failed checks lives in the store, so a restart does not start it again."""
+    with center._lock:
+        row = center._connection.execute("SELECT value FROM runtime_settings WHERE key=?", (STATE_KEY,)).fetchone()
+    try:
+        saved = json.loads(row[0]) if row else {}
+        return {key: None if saved.get(key) is None else float(saved[key]) for key in ("down_since", "seen")}
+    except (ValueError, TypeError, AttributeError):
+        return {"down_since": None, "seen": None}
+
+
+def _save_state(center: Any, state: Mapping[str, Any], now: float) -> None:
+    with center._lock, center._connection:
+        center._connection.execute(
+            "INSERT INTO runtime_settings(key,value,updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+            (STATE_KEY, json.dumps({key: state[key] for key in ("down_since", "seen")}), now))
 
 
 def _apply(center: Any, action: str, state: Mapping[str, Any], incident_id: str | None) -> None:
@@ -119,7 +146,7 @@ def watch_tick(center: Any, phone: Any, now: float | None = None) -> str | None:
         return None
     moment = time.time() if now is None else float(now)
     watch = center.__dict__.setdefault("_phone_line_watch", {
-        "due": 0.0, "state": dict(EMPTY_STATE), "holder": socket.gethostname() + ":" + uuid.uuid4().hex})
+        "due": 0.0, "holder": socket.gethostname() + ":" + uuid.uuid4().hex})
     if moment < watch["due"]:
         return None
     watch["due"] = moment + CHECK_INTERVAL_SECONDS
@@ -131,8 +158,10 @@ def watch_tick(center: Any, phone: Any, now: float | None = None) -> str | None:
         reading = dict(UNKNOWN)
     center._phone_line_reading = {**reading, "checked_at": moment}
     incident_id = _incident_open(center)
-    state, action = decide({**watch["state"], "incident_open": incident_id is not None}, reading, moment)
-    watch["state"] = state
+    before = _load_state(center)
+    state, action = decide({**before, "incident_open": incident_id is not None}, reading, moment)
+    if before != {key: state[key] for key in before}:
+        _save_state(center, state, moment)
     if action:
         _apply(center, action, state, incident_id)
     return action
