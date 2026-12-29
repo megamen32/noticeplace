@@ -362,6 +362,10 @@ class NotificationCenter:
             self._connection.executescript(
                 """
                 PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS push_subscriptions (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, endpoint TEXT NOT NULL,
+                    keys_json TEXT NOT NULL, created_at REAL NOT NULL, UNIQUE(owner,endpoint)
+                );
                 CREATE TABLE IF NOT EXISTS runtime_leases (
                     name TEXT PRIMARY KEY,
                     holder TEXT NOT NULL,
@@ -2848,6 +2852,9 @@ class NotificationCenter:
             ingress.update({"project": project, "profile_id": consumer_id, "severity": str(event["severity"]), "event_type": event_type, "producer": producer, "plugin": plugin, "correlation_id": correlation_id, "parent_incident_id": parent_incident_id, "parent_event_id": parent_event_id})
             self._audit(incident_id, "event_ingress", "producer", ingress)
             notifications_muted = self._notification_scope_muted(project, recipient, dedup_key)
+            if not notifications_muted:
+                from .web_push import schedule
+                schedule(self, incident_id, now)
             self._bind_telegram_family(incident_id, event, now)
             rule_autostart = self._notification_rule_auto_ai_enabled(incident_id, event)
             review_required = (rule_autostart and scope.get('automatic_health_diagnosis', True) is not False
@@ -3390,6 +3397,8 @@ class NotificationCenter:
                 and self.original_telegram_card(incident_id, include_private=True) is not None)
 
     def _quiet_delivery_reason(self, incident_id: str, channel: str, target: Mapping[str, Any] | None) -> str | None:
+        if channel == 'web.push':
+            return None
         # Apply the same contract to every transport and to pre-upgrade queues.
         # Agent work is internal; ordinary business notifications keep their policy.
         if channel.startswith('gptadmin.agent:'):
@@ -3671,7 +3680,7 @@ class NotificationCenter:
         """
         now = time.time() if now_epoch is None else now_epoch
         channel_filters = {
-            None: "1 = 1",
+            None: "d.channel != 'web.push'",
             "message": "(d.channel IN ('telegram.main', 'telegram.message', 'telegram.edit') OR d.channel LIKE 'telegram.consumer:%' OR d.channel LIKE '%.message')",
             "call": "d.channel LIKE '%.call'",
             "agent": "d.channel LIKE 'gptadmin.agent:%'",
@@ -4009,7 +4018,7 @@ class NotificationCenter:
             "AND incident_id IN (SELECT id FROM incidents WHERE id=? OR telegram_card_owner_id=?)",
             (now, now, CARD_RECEIPT_PENDING, owner_id, owner_id))
 
-    def complete_delivery(self, delivery_id: str, outcome: str, error: str | None = None, retry_after_seconds: float = 30, claimed_at: float | None = None, attempt: int | None = None, result: Mapping[str, Any] | None = None, schedule_failure_neighbours: bool = True, reconciliation: bool = False, expected_result_json: str | None = None) -> None:
+    def complete_delivery(self, delivery_id: str, outcome: str, error: str | None = None, retry_after_seconds: float = 30, claimed_at: float | None = None, attempt: int | None = None, result: Mapping[str, Any] | None = None, schedule_failure_neighbours: bool = True, reconciliation: bool = False, expected_result_json: str | None = None, terminal_reconciliation: bool = False) -> None:
         """Mark one claim sent, cancelled, or safely queued for a future retry."""
         if outcome not in ("sent", "failed", "cancelled", "retry", "uncertain", RECONCILIATION_PENDING, "superseded"):
             raise ValidationError("delivery outcome must be sent, failed, cancelled, retry, reconciliation_pending, or superseded")
@@ -4033,7 +4042,7 @@ class NotificationCenter:
             if chain is not None and str(row['status']) not in {'claimed','sending',RECONCILIATION_PENDING}:
                 return
             if (chain is not None and 'fenced_plan' in chain and row['channel'] in {'matrix.call','telegram.call'}
-                    and reconciliation):
+                    and reconciliation and not terminal_reconciliation):
                 return
             if (chain is not None and 'fenced_plan' in chain and row['channel'] in {'matrix.call','telegram.call'}
                     and row['status']=='sending' and outcome=='retry'):
@@ -4084,7 +4093,7 @@ class NotificationCenter:
                 return
             if attempt is not None and int(row["attempt"] or 0) != int(attempt):
                 return
-            if outcome in ("sent", "failed", "retry") and str(row["state"]) not in DELIVERABLE_STATES and not _is_session_notice(row) and not (str(row["channel"]).startswith("gptadmin.agent:") and row["state"] == "acknowledged") and not (outcome in {"sent", "failed"} and (row["status"] == "sending" or (reconciliation and direct_diagnosis))):
+            if outcome in ("sent", "failed", "retry") and str(row["state"]) not in DELIVERABLE_STATES and not _is_session_notice(row) and not (str(row["channel"]).startswith("gptadmin.agent:") and row["state"] == "acknowledged") and not (outcome in {"sent", "failed"} and (row["status"] == "sending" or (reconciliation and direct_diagnosis) or (terminal_reconciliation and reconciliation and outcome == "failed"))):
                 outcome = "cancelled"
                 safe_error = safe_error or "incident is no longer active"
             if outcome == "retry":
@@ -4109,7 +4118,7 @@ class NotificationCenter:
                                          (str(result['chat_id']), int(result['message_id']), row['incident_id']))
                 if row['state'] in {'resolved', 'acknowledged'} and not result.get('coalesced') and not _is_session_notice(row):
                     self.queue_incident_card_refresh(str(row['incident_id']), now)
-            if chain is not None:
+            if chain is not None and not terminal_reconciliation:
                 advance(self, row, outcome, bounded_result, now)
             elif (outcome in {"failed", "retry"} and schedule_failure_neighbours
                   and str(row["state"]) in DELIVERABLE_STATES and not _is_session_notice(row)):
@@ -4247,7 +4256,7 @@ class NotificationCenter:
                 self._connection.execute("UPDATE human_request_completions SET state='cancelled',reason='Связанный инцидент закрыт',updated_at=? "
                                          "WHERE request_id IN (SELECT request_id FROM human_requests WHERE incident_id=?) AND state IN ('pending','retryable')",
                                          (now, incident_id))
-                self._connection.execute("UPDATE deliveries SET status = 'cancelled', updated_at = ? WHERE incident_id = ? AND status IN ('queued', 'claimed') AND NOT " + _SESSION_NOTICE_SQL, (now, incident_id))
+                self._connection.execute("UPDATE deliveries SET status = 'cancelled', updated_at = ? WHERE incident_id = ? AND status IN ('queued', 'claimed') AND NOT (channel='web.push' AND json_extract(target_json,'$.state')='resolved') AND NOT " + _SESSION_NOTICE_SQL, (now, incident_id))
                 self._connection.execute(
                     "UPDATE deliveries SET status = 'cancelled', updated_at = ? WHERE incident_id = ? "
                     "AND status IN ('queued', 'claimed') AND json_type(target_json, '$.health_outcome') = 'object' "
@@ -4258,6 +4267,8 @@ class NotificationCenter:
                 self._connection.execute("UPDATE incidents SET state = ?, snoozed_until = ?, updated_at = ? WHERE id = ?", (state, snoozed_until, now, incident_id))
             self._audit(incident_id, f"incident_{state}", actor, {"snoozed_until": snoozed_until})
             if state == 'resolved':
+                from .web_push import schedule
+                schedule(self, incident_id, now, resolved=True)
                 from .telegram_cleanup import enabled
                 if enabled(self, incident['project']) and self.original_telegram_card(incident_id):
                     self.queue_incident_card_refresh(incident_id, now)

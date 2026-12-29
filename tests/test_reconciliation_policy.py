@@ -59,6 +59,8 @@ class ReconciliationPolicyTests(unittest.TestCase):
 
             def complete_delivery(self, key, outcome, reason, **kwargs):
                 row = self.rows[key]
+                if kwargs.get("terminal_reconciliation"):
+                    self.terminal_reconciliations += 1
                 row["status"] = outcome
                 row["result_json"] = json.dumps(kwargs.get("result") or {})
                 self.audit += 1
@@ -70,6 +72,7 @@ class ReconciliationPolicyTests(unittest.TestCase):
                 return {"outcome": "reconciliation_pending", "reason": "not visible"}
 
         center, adapter = Center(), Adapter()
+        center.terminal_reconciliations = 0
         worker = DeliveryWorker.__new__(DeliveryWorker)
         worker._center = center
         worker._call_adapters = {}
@@ -82,6 +85,7 @@ class ReconciliationPolicyTests(unittest.TestCase):
                 while worker.reconcile_pending(limit=100):
                     pass
         self.assertEqual(1800, sum(r["status"] == "failed" for r in center.rows.values()))
+        self.assertEqual(1800, center.terminal_reconciliations)
         self.assertEqual(0, sum(r["status"] == "sent" for r in center.rows.values()))
         self.assertLessEqual(center.audit, 1800 * 7)
 

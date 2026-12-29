@@ -1,0 +1,76 @@
+<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Уведомления · Notice Place</title>
+<link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="192.png">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6fa;color:#172841;font:16px/1.5 system-ui,sans-serif}
+main{max-width:740px;margin:5vh auto;padding:20px}a{color:#205993;text-decoration:none;font-weight:600}
+h1{font-size:clamp(26px,5vw,36px);line-height:1.15;letter-spacing:-.03em}h2{font-size:20px}
+section{background:white;padding:clamp(16px,4vw,28px);border:1px solid #dae2ee;border-radius:18px;margin:20px 0}
+p{color:#49617c}button{font:600 15px system-ui;background:#1556ab;color:white;padding:13px 17px;border:none;border-radius:10px;cursor:pointer}
+button:disabled{background:#e7edf4;color:#56677c;cursor:default}#devices div,.actions{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+#devices div{justify-content:space-between;border-top:1px solid #dae2ee;padding:12px 0}#devices button{background:#fff1ee;color:#a52614}
+#status{font-weight:600;margin-top:0}small{display:block;margin-top:20px;color:#49617c}
+</style><main>
+<a href="/admin/">← Notice Place</a>
+<h1>Уведомления на этом устройстве</h1>
+<p>Получайте срочные сообщения об авариях, даже когда консоль закрыта. После восстановления придёт тихое уведомление.</p>
+<section><p id="status" role="status">Проверяем настройки…</p>
+<div class="actions"><button id="enable" disabled>Включить уведомления</button><button id="test" disabled>Отправить тест сюда</button></div>
+<small>На iPhone и iPad добавьте сайт на экран «Домой» через «Поделиться», откройте его оттуда и нажмите «Включить уведомления».</small></section>
+<section><h2>Подключённые устройства</h2><div id="devices">Загрузка…</div></section>
+</main><script>
+const $ = id => document.getElementById(id);
+let registration, config;
+const current = () => localStorage.getItem('np-device');
+async function api(path,method='GET',body){
+  const response=await fetch(path,{method,headers:{'X-CSRF':'__CSRF__','Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(!response.ok) throw Error();
+  return response.json();
+}
+function failure(){ $('status').textContent='Не удалось выполнить запрос. Проверьте разрешения и обновите страницу.'; }
+async function refresh(){
+  const {devices}=await api('subscriptions');
+  const subscription=await registration?.pushManager.getSubscription();
+  const active=subscription && devices.some(d=>d.id===current());
+  $('status').textContent=active?'Уведомления включены':registration?'Уведомления выключены':'Браузер не поддерживает push';
+  $('enable').disabled=!registration || !!active;
+  $('test').disabled=!active;
+  $('devices').textContent=devices.length?'':'Пока нет подключённых устройств.';
+  for(const device of devices){
+    const row=document.createElement('div'), remove=document.createElement('button');
+    row.textContent=(device.id===current()?'Это устройство':(device.name||'Устройство '+device.id.slice(0,5)))+' · '+new Date(device.created_at*1000).toLocaleString('ru');
+    remove.textContent='Удалить';
+    remove.onclick=async()=>{try{
+      await api('subscriptions','DELETE',{id:device.id});
+      if(device.id===current()){localStorage.removeItem('np-device');await subscription?.unsubscribe();}
+      await refresh();
+    }catch{failure();}};
+    row.append(remove);$('devices').append(row);
+  }
+}
+$('enable').onclick=async()=>{try{
+  if(await Notification.requestPermission()!=='granted') throw Error();
+  const previous=await registration.pushManager.getSubscription();
+  const sub=await registration.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:config.applicationServerKey});
+  try{
+    const {id}=await api('subscriptions','POST',sub.toJSON());
+    localStorage.setItem('np-device',id);
+  }catch(error){if(!previous)await sub.unsubscribe();throw error;}
+  await refresh();
+}catch{failure();}};
+$('test').onclick=async()=>{try{
+  const sub=await registration.pushManager.getSubscription();
+  await api('test','POST',{endpoint:sub.endpoint});
+  $('status').textContent='Тест поставлен в очередь для этого устройства.';
+}catch{failure();}};
+async function start(){
+  config=await api('config');
+  if(!config.enabled){$('status').textContent='Push отключён на сервере';$('devices').textContent='Список недоступен.';return;}
+  if('serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window){
+    await navigator.serviceWorker.register('sw.js');registration=await navigator.serviceWorker.ready;
+  }
+  await refresh();
+}
+start().catch(failure);
+</script></html>
