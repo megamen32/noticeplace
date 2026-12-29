@@ -182,16 +182,19 @@ def continuation_can_retarget(center, continuation, incident_id):
 
 
 def expire_verification_requests(center, *, now=None, limit=20):
-    """Bounded server clock: unknown source, one continuation per finished attempt.
+    """Bounded server clock: a source that did not answer is asked again.
 
-    This records no source observation and never closes an incident. The usual
-    source/STOP admission fence still applies when the durable ticket executes.
+    This records no source observation, never closes an incident and never wakes
+    the repair: only a measured failure does. A silent source ends with the
+    loop's own deadline, which tells the owner once.
     """
     now = time.time() if now is None else now
     if not finite_timestamp(now) or not 1 <= limit <= 100:
         raise ValueError('bounded timestamp and limit required')
-    report = dict(expired=0, continuations=0)
+    report = dict(expired=0)
+    from .repair_loop import expire
     with center._lock, center._connection:
+        expire(center, now, limit)
         rows = center._connection.execute("""SELECT l.* FROM incident_lifecycle l
           JOIN incidents i ON i.id=l.incident_id
           WHERE l.verification_state IN ('due','unknown','degraded','recovering')
@@ -201,43 +204,14 @@ def expire_verification_requests(center, *, now=None, limit=20):
         for old in rows:
             row = rearm_unknown(center, old, now)
             report['expired'] += 1
-            continuation = json.loads(row['continuation_json']) if row['continuation_json'] else None
-            if row['completion_id']:
-                shared = center._connection.execute(
-                    'SELECT continuation_json FROM incident_group_completions WHERE id=?',
-                    (row['completion_id'],)).fetchone()
-                if shared and shared['continuation_json']:
-                    continuation = json.loads(shared['continuation_json'])
-            if continuation_can_retarget(center, continuation, row['incident_id']):
-                continuation = None
-            if not continuation and all(row[f] for f in ('session_id','harness','attempt_id','executor_principal')):
-                continuation = {f:row[f] for f in ('session_id','harness','attempt_id','request_id','generation')}
-                continuation['incident_id'] = row['incident_id']
-                continuation['evidence_refs'] = [
-                    'Server verification deadline expired; source health is UNKNOWN. '
-                    'Investigate verifier availability; do not assert recovery.']
-                target = center._health_agent_delivery_target()
-                target['source_check_continuation'] = dict(continuation)
-                continuation['delivery_id'] = center._schedule_delivery(
-                    row['incident_id'], 'gptadmin.agent:health-diagnosis',
-                    'source-check:' + row['attempt_id'], now, target)
-                report['continuations'] += 1
-                if row['completion_id']:
-                    center._connection.execute(
-                        'UPDATE incident_group_completions SET continuation_json=? WHERE id=?',
-                        (json.dumps(continuation,sort_keys=True),row['completion_id']))
-            if continuation:
-                center._connection.execute('UPDATE incident_lifecycle SET continuation_json=? WHERE incident_id=?',
-                    (json.dumps(continuation,sort_keys=True),row['incident_id']))
-            center._audit(row['incident_id'],'health.verification_expired','server-clock',
-                          dict(request_id=old['request_id'],generation=old['generation'],
-                               continuation_delivery_id=(continuation or {}).get('delivery_id')))
+            if str(old['verification_state']) != 'unknown':
+                center._audit(row['incident_id'],'health.verification_expired','server-clock',
+                              dict(request_id=old['request_id'],generation=old['generation']))
     return report
 
 
-def _migration_rows(center, columns, source, cursor, size, params=()):
+def _migration_rows(center, columns, source, cursor, size, params=(), after=0):
     """Keyset pages with a byte preflight; never buffer the full history."""
-    after = 0
     while True:
         candidates = center._connection.execute(
             f'SELECT {cursor} AS migration_cursor, {size} AS migration_bytes FROM {source} '
@@ -345,10 +319,14 @@ def initialize(center):
 
         # One joined historical scan, not an incident-by-incident lookup. No
         # recovery or attempt is inferred from existing cards or session status.
+        # Only events appended since the previous start are read.
+        from . import startup_watermark
+        degraded_after, degraded_through = startup_watermark.window(center._connection, 'lifecycle_health_degraded')
         rows = _migration_rows(center, 'i.id,i.consumer_id,e.payload_json,e.created_at', '''events e NOT INDEXED JOIN incidents i ON e.incident_id=i.id
-          WHERE e.event_type='health.degraded' AND NOT EXISTS
+          WHERE e.event_type='health.degraded' AND e.rowid<=? AND NOT EXISTS
             (SELECT 1 FROM incident_lifecycle l WHERE l.incident_id=i.id)''',
-          'e.rowid', 'length(CAST(e.payload_json AS BLOB))+length(CAST(i.id AS BLOB))+COALESCE(length(CAST(i.consumer_id AS BLOB)),0)')
+          'e.rowid', 'length(CAST(e.payload_json AS BLOB))+length(CAST(i.id AS BLOB))+COALESCE(length(CAST(i.consumer_id AS BLOB)),0)',
+          (degraded_through,), after=degraded_after)
         episodes = {}
         for row in rows:
             try:
@@ -371,6 +349,7 @@ def initialize(center):
               (incident_id,generation,source_principal,metadata_json,group_key,source_id,latest_observed_at)
               VALUES (?,?,'historical-unbound',?,?,?,?)""",
               (incident_id,generation,json.dumps(group,sort_keys=True),group_key(group),group['source_id'],observed))
+        startup_watermark.advance(center._connection, 'lifecycle_health_degraded', degraded_through)
 
 
         # Built-in profiles select a notification route, not a producer. Repair
@@ -547,12 +526,14 @@ def verifier(center, token, incident_id):
     return row
 
 
-def finish(center, token, incident_id, key, body):
+def finish(center, token, incident_id, key, body, executor=None):
+    """An executor token, or the repair worker API naming its own principal."""
     from .core import AuthorizationError, ValidationError, IdempotencyConflict
-    center.authorize_incident(token,incident_id)
-    scope = center._token_scope(token)
-    if not scope.get('principal_id') or scope.get('incident_role') != 'executor' or scope.get('verification_sources'):
-        raise AuthorizationError('source verification credentials cannot finish executor attempts')
+    if executor is None:
+        center.authorize_incident(token,incident_id)
+        scope = center._token_scope(token)
+        if not scope.get('principal_id') or scope.get('incident_role') != 'executor' or scope.get('verification_sources'):
+            raise AuthorizationError('source verification credentials cannot finish executor attempts')
     if not str(key).strip():
         raise ValidationError('Idempotency-Key is required')
     fields = ('attempt_id','session_id','harness')
@@ -578,7 +559,7 @@ def finish(center, token, incident_id, key, body):
             if not key_row:
                 center._connection.execute('INSERT INTO incident_finish_keys VALUES (?,?,?,?)',(key,incident_id,body['attempt_id'],encoded))
             return json.loads(previous['result_json'])
-        if center.get_incident(incident_id)['state'] in ('resolved', 'discarded'):
+        if center.get_incident(incident_id)['state'] in ('resolved', 'discarded', 'closed_silent'):
             previous_late = center._connection.execute(
                 'SELECT * FROM incident_late_finish_keys WHERE incident_id=? AND attempt_id=?',
                 (incident_id, body['attempt_id'])).fetchone()
@@ -599,22 +580,25 @@ def finish(center, token, incident_id, key, body):
                 late_completion=True, evidence_refs=payload['evidence_refs'])
             center._connection.execute('INSERT INTO incident_late_finish_keys VALUES (?,?,?,?,?)',
                 (key, incident_id, body['attempt_id'], encoded, json.dumps(late_result,sort_keys=True)))
-            center._audit(incident_id, 'health.work_finished_late', principal(center, token), late_result)
+            center._audit(incident_id, 'health.work_finished_late', executor or principal(center, token), late_result)
             return late_result
         bound = center.latest_health_agent_session(incident_id)
+        if not bound:
+            jobs = center.get_incident(incident_id)['diagnosis_jobs']
+            bound = next((job for job in reversed(jobs) if job['session_id']), None)
         if bound and (bound.get('session_id') != body['session_id'] or bound.get('harness') != body['harness']):
             raise ValidationError('completion must match the incident native session')
         if row['session_id'] and (row['session_id'] != body['session_id'] or row['harness'] != body['harness']):
             raise ValidationError('continuation must preserve the incident native session')
         due = time.time()
-        executor = principal(center, token)
+        executor = executor or principal(center, token)
         completion_id = hashlib.sha256(json.dumps([row['group_key'], executor, *[body[f] for f in fields]], separators=(',', ':')).encode()).hexdigest()
         center._connection.execute('INSERT OR IGNORE INTO incident_group_completions(id) VALUES (?)', (completion_id,))
         # A group key alone is insufficient: historical cards and another native
         # session must not acquire a fabricated executor attempt. Source authority
         # is never copied; every admitted episode keeps its original principal.
         peers = center._connection.execute('''SELECT l.* FROM incident_lifecycle l
-          JOIN incidents i ON i.id=l.incident_id WHERE l.group_key=? AND i.state NOT IN ('resolved','discarded') ''', (row['group_key'],)).fetchall()
+          JOIN incidents i ON i.id=l.incident_id WHERE l.group_key=? AND i.state NOT IN ('resolved','discarded','closed_silent') ''', (row['group_key'],)).fetchall()
         eligible = [row]
         for peer in peers:
             if peer['incident_id'] == incident_id:
@@ -709,7 +693,7 @@ def due_checks_page(center, token, project, source_id, limit=20, cursor=None, wa
             params.extend(verification_consumer_ids)
         sql = ("SELECT l.* FROM incident_lifecycle l JOIN incidents i ON i.id=l.incident_id "
                "WHERE i.project=? AND l.source_id=? AND (" + source_identity + ") "
-               "AND i.state NOT IN ('resolved','discarded') AND l.verification_state IN ('due','unknown','degraded','recovering') "
+               "AND i.state NOT IN ('resolved','discarded','closed_silent') AND l.verification_state IN ('due','unknown','degraded','recovering') "
                "AND (l.executor_principal IS NULL OR l.executor_principal!=?) "
                "AND l.verification_due<=?")
         params.extend([authenticated, time.time()])
@@ -809,6 +793,7 @@ def check(center, token, incident_id, key, body):
 def _accept_check(center, token, incident_id, key, body, row, encoded):
     """Caller holds the center lock and transaction; receipt and effect are atomic."""
     state = body['observed_state']
+    previous_receipt = json.loads(row['last_check_receipt_json']) if row['last_check_receipt_json'] else {}
     bind_source(center, token, row, allow_legacy_consumer_verifier=True)
     result=dict(incident_id=incident_id,request_id=row['request_id'],generation=row['generation'],observed_state=state)
     if 'observed_at' in body:
@@ -816,7 +801,8 @@ def _accept_check(center, token, incident_id, key, body, row, encoded):
     # One healthy observation is a sample, not a recovery. The episode closes
     # only after the source confirmed the target healthy again.
     observe_healthy(center, incident_id, state == 'healthy')
-    confirmed = state == 'healthy' and sustained_healthy(center, incident_id)
+    from .repair_loop import transition, can_resume
+    confirmed = transition(state, 0, 0) == 'closed' and sustained_healthy(center, incident_id)
     if confirmed:
         center._transition(incident_id,'resolved',principal(center,token))
         center.schedule_health_outcome(incident_id,'recovered','source-check:'+row['request_id'])
@@ -831,7 +817,7 @@ def _accept_check(center, token, incident_id, key, body, row, encoded):
     # must keep the episode open, but it must not manufacture a continuation
     # with null session/attempt fields or schedule a repair delivery that has
     # no admitted executor operation behind it.
-    if state == 'degraded' and not continuation and all(row[f] for f in ('attempt_id', 'session_id', 'harness')):
+    if state == 'degraded' and not continuation and all(row[f] for f in ('attempt_id', 'session_id', 'harness')) and can_resume(center, incident_id):
         continuation = {f:row[f] for f in ('session_id','harness','attempt_id','request_id','generation')}
         continuation['incident_id'] = incident_id
         continuation['evidence_refs'] = center._health_value(body['evidence_refs'])
@@ -864,5 +850,6 @@ def _accept_check(center, token, incident_id, key, body, row, encoded):
        json.dumps(receipt,sort_keys=True),now if pending else row['verification_requested_at'],
        now+60+VERIFICATION_TTL_SECONDS if pending else row['verification_deadline'],incident_id))
     center._connection.execute('INSERT INTO incident_check_receipts VALUES (?,?,?,?)',(key,row['request_id'],encoded,json.dumps(result,sort_keys=True)))
-    center._audit(incident_id,'health.source_check',principal(center,token),{**result,'evidence_refs':center._health_value(body.get('evidence_refs') or [])})
+    if previous_receipt.get('result', {}).get('observed_state') != state:
+        center._audit(incident_id,'health.source_check',principal(center,token),{**result,'evidence_refs':center._health_value(body.get('evidence_refs') or [])})
     return result

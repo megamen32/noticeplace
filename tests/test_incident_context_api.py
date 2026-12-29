@@ -105,6 +105,23 @@ class ContextApiTests(unittest.TestCase):
         self.assertEqual(2, payload["returned"])
         self.assertEqual(2, payload["total_in_scope"])
         self.assertEqual({"Gateway unavailable"}, {item["title"] for item in payload["incidents"]})
+        self.assertIn("broken", payload["triage"])
+
+    def test_silent_incident_closes_without_delivery_and_same_signal_opens_a_new_one(self) -> None:
+        from notification_center.retention import close_silent_incidents
+        created = self.center.create_event("one-project", "key-1", dict(self.event))
+        incident_id = created["incident_id"]
+        self.center._connection.execute("UPDATE incidents SET updated_at=1,last_signal_at=1 WHERE id=?", (incident_id,))
+        self.center._connection.commit()
+        before = self.center._connection.execute("SELECT count(*) FROM deliveries").fetchone()[0]
+        self.assertEqual(1, close_silent_incidents(self.center._connection, now=1 + 8 * 86400))
+        self.assertEqual(before, self.center._connection.execute("SELECT count(*) FROM deliveries").fetchone()[0])
+        self.assertEqual("closed_silent", self.center.get_incident(incident_id)["state"])
+        repeated = self.center.create_event("one-project", "key-2", dict(self.event))
+        self.assertNotEqual(incident_id, repeated["incident_id"])
+        self.assertEqual("closed_silent", self.center.get_incident(incident_id)["state"])
+        self.assertEqual("open", self.center.get_incident(repeated["incident_id"])["state"])
+        self.assertIsNotNone(repeated["initial_delivery_id"])
 
     def test_a_foreign_project_token_cannot_read_another_project(self) -> None:
         self.center.create_event("one-project", "key-1", dict(self.event))

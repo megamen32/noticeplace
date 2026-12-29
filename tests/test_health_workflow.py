@@ -15,6 +15,7 @@ from notification_center.telegram_interactions import TelegramActionCodec, Teleg
 
 from notification_center import health_workflow
 from notification_center.health_workflow import HealthWorkflow, TelegramHealthPlanCodec
+from repair_pull_helpers import pull
 
 
 class HealthWorkflowTests(unittest.TestCase):
@@ -699,10 +700,12 @@ class HealthWorkflowTests(unittest.TestCase):
         self.assertTrue(selected["remediation_delivery_id"])
         self.assertTrue(selected["remediation_event_id"])
 
-        due = self.center.claim_due_deliveries(now_epoch=10**12)
-        remediation = [item for item in due if item["channel"] == "gptadmin.agent:health-remediation"]
+        jobs = pull(self.center)
+        remediation = [job for job in jobs if job["kind"] == "repair"]
         self.assertEqual(1, len(remediation))
-        payload = self.center.delivery_payload(remediation[0])
+        self.assertEqual("repair", remediation[0]["plan"]["id"])
+        row = self.center._connection.execute("SELECT * FROM deliveries WHERE id=?", (remediation[0]["job_id"],)).fetchone()
+        payload = self.center.delivery_payload(dict(row))
         self.assertEqual("repair", payload["health_selection"]["plan_id"])
         self.assertEqual(expected_execution, payload["health_selection"]["execution"])
 
@@ -773,6 +776,19 @@ class HealthWorkflowTests(unittest.TestCase):
         self.assertEqual(0, progress_rows["count"])
         with self.assertRaisesRegex(ValidationError, "useful progress"):
             self.center.resolve(self.created["incident_id"], "api")
+
+    def test_selected_plan_survives_replacement(self):
+        incident = self.created['incident_id']
+        self.workflow.attach_plans(incident, 'first', self._plans(), actor='worker')
+        self.workflow.select_plan(incident, 'selected', 'observe', 'telegram:42')
+        plans = [dict(plan, plan_id='new-' + plan['plan_id']) for plan in self._plans()]
+        self.workflow.attach_plans(incident, 'second', plans, actor='worker')
+        def progress(plan):
+            return self.workflow.record_progress(incident, 'progress-' + plan, plan_id=plan,
+                step='Checked logs', evidence_refs=['logs'], progress_fingerprint='checked', actor='worker')
+        progress('observe')
+        with self.assertRaisesRegex(ValidationError, 'selected plan'):
+            progress('new-observe')
 
     def test_selection_requires_attached_plans(self) -> None:
         with self.assertRaisesRegex(ValidationError, "unknown health plan"):

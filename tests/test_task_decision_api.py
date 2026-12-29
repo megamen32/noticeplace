@@ -255,7 +255,7 @@ class TaskDecisionApiTests(unittest.TestCase):
         )
         self.assertEqual((409, "conflict"), (conflict_status, conflict["answer_status"]))
 
-        with mock.patch("notification_center.agent_job_helper.read_herder_human_request",
+        with mock.patch("notification_center.herder_human_completion.read_herder_human_request",
                         side_effect=RuntimeError("fixture has no Herder completion yet")):
             result_status, herder_result = self.request(
                 "GET", f"/v1/human-requests/{herder_request_id}/result", "airlock-token",

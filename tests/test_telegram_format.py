@@ -35,3 +35,15 @@ class TelegramFormatTests(unittest.TestCase):
         self.assertEqual(telegram_html("```\nx < y"), "<pre>x &lt; y</pre>")
         text = telegram_html("Name | p50 | p95\n--- | --- | ---\nGPU | 222 | 413")
         self.assertIn("• GPU — p50: 222 — p95: 413", text)
+
+    def test_compact_table_preserves_empty_edge_cells_and_following_rows(self):
+        text = telegram_html(
+            "|Name|p50|p95|\n|---|---|---|\n|GPU|222||\n||111|333|\n|CPU|444|555|"
+        )
+        self.assertEqual(
+            "<b>Name · p50 · p95</b>\n"
+            "• GPU — p50: 222 — p95: \n"
+            "•  — p50: 111 — p95: 333\n"
+            "• CPU — p50: 444 — p95: 555",
+            text,
+        )

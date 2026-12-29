@@ -1,5 +1,4 @@
-"""A dead verifier wakes one existing attempt; it can never prove recovery."""
-import json
+"""A dead verifier is asked again; it proves neither recovery nor a failed repair."""
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,23 +25,16 @@ class DeadlineTickTests(unittest.TestCase):
     def tick(self, now):
         return lifecycle.expire_verification_requests(self.center, now=now, limit=2)
 
-    def test_dead_source_wakes_once_without_recovery_or_source_receipt(self):
+    def test_dead_source_is_asked_again_without_recovery_or_new_repair(self):
         self.assertEqual(0, self.tick(self.deadline-1)['expired'])
         self.assertEqual(1, self.tick(self.deadline+1)['expired'])
         current = self.center.get_incident(self.inc)
         self.assertEqual('open', current['state'])
         self.assertEqual('unknown', current['lifecycle']['verification_state'])
         self.assertIsNone(current['lifecycle'].get('last_check_receipt'))
-        row = self.center._connection.execute("SELECT * FROM deliveries WHERE json_type(target_json,'$.source_check_continuation')='object'").fetchone()
-        self.assertIsNotNone(row)
-        authority = json.loads(row['target_json'])['source_check_continuation']
-        self.assertEqual('existing-session', authority['session_id'])
-        self.assertIn('verification deadline', ' '.join(authority['evidence_refs']))
-        with self.center._connection:
-            self.center._connection.execute("UPDATE deliveries SET status='uncertain',attempt=1 WHERE id=?", (row['id'],))
         self.tick(self.deadline+1000)
-        rows = self.center._connection.execute("SELECT status FROM deliveries WHERE json_type(target_json,'$.source_check_continuation')='object'").fetchall()
-        self.assertEqual(['uncertain'], [r[0] for r in rows])
+        # Only a measured failure wakes the repair; the loop's deadline tells the owner.
+        self.assertEqual(0, self.center._connection.execute("SELECT count(*) FROM deliveries WHERE json_type(target_json,'$.source_check_continuation')='object'").fetchone()[0])
 
     def test_no_session_and_resolved_are_never_launched(self):
         with self.center._connection:

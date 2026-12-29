@@ -4,6 +4,30 @@ Use these tiny clients when a project must report an operational event to the
 central NoticePlace. They know only the producer HTTP API: they do not carry
 Telegram, Matrix, Android, or operator credentials.
 
+## Signal and independent check
+
+[The short queue watcher](../python/watch_queue.py) measures the queue again
+when Notice Place requests verification. Run it periodically even when the
+queue drains. Set `QUEUE` to the queue directory, `CENTER` to the API origin,
+`SIGNAL_TOKEN` to the producer credential and `CHECK_TOKEN` to the verifier
+credential authorized for `depth` in project `queue`. Keep `.checks` persistent.
+Set `EPISODE` to a stable id of the outage (for example the Unix timestamp
+of the first failure) and keep it for the whole outage: it is the
+`correlation_id`. Each run is a new measurement with its own
+`idempotency_key` and `observed_at`. A check of an older episode that still
+waits for reconciliation is printed and does not stop a new failure from
+being reported. The executor
+reports work finished; only a fresh check can confirm recovery.
+
+For operators: set `NOTIFY_HERDER_ORIGIN` to Herder's exact HTTP(S) origin
+and `NOTIFY_HERDER_TOKEN_FILE` to a mounted file containing the raw bearer.
+Plain HTTP is accepted only for loopback, private addresses and cluster
+service names (one label, or ending in `.svc` or `.svc.cluster.local`); any
+other origin needs HTTPS. Without `NOTIFY_GPTADMIN_AGENT_JOBS_JSON` the origin
+alone enables direct diagnosis and remediation. `NOTIFY_HERDER_CONCURRENCY` defaults to
+two. Project diagnosis permissions remain separate. Herder chooses the model.
+Keep the executor callback credential separate from both producer credentials.
+
 ## What “wait for a response” means
 
 Creating an event returns `202 Accepted`: NoticePlace stored it, but a person

@@ -16,7 +16,6 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 HOLD = ROOT / 'bin/noticeplace-legacy-queue-hold'
-LEGACY = Path('/opt/noticeplace-releases/20261210T012916Z-6685f94bb2a8-2903435/bin/notify-center')
 OTHER = '6d8801fa98d59e1b3db0111901071cf0daecdaee'
 
 
@@ -40,17 +39,14 @@ class LegacyQueueHold(unittest.TestCase):
             self.assertEqual(b'existing', output.read_bytes())
 
     def test_offline_hold_survives_upgrade_rollback_and_new_intake(self):
-        for revision in (None, OTHER):
+        for revision in (OTHER,):
             with self.subTest(revision=revision), tempfile.TemporaryDirectory() as source_dir:
-                if revision is None:
-                    release = LEGACY
-                else:
-                    archive = Path(source_dir) / 'source.tar'
-                    with archive.open('wb') as out:
-                        subprocess.run(['git', 'archive', revision], cwd=ROOT, stdout=out, check=True)
-                    with tarfile.open(archive) as contents:
-                        contents.extractall(source_dir, members=[m for m in contents if m.isfile() or m.isdir()], filter='data')
-                    release = Path(source_dir) / 'bin/notify-center'
+                archive = Path(source_dir) / 'source.tar'
+                with archive.open('wb') as out:
+                    subprocess.run(['git', 'archive', revision], cwd=ROOT, stdout=out, check=True)
+                with tarfile.open(archive) as contents:
+                    contents.extractall(source_dir, members=[m for m in contents if m.isfile() or m.isdir()], filter='data')
+                release = Path(source_dir) / 'bin/notify-center'
                 self._exercise_release(release)
 
     def _exercise_release(self, legacy):

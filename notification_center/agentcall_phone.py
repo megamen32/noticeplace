@@ -11,6 +11,10 @@ import threading
 from typing import Any, Callable
 
 
+class CallNotAdmitted(RuntimeError):
+    """The gate says that it never dialled: a known outcome, not a doubtful one."""
+
+
 Requester = Callable[[str, bytes, float], bytes]
 
 
@@ -38,6 +42,10 @@ class AgentCallPhoneAdapter:
         self._socket_path = socket_path.strip()
         self._timeout_seconds = timeout_seconds
         self._requester = requester
+
+    @property
+    def socket_path(self) -> str:
+        return self._socket_path
 
     @property
     def can_phone_call(self) -> bool:
@@ -111,6 +119,9 @@ class AgentCallPhoneAdapter:
             raise RuntimeError("AgentCall bridge returned invalid JSON") from error
         if not isinstance(result, dict) or result.get("ok") is not True:
             reason = result.get("error") if isinstance(result, dict) else None
+            if (isinstance(result, dict) and result.get("admitted") is False
+                    and result.get("outcome") != "unknown"):
+                raise CallNotAdmitted(str(reason or "unknown error"))
             raise RuntimeError(f"AgentCall bridge rejected the call: {reason or 'unknown error'}")
         return result
 

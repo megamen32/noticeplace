@@ -28,7 +28,7 @@ from .core import (CONNECTION_TEST_EVENT, RECONCILIATION_PENDING,
                    AuthorizationError, IdempotencyConflict, NotificationCenter,
                    NotificationCenterError, ValidationError)
 from .gptadmin_phone import GptAdminPhoneAdapter
-from .gptadmin_agent import DirectHealthDiagnosisAdapter, DirectHealthRemediationAdapter, DurableHealthRemediationAdapter, GptAdminAgentJobAdapter
+from .gptadmin_agent import GptAdminAgentJobAdapter
 from .health_workflow import HealthWorkflow, TelegramHealthPlanCodec, health_plan_keyboard as health_plan_keyboard_cards, normalize_health_recommendation, sanitize_bounded_text, validate_health_plans
 from .instructions import noticeplace_instructions
 from .incident_call_chain import (destination_mismatch, expected_request_id,
@@ -176,7 +176,7 @@ def telegram_mode(incident: dict[str, Any]) -> str:
     executor.digest) is an owner-facing outcome and lands in «Уведомления»
     even though its severity is routine (order 23:55).
     """
-    if str(incident.get("event_type") or "") == "executor.digest":
+    if str(incident.get("event_type") or "") in {"executor.digest", "noticeplace.phone_line_down"}:
         return "notify"
     if str(incident.get("event_type") or "").startswith("health."):
         return "decisions"
@@ -189,7 +189,7 @@ def telegram_mode_for_payload(payload: Mapping[str, Any]) -> str:
     A question or plan keyboard makes the card a «Решения» card regardless of
     the incident severity: the owner must always see the buttons.
     """
-    if any(payload.get(key) for key in ("human_question", "choices", "health_plans", "health_session")):
+    if (payload.get('health_outcome') or {}).get('options') or any(payload.get(key) for key in ("human_question", "choices", "health_plans", "health_session")):
         return "decisions"
     # Exact existing-card outcomes pass the server-side admission gate and
     # remain notifications even when the old incident belonged to logs.
@@ -236,7 +236,7 @@ def telegram_inline_keyboard(action_codec: TelegramActionCodec, incident: dict[s
 
 
 def _health_plans_ready(payload: Mapping[str, Any]) -> bool:
-    """Require the exact three validated plans before a health card can send."""
+    """Require the validated plans before a health card can send."""
     try:
         validate_health_plans(payload.get("health_plans"))
     except ValidationError:
@@ -529,10 +529,12 @@ class TelegramSender:
         health_plans = payload.get('health_plans')
         choice_options = payload.get('choices')
         incident_card = (payload.get('target') or {}).get('incident_card')
+        missed = (payload.get('target') or {}).get('calls_missed')
         ai_card = payload.get('ai_card') if payload.get('health_session') else None
         card = incident_card if isinstance(incident_card, dict) else ai_card
+        if missed: card = None
         from .telegram_cleanup import should_delete
-        if should_delete(self._center, payload):
+        if not missed and should_delete(self._center, payload):
             if not isinstance(card, dict):
                 return {'cleanup_no_card': True, 'coalesced': True}
             if self._delete_message_best_effort(str(card['chat_id']), int(card['message_id'])):
@@ -548,7 +550,8 @@ class TelegramSender:
             raise RuntimeError('Telegram topic route is not configured')
         if mode == 'decisions' and self._action_codec is None:
             raise RuntimeError('Telegram decision delivery requires signed callback configuration')
-        text, action_keyboard = render(payload, self._action_codec)
+        text, action_keyboard = (missed, {}) if missed else render(payload, self._action_codec)
+        if missed: health_plans = None
         health_keyboard = None
         if isinstance(health_plans, list) and health_plans and incident.get('state') != 'resolved' and not payload.get('human_question'):
             if self._action_codec is None:
@@ -565,7 +568,7 @@ class TelegramSender:
             method = 'editMessageText'
         else:
             sound_key = 'telegram_critical_sound_enabled' if incident['severity'] in {'critical', 'emergency'} else 'telegram_routine_sound_enabled'
-            request_data['disable_notification'] = 'false' if setting(self._center, sound_key) else 'true'
+            request_data['disable_notification'] = 'false' if missed or (payload.get('target') or {}).get('owner_question') or setting(self._center, sound_key) else 'true'
             method = 'sendMessage'
         overflow_text = None
         data = urllib.parse.urlencode(request_data).encode()
@@ -631,7 +634,7 @@ class TelegramSender:
         if isinstance(health_plans, list):
             receipt["health_plan_ids"] = [
                 str(plan.get("plan_id") or "").strip()
-                for plan in health_plans[:3]
+                for plan in health_plans[:4]
                 if isinstance(plan, dict) and str(plan.get("plan_id") or "").strip()
             ]
             buttons = [
@@ -1525,7 +1528,7 @@ class DeliveryWorker:
                     from .incident_card import render, projection_key
                     owner = self._center.get_incident(self._center.telegram_card_owner(str(payload['incident']['id']))) or {}
                     text, keyboard = render(payload, getattr(self._telegram, '_action_codec', None))
-                    card = (payload.get('target') or {}).get('incident_card')
+                    card = None if delivery['delivery_key'].endswith(':calls-missed') else (payload.get('target') or {}).get('incident_card')
                     from .telegram_cleanup import should_delete
                     if card and not should_delete(self._center, payload) and not payload.get('health_plans') and owner.get('telegram_card_projection') == projection_key(text, keyboard):
                         self._center.complete_delivery(delivery['id'], 'sent', claimed_at=delivery.get('claimed_at'), attempt=delivery.get('attempt'),
@@ -1607,14 +1610,15 @@ class DeliveryWorker:
                   and call_chain_metadata(delivery)):
                 from .incident_call_chain import IncidentCallSender, fallback_evidence
                 adapter = self._matrix_call if delivery['channel']=='matrix.call' else self._telegram_call
-                if adapter is None: raise RuntimeError('incident call adapter is unavailable')
                 if not self._center.reserve_delivery_send(str(delivery['id']),float(delivery['claimed_at']),int(delivery['attempt'])):
                     return
                 call_reserved = True
                 reserved=self._center.reserved_call_delivery(
                     str(delivery['id']),float(delivery['claimed_at']),int(delivery['attempt']))
                 if reserved is None: return
-                if isinstance(adapter,IncidentCallSender):
+                if adapter is None and 'fenced_plan' not in call_chain_metadata(reserved):
+                    result={'answered':False,'ended':True,'safe_to_fallback':True,'status':'unavailable'}
+                elif isinstance(adapter,IncidentCallSender):
                     exact_payload=(self._center.delivery_payload(reserved)
                                    if 'fenced_plan' in (call_chain_metadata(reserved) or {}) else payload)
                     result=adapter.send_reserved(exact_payload,reserved)
@@ -1628,7 +1632,7 @@ class DeliveryWorker:
                     reason=('Подтверждено отсутствие допущенного звонка' if result.get('outcome')=='closed_without_admission'
                             else 'Звонок завершён без ответа')
                     outcome='failed'
-                else: outcome,reason='uncertain','Результат звонка неизвестен; повтор и переход к другому каналу остановлены'
+                else: outcome,reason='uncertain','Результат звонка неизвестен; повтор на этом канале остановлен'
                 self._center.complete_delivery(delivery['id'],outcome,reason,
                     claimed_at=delivery.get('claimed_at'),attempt=delivery.get('attempt'),result=result)
                 if outcome=='sent':
@@ -1678,8 +1682,8 @@ class DeliveryWorker:
                 ):
                     return
                 call_reserved = True
+                chain = call_chain_metadata(delivery)
                 if delivery["channel"] == "android.phone.call":
-                    chain = call_chain_metadata(delivery)
                     # A chain's exact completed predecessors already prove
                     # Matrix and Telegram did not deliver. The spoken incident
                     # goes in the phone call itself; don't make cellular
@@ -1707,6 +1711,11 @@ class DeliveryWorker:
                         delivery["id"], "uncertain", "Phone call outcome unknown; automatic redial suppressed",
                         claimed_at=delivery.get("claimed_at"), attempt=delivery.get("attempt"),
                     )
+                    return
+                if chain and isinstance(result, Mapping) and (result.get('answered',True) is not True or result.get('uncertain') or result.get('ok') is False):
+                    self._center.complete_delivery(delivery['id'], 'failed' if result.get('answered') is False and not result.get('uncertain') else 'uncertain',
+                        'Телефон не подтвердил ответ', claimed_at=delivery['claimed_at'], attempt=delivery['attempt'],
+                        result=result)
                     return
                 self._center.complete_delivery(
                     delivery["id"], "sent", claimed_at=delivery.get("claimed_at"), attempt=delivery.get("attempt"),
@@ -1758,11 +1767,6 @@ class DeliveryWorker:
                     )
                 else:
                     receipt = adapter.send(payload, str(delivery["delivery_key"]))
-                if job_name == 'health-diagnosis' and receipt.get('route_id') == 'noticeplace-direct-health-diagnosis':
-                    self._center.complete_delivery(delivery['id'], RECONCILIATION_PENDING,
-                        claimed_at=delivery.get('claimed_at'), attempt=delivery.get('attempt'),
-                        result=receipt, schedule_failure_neighbours=False)
-                    return
                 workflow_result = self._center.record_agent_job_result(
                     str(delivery["incident_id"]),
                     str(delivery["id"]),
@@ -1810,11 +1814,21 @@ class DeliveryWorker:
                     schedule_failure_neighbours=False,
                 )
                 return
+            from .agentcall_phone import CallNotAdmitted
+            if isinstance(error, CallNotAdmitted):
+                from .call_outcomes import refusal_receipt
+                self._center.complete_delivery(
+                    delivery['id'], 'failed', f'Звонка не было: {error}',
+                    claimed_at=delivery.get('claimed_at'), attempt=delivery.get('attempt'),
+                    result=refusal_receipt(str(delivery['channel']), error))
+                return
             if intended(delivery) or call_reserved:
+                from .call_outcomes import bridge_error
+                reason = bridge_error(error)
                 self._center.complete_delivery(delivery['id'],RECONCILIATION_PENDING if call_reserved else 'failed',
-                    'Звонок не подтверждён; автоматическое повторение остановлено',
+                    'Звонок не подтверждён: ' + reason,
                     claimed_at=delivery.get('claimed_at'),attempt=delivery.get('attempt'),
-                    result={'answered':None,'uncertain':True,'error':type(error).__name__})
+                    result={'answered':None,'uncertain':True,'error':reason})
                 return
             from .source_gate import HealthSourceGateBlocked
             if isinstance(error, HealthSourceGateBlocked):
@@ -1865,6 +1879,8 @@ class DeliveryWorker:
     def run_once(self) -> int:
         """Deliver a bounded batch and retry failures; returns claims processed."""
         self.replay_human_completions()
+        from .repair_pull_store import expire_leases
+        expire_leases(self._center)
         reconciled = self.reconcile_pending()
         # The task-question clock and durable controls use this existing worker
         # tick. Missing action-owner integration leaves revocation pending.
@@ -1876,6 +1892,8 @@ class DeliveryWorker:
 
     def reconcile_pending(self, limit: int = 20, channel_group: str = '') -> int:
         """Resolve persisted provider attempts through query-only adapters."""
+        from .reconciliation_policy import delays_for_channel, reconciliation_decision
+        import time
         resolved = 0
         adapters = {**self._call_adapters, **self._message_adapters,
                     **{f'gptadmin.agent:{name}': adapter for name, adapter in self._agent_jobs.items()}}
@@ -1886,7 +1904,27 @@ class DeliveryWorker:
             channels = [channel for channel in channels if channel.startswith('gptadmin.agent:')]
         elif channel_group == 'message':
             channels = [channel for channel in channels if not channel.startswith('gptadmin.agent:')]
-        for delivery in self._center.reconciliation_pending_deliveries(limit, channels):
+        for delivery in self._center.reconciliation_pending_deliveries(limit, channels, now=time.time()):
+            now = time.time()
+            previous_full = json.loads(delivery.get("result_json") or "{}")
+            if not isinstance(previous_full, Mapping):
+                previous_full = {}
+            meta = previous_full.get("_reconciliation", {}) if isinstance(previous_full, Mapping) else {}
+            checks = int(meta.get("checks", 0)) if isinstance(meta, Mapping) else 0
+            due, delay = reconciliation_decision(float(delivery["created_at"]), now, checks,
+                                                 delays_for_channel(str(delivery["channel"])))
+            if delay == 0:
+                self._center.complete_delivery(
+                    str(delivery["id"]), "failed",
+                    "Outcome never confirmed within 24 hours; delivery was not resent",
+                    reconciliation=True,
+                    schedule_failure_neighbours=False,
+                    result={**previous_full, "outcome": "unconfirmed"},
+                )
+                resolved += 1
+                continue
+            if not due:
+                continue
             channel = str(delivery["channel"])
             if channel in {'matrix.call','telegram.call'} and 'fenced_plan' in (call_chain_metadata(delivery) or {}):
                 # The synchronous fenced attempt never reopens a lost write;
@@ -1900,7 +1938,7 @@ class DeliveryWorker:
                 continue
             try:
                 payload = self._center.delivery_payload(delivery)
-                previous = json.loads(delivery.get("result_json") or "{}")
+                previous = {k: v for k, v in previous_full.items() if k != "_reconciliation"}
                 result = reconcile(payload, str(delivery["delivery_key"]), previous)
             except Exception as error:
                 _LOG.warning("delivery reconciliation failed (%s)", type(error).__name__)
@@ -1914,6 +1952,8 @@ class DeliveryWorker:
                 result = {**previous, **result}
             elif outcome == RECONCILIATION_PENDING:
                 result = {**previous, **result}
+            if outcome == RECONCILIATION_PENDING:
+                result["_reconciliation"] = {"checks": checks + 1, "next_at": now + delay}
             self._center.complete_delivery(
                 str(delivery["id"]), outcome,
                 str(result.get("reason") or "provider readback"),
@@ -1923,6 +1963,8 @@ class DeliveryWorker:
                 expected_result_json=delivery.get('result_json') if channel == 'gptadmin.agent:health-diagnosis' and previous.get('route_id') == 'noticeplace-direct-health-diagnosis' else None,
             )
             if outcome != RECONCILIATION_PENDING:
+                if outcome == 'sent' and call_chain_metadata(delivery) and (result.get('answered') or result.get('acknowledged')):
+                    self._center.acknowledge_if_active(delivery['incident_id'], str(result.get('actor') or channel))
                 resolved += 1
         return resolved
 
@@ -1935,6 +1977,11 @@ class DeliveryWorker:
                 retention_tick()
             except Exception as error:
                 _LOG.warning("history retention tick failed (%s)", type(error).__name__)
+        try:
+            from .phone_line import watch_tick
+            watch_tick(self._center, self._android_phone)
+        except Exception as error:
+            _LOG.warning("phone line check failed (%s)", type(error).__name__)
         return self._dispatch_task_controls()
 
     def _dispatch_task_controls(self, limit: int = 20) -> int:
@@ -2051,6 +2098,9 @@ def _bearer(handler: BaseHTTPRequestHandler) -> str:
     prefix, _, token = header.partition(" ")
     if prefix.lower() != "bearer" or not token:
         raise AuthorizationError("Bearer authorization is required")
+    if any(ord(char) < 32 for char in token):
+        # The store names itself with a control-character token; it never comes over HTTP.
+        raise AuthorizationError("Bearer authorization is malformed")
     return token
 
 
@@ -2337,7 +2387,7 @@ def deliver_human_completion(
     def read_task_receipt() -> dict[str, Any] | None:
         if not registry_request_id:
             return None
-        from .agent_job_helper import read_herder_human_request
+        from .herder_human_completion import read_herder_human_request
 
         try:
             record = read_herder_human_request(registry_request_id, runner)
@@ -2415,7 +2465,7 @@ def deliver_human_completion(
         return {"status": "retryable", "reason": "human completion route misconfigured"}
     if not center.claim_human_completion(request_id):
         return {"status": str(center.human_request_completion(request_id).get("state") or "unknown")}
-    from .agent_job_helper import NativeCompletionUnavailable, resume_bound_native_session
+    from .herder_human_completion import NativeCompletionUnavailable, resume_bound_native_session
 
     try:
         outcome = resume_bound_native_session(
@@ -3284,6 +3334,10 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                     return
                 token = _bearer(self)
                 body = _json_body(self)
+                if self.path.startswith('/v1/repair-jobs/'):
+                    from .repair_pull_http import handle as repair_pull
+                    self._reply(*repair_pull(center, token, self.path, body))
+                    return
                 if self.path == "/v1/events":
                     key = self.headers.get("Idempotency-Key") or ""
                     if body.get("action") == "resolve":
@@ -3852,7 +3906,7 @@ def call_adapters_from_environment(environment: Mapping[str, str] | None = None)
     environment = environment or os.environ
     raw = environment.get("NOTIFY_CALL_WEBHOOKS_JSON", "").strip()
     if not raw:
-        return {}
+        raw = '{}'
     try:
         configured = json.loads(raw)
     except json.JSONDecodeError as error:
@@ -3878,17 +3932,19 @@ def gptadmin_agent_jobs_from_environment() -> dict[str, Any]:
     if not raw:
         return {}
     try:
-        configured = json.loads(raw)
+        configured = json.loads(raw or '{}')
     except json.JSONDecodeError as error:
         raise RuntimeError("NOTIFY_GPTADMIN_AGENT_JOBS_JSON must be a JSON object") from error
     if not isinstance(configured, dict):
         raise RuntimeError("NOTIFY_GPTADMIN_AGENT_JOBS_JSON must be a JSON object")
-    result: dict[str, GptAdminAgentJobAdapter] = {}
+    result: dict[str, Any] = {}
     for job_id, value in configured.items():
         if not isinstance(job_id, str) or not isinstance(value, dict):
             raise RuntimeError("each GPTAdmin agent job must be a named object")
-        if job_id == 'health-diagnosis':
-            result[job_id] = DirectHealthDiagnosisAdapter()
+        if job_id in ('health-diagnosis', 'health-remediation'):
+            # Pulled over /v1/repair-jobs. A leftover setting must not stop alarms.
+            _LOG.warning(
+                "%s in NOTIFY_GPTADMIN_AGENT_JOBS_JSON is ignored: the repair worker pulls it", job_id)
             continue
         result[job_id] = GptAdminAgentJobAdapter(
             job_id,
@@ -3897,11 +3953,6 @@ def gptadmin_agent_jobs_from_environment() -> dict[str, Any]:
             float(value.get("timeout_seconds") or 90),
             float(value.get("poll_interval_seconds") or 1),
             float(value.get("stale_progress_seconds") or 120),
-        )
-    if "health-remediation" in result:
-        result["health-remediation"] = DurableHealthRemediationAdapter(
-            result["health-remediation"],
-            DirectHealthRemediationAdapter(),
         )
     return result
 

@@ -18,7 +18,7 @@ class DeadlineGroupReview(unittest.TestCase):
         deadline = center._connection.execute('SELECT MAX(verification_deadline) FROM incident_lifecycle').fetchone()[0]
         return incident_lifecycle.expire_verification_requests(center, now=deadline+1)
 
-    def test_deadline_reanchors_cancelled_never_dispatched_group_ticket(self):
+    def test_deadline_starts_no_repair_for_a_cancelled_group_ticket(self):
         fixture = self.fixture()
         latest, first = fixture.cancelled_shared_authority()
         center = fixture.center
@@ -27,8 +27,7 @@ class DeadlineGroupReview(unittest.TestCase):
         self.assertEqual(('cancelled',0,None,None), tuple(before))
         self.expire(center)
         rows = center._connection.execute("SELECT * FROM deliveries WHERE status='queued' AND json_type(target_json,'$.source_check_continuation')='object'").fetchall()
-        self.assertEqual(1, len(rows), 'dead verifier must continue the still-open peer after definite non-dispatch')
-        self.assertEqual(latest, rows[0]['incident_id'])
+        self.assertEqual([], rows, 'a silent verifier is no measured failure')
 
     def test_group_unknown_dispatch_history_never_replays(self):
         fixture = self.fixture()

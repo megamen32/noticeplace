@@ -40,6 +40,7 @@ HEALTH_THRESHOLD_KEYS = ("cpu_warn_percent", "ram_warn_percent", "disk_warn_perc
 MODEL_LOOKUP_INCIDENT_LIMIT = 200
 RUNTIME_SETTING_ENV = {
     "call_repeat_min_interval_seconds": "CALL_REPEAT_MIN_INTERVAL_SECONDS",
+    "call_uncertain_delay_seconds": "CALL_UNCERTAIN_DELAY_SECONDS",
     "matrix_call_critical_escalation_seconds": "MATRIX_CALL_CRITICAL_ESCALATION_SECONDS",
     "matrix_call_emergency_escalation_seconds": "MATRIX_CALL_EMERGENCY_ESCALATION_SECONDS",
     "android_phone_call_escalation_seconds": "ANDROID_PHONE_CALL_ESCALATION_SECONDS",
@@ -165,6 +166,7 @@ class AdminConfigStore:
                 "delete_resolved_telegram": cleanup_by_project.get(str(scope['project']), False),
             })
         health = self.health_dashboard()
+        from .open_incidents import console_overview
         return {
             "projects": sorted(projects, key=lambda item: item["project"]),
             "health_diagnosis_policies": self.health_diagnosis_policies(),
@@ -181,6 +183,7 @@ class AdminConfigStore:
             "health": health,
             "question_phone": self.question_phone_preferences(),
             "question_phone_actors": self.question_phone_actor_choices(),
+            **console_overview(self._consumer_notification_center(), now=time.time()),
         }
 
     def health_diagnosis_policies(self) -> list[dict[str, Any]]:
@@ -470,6 +473,7 @@ class AdminConfigStore:
         center = self._consumer_notification_center()
         env = parse_environment(self.primary_env)
         env.update(self._live_delivery_defaults())
+        env.setdefault('CALL_UNCERTAIN_DELAY_SECONDS', '180')
         env.setdefault("MATRIX_CALL_CRITICAL_ESCALATION_SECONDS", env.get("MATRIX_CALL_ESCALATION_SECONDS", "0"))
         result = {
             key: center.get_runtime_setting(key, "3600" if key == "call_repeat_min_interval_seconds" else env.get(env_key, "0")) or "0"
@@ -520,10 +524,9 @@ class AdminConfigStore:
             normalized = normalize_incident_model(value)
         except ValueError as error:
             raise ValidationError(str(error)) from error
-        from .herder_policy_client import HerderPolicyUnavailable
         try:
             write_incident_model(self._consumer_notification_center(), normalized, expected_revision)
-        except HerderPolicyUnavailable as error:
+        except ValueError as error:
             raise ValidationError(str(error)) from error
         self._audit({
             "timestamp": int(time.time()),

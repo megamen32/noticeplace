@@ -93,6 +93,7 @@ class SourceScopeMuteTest(unittest.TestCase):
             "VALUES ('fail2ban.server-100', 'me', ?, 1, 'legacy', 'exact')",
             (legacy_key,),
         )
+        self.center._connection.commit()
         repeat = self.center.create_event("producer", "ban-7", {
             "schema": "notify.event.v1", "project": "fail2ban.server-100", "recipient": "me",
             "kind": "incident", "severity": "notice", "title": "ban", "body": "b",

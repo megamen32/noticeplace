@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from notification_center.core import NotificationCenter
+from repair_pull_helpers import pull
 
 
 class QuietOperationsTests(unittest.TestCase):
@@ -61,7 +62,7 @@ class QuietOperationsTests(unittest.TestCase):
                              signal_type='route', correlation_id='route-episode')
         self.assertIsNone(result['initial_delivery_id'])
         self.assertIsNotNone(result['agent_job_delivery_id'])
-        self.assertEqual(1, len(self.center.claim_due_deliveries(channel_group='agent')))
+        self.assertEqual(1, len(pull(self.center)))
 
     def test_emergency_bypasses_old_scope_suppression(self):
         result = self.create(token='quiet', severity='emergency')
@@ -133,8 +134,8 @@ class QuietOperationsTests(unittest.TestCase):
         for number in range(3):
             self.create(key='post-'+str(number), event_type='health.degraded', source_id='route-probe',
                         host_id='router', signal_type='route', correlation_id='episode-'+str(number))
-            delivery = self.center.claim_due_deliveries(channel_group='agent')[0]
-            self.center.complete_delivery(delivery['id'], 'failed', error='agent job terminal failure')
+            delivery = pull(self.center)[0]
+            self.center.complete_delivery(delivery['job_id'], 'failed', error='agent job terminal failure')
         rows = self.center._connection.execute(
             "SELECT id,severity,occurrences FROM incidents WHERE event_type='executor.launch_failed'").fetchall()
         self.assertEqual(1, len(rows))

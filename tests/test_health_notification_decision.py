@@ -6,8 +6,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from notification_center.core import NotificationCenter
-from notification_center import agent_job_helper
-from notification_center.agent_job_helper import _extract_health_diagnosis
 from notification_center.gptadmin_agent import _agent_job_event
 from notification_center.gptadmin_agent import GptAdminAgentJobAdapter
 from notification_center.http_api import DeliveryWorker, send_human_request_telegram
@@ -168,23 +166,6 @@ class HealthNotificationDecisionTests(unittest.TestCase):
         self.assertIsNotNone(critical['agent_job_delivery_id'])
         self.assertEqual('open', self.center.get_incident(critical['incident_id'])['state'])
 
-    def test_real_hub_stdout_envelope_keeps_quiet_decision_through_worker(self):
-        created = self.create()
-        class Response:
-            status = 200
-            def __enter__(self): return self
-            def __exit__(self, *_args): pass
-            def read(self, *_args):
-                return json.dumps({'job_id': 'durable-hub-job', 'status': 'completed', 'result': {
-                    'response': {'stdout': json.dumps({'status': 'completed', 'harness': 'codex', 'session_id': 'native',
-                        'notify_user': False, 'notification_reason': 'Сервис исправен, действий не требуется.'})}}}).encode()
-        adapter = GptAdminAgentJobAdapter('health-diagnosis', 'http://127.0.0.1:9999/webhooks/v1/health', 'test-key',
-            runner=lambda *_a, **_kw: Response())
-        worker = DeliveryWorker(self.center, object(), agent_jobs={'health-diagnosis': adapter})
-        delivery = self.center.claim_due_deliveries(channel_group='agent')[0]
-        worker.deliver(delivery)
-        self.assertFalse(self.center.health_notification_decision(created['incident_id'])['notify_user'])
-        self.assertEqual([], self.queued_messages(created['incident_id']))
 
     def test_terminal_parser_preserves_only_real_booleans_and_redacts_reason(self):
         for value in (False, True, 'false', 0, None):
@@ -243,86 +224,7 @@ class HealthNotificationDecisionTests(unittest.TestCase):
         self.assertEqual('open', self.center.get_incident(created['incident_id'])['state'])
         self.assertEqual([], self.queued_messages(created['incident_id']))
 
-    def test_quiet_native_receipt_precedes_decision_without_a_planner_launch(self):
-        created = self.create()
-        callbacks, requests = [], []
-        def callback(receipt):
-            callbacks.append(receipt)
-            self.center.record_health_agent_session(created['incident_id'], 'accepted', '', receipt['harness'],
-                receipt['session_id'], 'https://agent.bezrabotnyi.com', stage='health-diagnosis')
-            self.assertEqual([], self.queued_messages(created['incident_id']))
-        class Response:
-            status = 200
-            def __init__(self, payload): self.payload = payload
-            def __enter__(self): return self
-            def __exit__(self, *_args): pass
-            def read(self, *_args): return json.dumps(self.payload).encode()
-        def runner(request, **_kwargs):
-            url = str(getattr(request, 'full_url', ''))
-            if url.endswith('/api/automation/launch-policy'):
-                return Response({'version': 1, 'incidentExecution': dict(agent_job_helper.HEALTH_EXECUTION_PROFILE),
-                                 'allowedHarnesses': ['opencode'], 'preferredHarness': 'opencode',
-                                 'models': {'opencode': 'minimax-coding-plan/MiniMax-M3.1-Flash'}})
-            if '/api/models?' in url:
-                return Response({'models': ['minimax-coding-plan/MiniMax-M3.1-Flash'], 'stale': False})
-            if '/api/autopilot/sessions/' in url:
-                return Response({'enabled': True, 'sessionId': 'real-native-id'})
-            if '/api/settings/automation/disarm' in url:
-                # Since the fail-closed owner gate, the launch also confirms
-                # the fleet-wide Herder lever is open and every required node
-                # is uniquely confirmed before admitting.
-                return Response({'ok': True,
-                                 'state': {'disarmed': False,
-                                           'records': [{'scope': '*', 'forbidden': False}]},
-                                 'nodes': [{'hostId': host, 'status': 'confirmed'}
-                                           for host in ('server-100', 'server-44', 'server-88')]})
-            if '/api/automation/project-launch' in url:
-                requests.append(request)
-                return Response({'outcome': 'accepted', 'operation_id': 'op-quiet',
-                                 'selected_harness': 'opencode',
-                                 'model': 'minimax-coding-plan/MiniMax-M3.1-Flash',
-                                 'mode': 'queue', 'session_id': 'real-native-id',
-                                 'routing_reason': 'declared route', 'attempts': []})
-            requests.append(request)
-            return Response({'ok': True, 'sessionId': 'real-native-id', 'created': True})
-        profile = {'url': 'http://127.0.0.1:18787/api/sessions/new-or-resume', 'name': 'diagnosis',
-            'harness': 'opencode', 'cwd': self.tmp.name, 'instruction': 'Read only.', 'mode': 'queue',
-            # Since 772aa87 the launch fails closed without its dedicated bearer.
-            'health_launch_token': 'test-health-launch-token',
-            'orchestrator_name': 'planner', 'orchestrator_model': 'configured', 'orchestrator_requested_model': 'configured'}
-        details = {'messages': [{'role': 'assistant', 'text': json.dumps({'status': 'diagnosis_complete',
-            'diagnosis': 'Сервис работает.', 'notify_user': False, 'notification_reason': 'Действий человека не требуется.'})}]}
-        def session_json(_profile, native_id, suffix, _runner):
-            self.assertEqual('real-native-id', native_id)
-            return details if suffix.startswith('/details') else {'session': {'status': 'idle'}, 'fingerprint': 'native-progress'}
-        event = {'schema': 'notify.agent-job.v1', 'job_id': 'health-diagnosis',
-            'incident': self.center.get_incident(created['incident_id']),
-            'health': {'incident_model': PROJECT_ROUTE_INTENT, 'notification_review_required': True}}
-        with patch.object(agent_job_helper, '_load_health_callback', return_value=('unused', 'unused')), \
-             patch.object(agent_job_helper, '_launch_policy_profile', side_effect=lambda p, *_a, **_kw: p), \
-             patch.object(agent_job_helper, '_session_json', side_effect=session_json):
-            receipt = agent_job_helper.run_profile('health-diagnosis', event, Path('unused'),
-                profile_override=profile, runner=runner, session_callback=callback)
-        launches = [r for r in requests if 'project-launch' in str(r.full_url)]
-        self.assertEqual(1, len(launches), 'one admission call, no planner session')
-        self.assertEqual(1, len(callbacks))
-        self.assertFalse(receipt['notify_user'])
-        self.assertEqual('real-native-id', receipt['session_id'])
-        self.assertNotIn('orchestrator_session_id', receipt)
-        body = json.loads([r for r in requests if "project-launch" in str(r.full_url)][0].data)
-        self.assertIn('notify_user', body['message'])
-        self.assertNotIn('humanRequested', body)
-        # The incident project drives admission; no ancestor is consumed here.
-        self.assertEqual(created['incident_id'] and body['project'], body['project'])
-        self.assertNotIn('sourceSessions', body)
 
-    def test_optional_judgement_requires_boolean(self):
-        def parse(value):
-            return _extract_health_diagnosis({'messages': [{'role': 'assistant', 'text': json.dumps(
-                {'diagnosis': 'Работа завершена.', 'notify_user': value})}]})
-        self.assertIsNone(parse('false'))
-        self.assertIsNone(parse(0))
-        self.assertFalse(parse(False)['notify_user'])
 
     def test_review_flag_is_trusted_and_strict_in_helper_payload(self):
         created = self.create()

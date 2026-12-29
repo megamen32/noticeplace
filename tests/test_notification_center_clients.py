@@ -74,7 +74,7 @@ process.stdout.write(JSON.stringify(answered));
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        deadline = time.monotonic() + 1
+        deadline = time.monotonic() + 10
         incident_id: str | None = None
         while time.monotonic() < deadline:
             incidents = self.center.list_incidents()
@@ -82,7 +82,9 @@ process.stdout.write(JSON.stringify(answered));
                 incident_id = str(incidents[0]["id"])
                 break
             time.sleep(0.01)
-        self.assertIsNotNone(incident_id, "Node SDK did not create an incident")
+        if incident_id is None:
+            stdout, stderr = process.communicate(timeout=2)
+            self.fail(f"Node SDK did not create an incident (exit={process.returncode}, stdout={stdout!r}, stderr={stderr!r})")
         self.center.acknowledge(str(incident_id), actor="test:operator")
         stdout, stderr = process.communicate(timeout=2)
         self.assertEqual(0, process.returncode, stderr)

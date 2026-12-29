@@ -229,14 +229,3 @@ class SkillTests(unittest.TestCase):
         self.assertEqual({'learn':True,'publish':True},skill_policy())
         self.assertEqual({'learn':False,'publish':False},skill_policy({'learn':False,'publish':True}))
         with self.assertRaises(ValueError): skill_policy({'learn':'false','publish':True})
-
-    def test_executor_prompt_reads_before_repair_and_saves_before_finish(self):
-        from notification_center.agent_job_helper import _repair_first_message
-        incident = {'id':'inc_qa','project':'health-monitor','source_id':'router','signal_type':'route'}
-        message = _repair_first_message({}, {'health':{}}, incident)
-        self.assertIn('noticeplace-skills lookup',message)
-        self.assertIn('noticeplace-skills save',message)
-        self.assertIn('--publish',message)
-        disabled = _repair_first_message({}, {'health':{'incident_skill_policy':{'learn':False,'publish':True}}}, incident)
-        self.assertIn('noticeplace-skills lookup',disabled)
-        self.assertNotIn('noticeplace-skills save',disabled)

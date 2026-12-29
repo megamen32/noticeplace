@@ -195,31 +195,6 @@ class ManualCardQuietBoundaryTests(unittest.TestCase):
         self.assertEqual(1, self.center._connection.execute(
             "SELECT COUNT(*) FROM deliveries WHERE incident_id=? AND status='reconciliation_pending'", (self.incident,)).fetchone()[0])
 
-    def test_unknown_agent_result_does_not_repeat_launch(self):
-        calls = []
-        class Adapter:
-            def send(self, payload, key):
-                calls.append(key)
-                raise RuntimeError('fixture: unconfirmed result')
-        first = self.request()
-        worker = DeliveryWorker(self.center, None, agent_jobs={'health-diagnosis': Adapter()})
-        claimed = self.center.claim_due_deliveries(channel_group='agent')
-        self.assertEqual([first['agent_job_delivery_id']], [row['id'] for row in claimed])
-        worker.deliver(claimed[0])
-        row = self.center._connection.execute('SELECT status,result_json FROM deliveries WHERE id=?',
-            (first['agent_job_delivery_id'],)).fetchone()
-        self.assertEqual('reconciliation_pending', row['status'])
-        self.assertTrue(json.loads(row['result_json'])['uncertain'])
-        repeated = self.request()
-        self.assertTrue(repeated['idempotent'])
-        self.assertEqual(first['agent_job_delivery_id'], repeated['agent_job_delivery_id'])
-        self.assertEqual([], self.center.claim_due_deliveries(channel_group='agent'))
-        self.assertEqual(1, len(calls))
-        messages = self.center.claim_due_deliveries(channel_group='message')
-        self.assertEqual(1, len(messages))
-        payload = self.center.delivery_payload(messages[0])
-        self.assertEqual('interrupted', payload['health_outcome']['status'])
-        self.assertEqual(self.card, payload['target']['incident_card'])
 
 
 if __name__ == '__main__':

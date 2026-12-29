@@ -521,7 +521,7 @@ def _history_health_plans_display(item: dict[str, Any]) -> str:
     if not isinstance(plans, list) or not plans:
         return ""
     labels = []
-    for plan in plans[:3]:
+    for plan in plans[:4]:
         if not isinstance(plan, dict):
             continue
         plan_id = html.escape(str(plan.get("plan_id") or ""))
@@ -557,6 +557,9 @@ def _incident_model_block(model: dict[str, Any], csrf: str) -> str:
     selection is never presented as a real run.
     """
     state = model if isinstance(model, dict) else {}
+    if state.get("managed_elsewhere"):
+        return ('<div id="health-model" class="model-choice"><h3>Модель анализа инцидентов</h3>'
+                f'<p class="hint">{html.escape(str(state["managed_elsewhere"]))}</p></div>')
     stored = str(state.get("stored") or "").strip()
     effective = str(state.get("effective") or state.get("value") or "").strip()
     default = str(state.get("default") or "").strip()
@@ -640,11 +643,36 @@ def _health_dashboard(health: dict[str, Any], csrf: str) -> str:
             continue
         incident = item.get("incident") if isinstance(item.get("incident"), dict) else {}
         plans = item.get("plans") if isinstance(item.get("plans"), list) else []
-        plan_titles = ", ".join(str(plan.get("title") or plan.get("plan_id") or "") for plan in plans[:3] if isinstance(plan, dict))
+        plan_titles = ", ".join(str(plan.get("title") or plan.get("plan_id") or "") for plan in plans[:4] if isinstance(plan, dict))
         incidents.append(f'<tr><td>{_history_incident_link(incident.get("id"))}<br><strong>{html.escape(str(incident.get("title") or "Health incident"))}</strong><br>{_badge(incident.get("state"), _STATE_BADGE_CLASSES)}</td><td>{html.escape(plan_titles or "—")}</td><td>{html.escape(_health_value(item.get("selection"), "plan_id"))}</td><td>{html.escape(_health_value(item.get("progress"), "step", "observed_state", "status"))}<br><span class="hint">{html.escape(_health_value(item.get("progress"), "evidence_refs", "evidence"))}</span></td><td>{html.escape(_health_value(item.get("verification"), "observed_state", "status", "healthy"))}<br><span class="hint">{html.escape(_health_value(item.get("verification"), "verification_id", "evidence"))}</span></td></tr>')
     integration = health.get("integration", {}) if isinstance(health, dict) else {}
     model_block = _incident_model_block(health.get("incident_model", {}) if isinstance(health, dict) else {}, csrf)
     return f'''<section id="health-dashboard" class="card health-hero"><div class="health-heading"><div class="card-head"><span class="eyebrow">Fleet operations</span><h2>Health dashboard</h2><p class="hint">Targets, active incidents, remediation receipts, and independent verification from the live NoticePlace store.</p></div><div class="status-card"><span class="pulse"></span>{html.escape(str(health.get("config_status") or "Monitor config unavailable"))}<br><small>NoticePlace {html.escape(str(integration.get("noticeplace") or "unknown"))} · monitor {html.escape(str(integration.get("fleet_monitor") or "unknown"))} · {html.escape(str(integration.get("targets") or 0))} targets</small></div></div>{model_block}<h3>Fleet targets</h3><div class="table-wrap"><table><tr><th>Target</th><th>CPU %</th><th>RAM %</th><th>Disk %</th><th>Log keywords</th></tr>{''.join(targets) or '<tr><td colspan="5">No fleet targets configured.</td></tr>'}</table></div><h3>Open health incidents</h3><div class="table-wrap"><table><tr><th>Incident</th><th>Latest plans</th><th>Selected</th><th>Progress</th><th>Verification</th></tr>{''.join(incidents) or '<tr><td colspan="5">No open health incidents.</td></tr>'}</table></div><details><summary>Edit monitor thresholds and log keywords</summary><p class="hint">Operator-owned file: <code>{html.escape(str(health.get("config_path") or ""))}</code>. Only bounded fleet targets, thresholds, and explicit log rules are accepted.</p><form class="health-config" method="post" action="/admin/health-settings"><input type="hidden" name="csrf" value="{html.escape(csrf)}"><textarea name="config_json" rows="18" spellcheck="false">{html.escape(str(health.get("config_json") or '{"targets": []}'))}</textarea><label><input type="checkbox" name="run_monitor" value="true"> Run health monitor once after save</label><button>Save health settings</button></form></details></section>'''
+
+
+def _incident_overview(snapshot: dict[str, Any]) -> str:
+    overview = snapshot.get("open_incident_overview", {})
+    broken_rows = "".join(
+        f'<li><strong>{html.escape(str(item.get("title") or "Без названия"))}</strong> · {html.escape(str(item.get("project") or ""))} · {"экстренно" if item.get("severity") == "emergency" else "критично"}</li>'
+        for item in overview.get("broken", [])[:100]) or '<li>Сейчас критичных проблем нет.</li>'
+    repeat_rows = "".join(
+        f'<li><strong>{html.escape(str(item["title"]))}</strong> · {int(item["count"])} раз · впервые {html.escape(_history_time_display(item["first_at"]))} · последний раз {html.escape(_history_time_display(item["last_at"]))}</li>'
+        for item in overview.get("repeated", [])[:100]) or '<li>Повторяющихся причин пока нет.</li>'
+    folded_count = int(overview.get("folded_count", 0))
+    folded_rows = ''.join(
+        f'<li>{html.escape(str(r.get("title") or "Без названия"))}'
+        + (f' · {html.escape(str(r["quiet_note"]))}' if r.get("quiet_note") else '') + '</li>'
+        for r in overview.get('folded', []))
+    weekly = ''
+    if week := snapshot.get('owner_week'):
+        average = week['average_repair_minutes']
+        duration = f'В среднем на устранение уходило {average:.1f} мин.' if average is not None else ''
+        causes = ', '.join(f'{r["title"]} ({r["count"]})' for r in week['repeated']) or 'нет'
+        outstanding = ', '.join(str(t) for t in week['unrepaired'][:10]) or 'нет'
+        weekly = (f'<h2>За последние семь дней</h2><p>Частые причины: {html.escape(causes)}.</p>'
+                  f'<p>Устранено: {week["resolved_count"]}. {duration}</p>'
+                  f'<p>Без подтверждения исправления ({week["unrepaired_count"]}): {html.escape(outstanding)}</p>')
+    return f'<section class="card" id="incident-overview" style="overflow-wrap:anywhere"><h2>Сейчас сломано</h2><ul>{broken_rows}</ul><h2>Повторяется</h2><ul>{repeat_rows}</ul><details><summary>Остальное — {folded_count}</summary><ul>{folded_rows}</ul></details>{weekly}</section>'
 
 
 def _dashboard(snapshot: dict[str, Any], csrf: str) -> str:
@@ -710,6 +738,7 @@ def _dashboard(snapshot: dict[str, Any], csrf: str) -> str:
     runtime_settings = snapshot.get("runtime_settings", {})
     setting_labels = {
         "call_repeat_min_interval_seconds": "Пауза между звонками об одной проблеме (сек.)",
+        "call_uncertain_delay_seconds": "Пауза до следующего канала при неизвестном исходе (сек.)",
         "matrix_call_critical_escalation_seconds": "Matrix critical call delay (s)",
         "matrix_call_emergency_escalation_seconds": "Matrix emergency call delay (s)",
         "android_phone_call_escalation_seconds": "Android phone call delay (s)",
@@ -766,6 +795,7 @@ document.getElementById('add-adapter-step').onclick = addStep;
 </script>"""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NoticePlace Admin</title><style>{_ADMIN_CSS}</style></head><body><header class="topbar"><span class="brand">NoticePlace <small>admin console</small></span><span class="shield">Protected operator route</span></header><main>
 <div class="page-head"><h1>NoticePlace</h1><a href="/admin/push/">Уведомления на этом устройстве</a><p>Producer scopes, delivery chains, and Telegram topics. Delivery credentials remain server-only.</p></div>
+{_incident_overview(snapshot)}
 {health_dashboard}
 <section class="card" id="telegram-cleanup"><div class="card-head"><h2>Удаление закрытых Telegram-карточек</h2><p class="hint">По умолчанию выключено для каждого проекта. После подтверждённого восстановления карточка удаляется из Telegram; история и результаты остаются в Notice Place. Общая карточка сохраняется, пока есть открытая проблема или вопрос. Включение также уберёт до 100 недавних закрытых карточек проекта. Сообщения старше 48 часов и неподтверждённые удаления сохраняются.</p></div>{cleanup_forms}</section>
 <section class="card" id="add-producer"><div class="card-head"><h2>Add producer</h2></div><form class="card-form" method="post" action="/admin/projects"><input type="hidden" name="csrf" value="{html.escape(csrf)}"><input required name="project" pattern="[A-Za-z0-9._-]+" placeholder="my-service"><select name="max_severity">{options}</select><button>Create one-time token</button></form></section>

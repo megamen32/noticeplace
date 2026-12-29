@@ -61,7 +61,7 @@ class BackupArtifactPublicationTests(unittest.TestCase):
 
 
 @unittest.skipUnless(MESH_STORE and DQLITE_UTILS,
-                     "set NOTICEPLACE_MESH_STORE_BINARY and NOTICEPLACE_DQLITE_UTILS for the real-tool integration")
+                     "requires the external mesh-store and dqlite-utils programs")
 class MeshBackupRestoreIntegration(unittest.TestCase):
     def test_real_tool_chain_and_historical_snapshot_restore_lineage(self) -> None:
         with tempfile.TemporaryDirectory(prefix="noticeplace-mesh-restore-") as tmp:
