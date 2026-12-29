@@ -4196,8 +4196,9 @@ class NotificationCenter:
             self._audit(str(row["incident_id"]), f"delivery_{outcome}", "worker", {"delivery_id": delivery_id, "error": safe_error})
             # A failed executor launch escalates regardless of the incident's
             # review state: the owner policy is about the executor, not the card.
+            # A receipt that merely ran out is no news about launches today.
             launch_failure = row if (outcome == "failed" and str(row["channel"]).startswith("gptadmin.agent:")
-                                     and safe_error) else None
+                                     and safe_error and not day_limit_end) else None
         if launch_failure:
             # A failed shared executor route is a platform emergency, outside
             # the scheduling transaction to respect the store lock.
