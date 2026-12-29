@@ -640,7 +640,7 @@ def _health_dashboard(health: dict[str, Any], csrf: str) -> str:
     return f'''<section id="health-dashboard" class="card health-hero"><div class="health-heading"><div class="card-head"><span class="eyebrow">Fleet operations</span><h2>Health dashboard</h2><p class="hint">Targets, active incidents, remediation receipts, and independent verification from the live NoticePlace store.</p></div><div class="status-card"><span class="pulse"></span>{html.escape(str(health.get("config_status") or "Monitor config unavailable"))}<br><small>NoticePlace {html.escape(str(integration.get("noticeplace") or "unknown"))} · monitor {html.escape(str(integration.get("fleet_monitor") or "unknown"))} · {html.escape(str(integration.get("targets") or 0))} targets</small></div></div>{model_block}<h3>Fleet targets</h3><div class="table-wrap"><table><tr><th>Target</th><th>CPU %</th><th>RAM %</th><th>Disk %</th><th>Log keywords</th></tr>{''.join(targets) or '<tr><td colspan="5">No fleet targets configured.</td></tr>'}</table></div><h3>Open health incidents</h3><div class="table-wrap"><table><tr><th>Incident</th><th>Latest plans</th><th>Selected</th><th>Progress</th><th>Verification</th></tr>{''.join(incidents) or '<tr><td colspan="5">No open health incidents.</td></tr>'}</table></div><details><summary>Edit monitor thresholds and log keywords</summary><p class="hint">Operator-owned file: <code>{html.escape(str(health.get("config_path") or ""))}</code>. Only bounded fleet targets, thresholds, and explicit log rules are accepted.</p><form class="health-config" method="post" action="/admin/health-settings"><input type="hidden" name="csrf" value="{html.escape(csrf)}"><textarea name="config_json" rows="18" spellcheck="false">{html.escape(str(health.get("config_json") or '{"targets": []}'))}</textarea><label><input type="checkbox" name="run_monitor" value="true"> Run health monitor once after save</label><button>Save health settings</button></form></details></section>'''
 
 
-def _dashboard(snapshot: dict[str, Any], csrf: str) -> str:
+def _incident_overview(snapshot: dict[str, Any]) -> str:
     overview = snapshot.get("open_incident_overview", {})
     broken_rows = "".join(
         f'<li><strong>{html.escape(str(item.get("title") or "Без названия"))}</strong> · {html.escape(str(item.get("project") or ""))} · {"экстренно" if item.get("severity") == "emergency" else "критично"}</li>'
@@ -649,8 +649,10 @@ def _dashboard(snapshot: dict[str, Any], csrf: str) -> str:
         f'<li><strong>{html.escape(str(item["title"]))}</strong> · {int(item["count"])} раз · впервые {html.escape(_history_time_display(item["first_at"]))} · последний раз {html.escape(_history_time_display(item["last_at"]))}</li>'
         for item in overview.get("repeated", [])[:100]) or '<li>Повторяющихся причин пока нет.</li>'
     folded_count = int(overview.get("folded_count", 0))
-    folded_rows = ''.join(f'<li>{html.escape(str(r.get("title") or "Без названия"))}</li>'
-                          for r in overview.get('folded', []))
+    folded_rows = ''.join(
+        f'<li>{html.escape(str(r.get("title") or "Без названия"))}'
+        + (f' · {html.escape(str(r["quiet_note"]))}' if r.get("quiet_note") else '') + '</li>'
+        for r in overview.get('folded', []))
     weekly = ''
     if week := snapshot.get('owner_week'):
         repairs = week['repair_minutes']
@@ -660,6 +662,10 @@ def _dashboard(snapshot: dict[str, Any], csrf: str) -> str:
         weekly = (f'<h2>За последние семь дней</h2><p>Частые причины: {html.escape(causes)}.</p>'
                   f'<p>Устранено: {len(repairs)}. {duration}</p>'
                   f'<p>Без подтверждения исправления ({len(week["unrepaired"])}): {html.escape(outstanding)}</p>')
+    return f'<section class="card" id="incident-overview" style="overflow-wrap:anywhere"><h2>Сейчас сломано</h2><ul>{broken_rows}</ul><h2>Повторяется</h2><ul>{repeat_rows}</ul><details><summary>Остальное — {folded_count}</summary><ul>{folded_rows}</ul></details>{weekly}</section>'
+
+
+def _dashboard(snapshot: dict[str, Any], csrf: str) -> str:
     health_dashboard = _health_dashboard(snapshot.get("health", {}), csrf)
     options = "".join(f'<option value="{severity}">{severity}</option>' for severity in SEVERITIES)
     project_rows = "".join(
@@ -772,7 +778,7 @@ document.getElementById('add-adapter-step').onclick = addStep;
 </script>"""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NoticePlace Admin</title><style>{_ADMIN_CSS}</style></head><body><header class="topbar"><span class="brand">NoticePlace <small>admin console</small></span><span class="shield">Protected operator route</span></header><main>
 <div class="page-head"><h1>NoticePlace</h1><a href="/admin/push/">Уведомления на этом устройстве</a><p>Producer scopes, delivery chains, and Telegram topics. Delivery credentials remain server-only.</p></div>
-<section class="card" id="incident-overview" style="overflow-wrap:anywhere"><h2>Сейчас сломано</h2><ul>{broken_rows}</ul><h2>Повторяется</h2><ul>{repeat_rows}</ul><details><summary>Остальное — {folded_count}</summary><ul>{folded_rows}</ul></details>{weekly}</section>
+{_incident_overview(snapshot)}
 {health_dashboard}
 <section class="card" id="telegram-cleanup"><div class="card-head"><h2>Удаление закрытых Telegram-карточек</h2><p class="hint">По умолчанию выключено для каждого проекта. После подтверждённого восстановления карточка удаляется из Telegram; история и результаты остаются в Notice Place. Общая карточка сохраняется, пока есть открытая проблема или вопрос. Включение также уберёт до 100 недавних закрытых карточек проекта. Сообщения старше 48 часов и неподтверждённые удаления сохраняются.</p></div>{cleanup_forms}</section>
 <section class="card" id="add-producer"><div class="card-head"><h2>Add producer</h2></div><form class="card-form" method="post" action="/admin/projects"><input type="hidden" name="csrf" value="{html.escape(csrf)}"><input required name="project" pattern="[A-Za-z0-9._-]+" placeholder="my-service"><select name="max_severity">{options}</select><button>Create one-time token</button></form></section>

@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import time
 from typing import Any
-from .open_incidents import DAY, incident_end
+from .open_incidents import DAY, incident_end, is_one_time_notice
 
 DEFAULT_RETENTION_DAYS = 7
 DEFAULT_BATCH_SIZE = 100
@@ -215,9 +215,7 @@ def close_silent_incidents(connection: Any, *, now: float | None = None, batch_s
             )
         incident_days, notice_hours = settings[project]
         silence, notice = incident_days * DAY, notice_hours * 3600
-        event_type = str(row['event_type'] or '').lower()
-        one_time = any(word in event_type for word in ('ban', 'message', 'report', 'notice'))
-        if one_time:
+        if is_one_time_notice(row['event_type'], row['severity']):
             row = dict(row)
             row['kind'] = 'notice'
         if incident_end(dict(row), now=moment, incident_silence=silence, notice_lifetime=notice) == 'затихло':

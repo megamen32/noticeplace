@@ -1887,7 +1887,7 @@ class DeliveryWorker:
 
     def reconcile_pending(self, limit: int = 20, channel_group: str = '') -> int:
         """Resolve persisted provider attempts through query-only adapters."""
-        from .reconciliation_policy import reconciliation_decision
+        from .reconciliation_policy import delays_for_channel, reconciliation_decision
         import time
         resolved = 0
         adapters = {**self._call_adapters, **self._message_adapters,
@@ -1906,7 +1906,8 @@ class DeliveryWorker:
                 previous_full = {}
             meta = previous_full.get("_reconciliation", {}) if isinstance(previous_full, Mapping) else {}
             checks = int(meta.get("checks", 0)) if isinstance(meta, Mapping) else 0
-            due, delay = reconciliation_decision(float(delivery["created_at"]), now, checks)
+            due, delay = reconciliation_decision(float(delivery["created_at"]), now, checks,
+                                                 delays_for_channel(str(delivery["channel"])))
             if delay == 0:
                 self._center.complete_delivery(
                     str(delivery["id"]), "failed",

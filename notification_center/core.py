@@ -815,7 +815,7 @@ class NotificationCenter:
                 self._connection, "incidents_open_dedup_scope", "incidents",
                 "CREATE UNIQUE INDEX incidents_open_dedup_scope "
                 "ON incidents(project, recipient, IFNULL(consumer_id, ''), dedup_key, IFNULL(correlation_id, '')) "
-                "WHERE state NOT IN ('resolved','discarded')",
+                "WHERE state NOT IN ('resolved','discarded','closed_silent')",
             )
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS incidents_health_episode "
@@ -2794,13 +2794,13 @@ class NotificationCenter:
                 existing = self._connection.execute(
                     "SELECT id FROM incidents WHERE project = ? AND recipient = ? "
                     "AND IFNULL(consumer_id, '') = IFNULL(?, '') AND dedup_key = ? "
-                    "AND correlation_id = ? AND state NOT IN ('resolved','discarded')",
+                    "AND correlation_id = ? AND state NOT IN ('resolved','discarded','closed_silent')",
                     (project, recipient, consumer_id, dedup_key, correlation_id),
                 ).fetchone()
             else:
                 existing = self._connection.execute(
                     "SELECT id FROM incidents WHERE project = ? AND recipient = ? "
-                    "AND IFNULL(consumer_id, '') = IFNULL(?, '') AND dedup_key = ? AND state NOT IN ('resolved','discarded')",
+                    "AND IFNULL(consumer_id, '') = IFNULL(?, '') AND dedup_key = ? AND state NOT IN ('resolved','discarded','closed_silent')",
                     (project, recipient, consumer_id, dedup_key),
                 ).fetchone()
             terminal = None
@@ -2832,11 +2832,18 @@ class NotificationCenter:
                      ingress.get("source_ip"), ingress.get("proxy_ip"), ingress.get("forwarded_for"), consumer_id),
                 )
                 self._audit(incident_id, "incident_created", "producer", {"dedup_key": dedup_key})
+                silent = self._connection.execute(
+                    "SELECT id FROM incidents WHERE project = ? AND recipient = ? AND IFNULL(consumer_id, '') = IFNULL(?, '') "
+                    "AND dedup_key = ? AND state = 'closed_silent' AND id != ? ORDER BY resolved_at DESC, rowid DESC LIMIT 1",
+                    (project, recipient, consumer_id, dedup_key, incident_id)).fetchone()
+                if silent is not None:
+                    self._audit(incident_id, "incident_returned_after_silence", "producer",
+                                {"dedup_key": dedup_key, "previous_incident_id": str(silent["id"])})
                 if parent_incident_id:
                     self._audit(incident_id, "incident_child_linked", "producer", {"parent_incident_id": parent_incident_id, "parent_event_id": parent_event_id})
             elif existing is not None:
                 incident_id = str(existing["id"])
-                self._connection.execute("UPDATE incidents SET occurrences = occurrences + 1, title = ?, body = ?, operator_note = ?, state = CASE WHEN state='closed_silent' THEN 'open' ELSE state END, resolved_at = CASE WHEN state='closed_silent' THEN NULL ELSE resolved_at END, updated_at = ? WHERE id = ?", (str(event["title"]), str(event.get("body") or ""), str(event.get("operator_note") or "").strip() or None, now, incident_id))
+                self._connection.execute("UPDATE incidents SET occurrences = occurrences + 1, title = ?, body = ?, operator_note = ?, updated_at = ? WHERE id = ?", (str(event["title"]), str(event.get("body") or ""), str(event.get("operator_note") or "").strip() or None, now, incident_id))
                 self._audit(incident_id, "incident_repeated", "producer", {"dedup_key": dedup_key})
             else:
                 incident_id = str(terminal["id"])
@@ -3088,33 +3095,33 @@ class NotificationCenter:
                 if scoped_consumer:
                     row = self._connection.execute(
                         "SELECT id, severity FROM incidents WHERE project = ? AND recipient = ? AND dedup_key = ? "
-                        "AND IFNULL(consumer_id, '') = ? AND correlation_id = ? AND state NOT IN ('resolved','discarded')",
+                        "AND IFNULL(consumer_id, '') = ? AND correlation_id = ? AND state NOT IN ('resolved','discarded','closed_silent')",
                         (project, recipient, dedup_key, scoped_consumer, correlation_id),
                     ).fetchone()
                 else:
                     row = self._connection.execute(
                         "SELECT id, severity FROM incidents WHERE project = ? AND recipient = ? AND dedup_key = ? "
-                        "AND correlation_id = ? AND state NOT IN ('resolved','discarded')",
+                        "AND correlation_id = ? AND state NOT IN ('resolved','discarded','closed_silent')",
                         (project, recipient, dedup_key, correlation_id),
                     ).fetchone()
                 if row is None:
                     if scoped_consumer:
                         conflicting = self._connection.execute(
                             "SELECT id FROM incidents WHERE project = ? AND recipient = ? AND dedup_key = ? "
-                            "AND IFNULL(consumer_id, '') = ? AND state NOT IN ('resolved','discarded') LIMIT 1",
+                            "AND IFNULL(consumer_id, '') = ? AND state NOT IN ('resolved','discarded','closed_silent') LIMIT 1",
                             (project, recipient, dedup_key, scoped_consumer),
                         ).fetchone()
                     else:
                         conflicting = self._connection.execute(
                             "SELECT id FROM incidents WHERE project = ? AND recipient = ? AND dedup_key = ? "
-                            "AND state NOT IN ('resolved','discarded') LIMIT 1",
+                            "AND state NOT IN ('resolved','discarded','closed_silent') LIMIT 1",
                             (project, recipient, dedup_key),
                         ).fetchone()
                     if conflicting is not None:
                         raise ValidationError("health recovery correlation_id does not match an active episode")
             else:
                 row = self._connection.execute(
-                    "SELECT id, severity FROM incidents WHERE project = ? AND recipient = ? AND dedup_key = ? AND state NOT IN ('resolved','discarded')",
+                    "SELECT id, severity FROM incidents WHERE project = ? AND recipient = ? AND dedup_key = ? AND state NOT IN ('resolved','discarded','closed_silent')",
                     (project, recipient, dedup_key),
                 ).fetchone()
             event_id = f"evt_{uuid.uuid4().hex}"
@@ -5726,7 +5733,7 @@ class NotificationCenter:
                 with self._connection:
                     selection = self._connection.execute(
                         "INSERT INTO health_plan_selections(incident_id, plan_id, idempotency_key, created_at) "
-                        "SELECT id, ?, ?, ? FROM incidents WHERE id=? AND state NOT IN ('resolved','discarded')",
+                        "SELECT id, ?, ?, ? FROM incidents WHERE id=? AND state NOT IN ('resolved','discarded','closed_silent')",
                         (safe_plan, idempotency_key, time.time(), incident_id),
                     )
                     if selection.rowcount != 1:
@@ -6285,8 +6292,11 @@ class NotificationCenter:
                 "updated_at": float(row["updated_at"] or 0),
                 "resolved_at": float(row["resolved_at"]) if row["resolved_at"] else None,
             })
-        from .open_incidents import project_open_incidents
-        triage = project_open_incidents([dict(item, occurrences=row['occurrences']) for item, row in zip(items, rows)])
+        from .open_incidents import broken_window_seconds, project_open_incidents
+        with self._lock:
+            window = broken_window_seconds(self._read_connection)
+        triage = project_open_incidents([dict(item, occurrences=row['occurrences']) for item, row in zip(items, rows)],
+                                        now=time.time(), broken_window=window)
         triage["folded_count"] += max(0, int(total) - len(items))
         return {
             "schema": "noticeplace.incident.context.v1", "project": str(project),

@@ -114,6 +114,40 @@ class ChainTests(unittest.TestCase):
         self.assertEqual('reconciliation_pending', self.center._connection.execute(
             'SELECT status FROM deliveries WHERE id=?', (delivery_id,)).fetchone()[0])
 
+    def test_signal_returning_after_silent_close_alerts_again_as_a_new_incident(self):
+        from notification_center import web_push
+        from notification_center.retention import close_silent_incidents
+        with patch.dict('os.environ', {'NOTIFY_PUSH_KEY': 'fixture-key', 'NOTIFY_PUSH_OWNER': 'me'}), \
+                patch.object(web_push, 'config', return_value={'enabled': True}):
+            with self.center._connection:
+                self.center._connection.execute(
+                    "INSERT INTO push_subscriptions VALUES ('device-1','me','https://push.example/x','{}',1)")
+            first = self.start()
+            first_keys = {r[0] for r in self.center._connection.execute(
+                'SELECT delivery_key FROM deliveries WHERE incident_id=?', (first,))}
+            self.assertIn(f'{first}:telegram.main:initial', first_keys)
+            with self.center._connection:
+                self.center._connection.execute('UPDATE incidents SET updated_at=1 WHERE id=?', (first,))
+            self.assertEqual(1, close_silent_incidents(self.center._connection, now=1 + 8 * 86400))
+            self.assertEqual('closed_silent', self.center.get_incident(first)['state'])
+            second = self.start(key='after-silence')
+        self.assertNotEqual(first, second)
+        self.assertEqual('closed_silent', self.center.get_incident(first)['state'])
+        fresh = self.center.get_incident(second)
+        self.assertEqual(('open', 1), (fresh['state'], fresh['occurrences']))
+        channels = {(r['channel'], r['delivery_key']) for r in self.center._connection.execute(
+            'SELECT channel, delivery_key FROM deliveries WHERE incident_id=?', (second,))}
+        self.assertIn(('telegram.main', f'{second}:telegram.main:initial'), channels)
+        self.assertIn(('web.push', f'{second}:web.push:open:device-1'), channels)
+        self.assertEqual(['matrix.call'], [r['channel'] for r in self.rows() if r['incident_id'] == second])
+        self.step()
+        self.assertEqual(['matrix'], self.calls)
+        link = self.center._connection.execute(
+            "SELECT payload_json FROM audit_events WHERE incident_id=? AND type='incident_returned_after_silence'",
+            (second,)).fetchone()
+        self.assertIsNotNone(link)
+        self.assertEqual(first, json.loads(link[0])['previous_incident_id'])
+
     def test_serial_fallback_uses_one_episode_and_retains_phone_ack_receipt(self):
         self.start();self.assertEqual(['matrix.call'],[r['channel'] for r in self.rows()])
         self.step();self.assertEqual(['matrix'],self.calls)

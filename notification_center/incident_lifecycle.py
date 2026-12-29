@@ -615,7 +615,7 @@ def finish(center, token, incident_id, key, body):
         # session must not acquire a fabricated executor attempt. Source authority
         # is never copied; every admitted episode keeps its original principal.
         peers = center._connection.execute('''SELECT l.* FROM incident_lifecycle l
-          JOIN incidents i ON i.id=l.incident_id WHERE l.group_key=? AND i.state NOT IN ('resolved','discarded') ''', (row['group_key'],)).fetchall()
+          JOIN incidents i ON i.id=l.incident_id WHERE l.group_key=? AND i.state NOT IN ('resolved','discarded','closed_silent') ''', (row['group_key'],)).fetchall()
         eligible = [row]
         for peer in peers:
             if peer['incident_id'] == incident_id:
@@ -710,7 +710,7 @@ def due_checks_page(center, token, project, source_id, limit=20, cursor=None, wa
             params.extend(verification_consumer_ids)
         sql = ("SELECT l.* FROM incident_lifecycle l JOIN incidents i ON i.id=l.incident_id "
                "WHERE i.project=? AND l.source_id=? AND (" + source_identity + ") "
-               "AND i.state NOT IN ('resolved','discarded') AND l.verification_state IN ('due','unknown','degraded','recovering') "
+               "AND i.state NOT IN ('resolved','discarded','closed_silent') AND l.verification_state IN ('due','unknown','degraded','recovering') "
                "AND (l.executor_principal IS NULL OR l.executor_principal!=?) "
                "AND l.verification_due<=?")
         params.extend([authenticated, time.time()])

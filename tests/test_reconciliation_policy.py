@@ -135,3 +135,17 @@ class ReconciliationPolicyTests(unittest.TestCase):
             self.assertEqual('failed', center._connection.execute('SELECT status FROM deliveries WHERE id=?',(delivery_id,)).fetchone()[0])
             self.assertEqual(0, center._connection.execute("SELECT count(*) FROM deliveries WHERE delivery_key LIKE '%:calls-missed'").fetchone()[0])
 
+
+
+class AgentJobCadenceTests(unittest.TestCase):
+    def test_running_agent_job_is_read_every_few_seconds_within_a_day(self):
+        from notification_center.reconciliation_policy import AGENT_JOB_DELAYS
+        created = 1000.0
+        for checks in range(1, 200):
+            due_at = created + AGENT_JOB_DELAYS[0] * checks
+            self.assertEqual((False, 5), reconciliation_decision(created, due_at - 1, checks, AGENT_JOB_DELAYS))
+            self.assertEqual((True, 5), reconciliation_decision(created, due_at, checks, AGENT_JOB_DELAYS))
+        self.assertEqual((False, 0), reconciliation_decision(created, created + 86400, 3, AGENT_JOB_DELAYS))
+
+    def test_message_and_call_readback_keeps_the_long_pause(self):
+        self.assertEqual((False, 300), reconciliation_decision(0.0, 30.0, 2))
