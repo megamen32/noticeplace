@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Fail closed until delivery-writer exclusion is independently verifiable."""
+import json
+import sys
+
+
+def main():
+    print(json.dumps({"schema": "noticeplace.transition-gate.v1", "decision": "blocked",
+                      "reasons": ["writer_exclusion_unverified", "unknown_deliveries_preserved"]}))
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -29,6 +29,8 @@ Commands:
   install       Install a versioned release; start when configuration is ready
   upgrade       Install a new release while preserving configuration and data
   stage         Verify and stage a release without switching or restarting
+  passive-activate  Activate a staged passive API in an isolated root
+  passive-rollback  Restore the isolated root before passive activation
   enable-api-rollout  Install and enable the quorum-coordinated API updater
   rollback      Switch to the previous managed release
   start         Enable and start the two persistent NoticePlace services
@@ -333,6 +335,78 @@ lock_local_deploy() {
     flock -n "$DEPLOY_LOCK" || die "another API change is in progress on this host"
 }
 
+passive_lock() {
+    [[ -n "$DESTDIR" && $NO_START == 1 ]] || die "passive activation is available only in an isolated root with --no-start"
+    mkdir -p -- "$DESTDIR/var/lib/noticeplace-api-rollout"
+    exec {PASSIVE_LOCK}>"$DESTDIR/var/lib/noticeplace-api-rollout/tick.lock"
+    flock -n "$PASSIVE_LOCK" || die "API rollout tick is in progress"
+}
+passive_paths() {
+    PASSIVE_PATHS=("$APP_ROOT" "$STATE_ROOT/current-release" "$(at_root /opt/noticeplace-api-rollout)"
+        "$SYSTEMD_ROOT/noticeplace-passive-api.service"
+        "$SYSTEMD_ROOT/noticeplace-api-rollout.service.d/99-passive.conf")
+}
+passive_restore() {
+    local backup=$1 i path
+    for i in "${!PASSIVE_PATHS[@]}"; do
+        path=${PASSIVE_PATHS[$i]}
+        rm -f -- "$path" || return 1
+        if [[ -e "$backup/$i" || -L "$backup/$i" ]]; then
+            mkdir -p -- "$(dirname -- "$path")" || return 1
+            cp -a -- "$backup/$i" "$path" || return 1
+        fi
+    done
+}
+passive_activate() (
+    need_root
+    passive_lock
+    local expected=${NOTICEPLACE_EXPECTED_RELEASE:-} staged=${NOTICEPLACE_STAGED_RELEASE:-} backup="$STATE_ROOT/passive-backup" i
+    [[ -L "$APP_ROOT" && -n "$expected" && $(readlink "$APP_ROOT") == "$expected" ]] || die "active release changed or expected release missing"
+    [[ -n "$staged" && "$staged" != "$expected" && -d "$staged" && -f "$staged/.noticeplace-release" && "$(dirname -- "$staged")" == "$RELEASE_ROOT" && ! -L "$staged" ]] || die "invalid staged release"
+    [[ ! -e "$backup" ]] || die "passive activation backup already exists"
+    passive_paths
+    mkdir -p -- "$backup"
+    for i in "${!PASSIVE_PATHS[@]}"; do
+        if [[ -e "${PASSIVE_PATHS[$i]}" || -L "${PASSIVE_PATHS[$i]}" ]]; then
+            cp -a -- "${PASSIVE_PATHS[$i]}" "$backup/$i"
+        fi
+    done
+    printf '%s\n' "$staged" >"$backup/activated-release"
+    trap 'status=$?; if (( status != 0 )); then passive_restore "$backup" || printf "passive rollback failed; backup retained at %s\n" "$backup" >&2; fi' EXIT
+    set_active_release "$staged"
+    atomic_link "$staged" "$(at_root /opt/noticeplace-api-rollout)"
+    mkdir -p -- "$SYSTEMD_ROOT/noticeplace-api-rollout.service.d"
+    cat >"$SYSTEMD_ROOT/noticeplace-passive-api.service" <<EOF
+[Unit]
+Description=Notice Place non-authoritative passive API
+[Service]
+User=notification-center
+Environment=NOTIFY_CENTER_ROLE=passive
+Environment=NOTIFY_CENTER_HOST=127.0.0.1
+Environment=NOTIFY_CENTER_DB=/var/lib/noticeplace-passive/noticeplace.sqlite3
+StateDirectory=noticeplace-passive
+WorkingDirectory=/opt/noticeplace
+ExecStart=/usr/bin/python3 /opt/noticeplace/bin/notify-center
+EOF
+    cat >"$SYSTEMD_ROOT/noticeplace-api-rollout.service.d/99-passive.conf" <<'EOF'
+[Service]
+Environment=NOTICEPLACE_ROLLOUT_ROLE=passive
+EOF
+    trap - EXIT
+    printf 'Activated passive API in isolated root.\n'
+)
+passive_rollback() {
+    passive_lock
+    local backup="$STATE_ROOT/passive-backup" staged
+    [[ -f "$backup/activated-release" ]] || die "no passive activation backup"
+    staged=$(cat "$backup/activated-release")
+    [[ ( ! -e "$APP_ROOT" && ! -L "$APP_ROOT" ) || ( -L "$APP_ROOT" && ( $(readlink "$APP_ROOT") == "$staged" || $(readlink "$APP_ROOT") == "$(readlink "$backup/0")" ) ) ]] || die "active release changed after passive activation"
+    passive_paths
+    passive_restore "$backup" || die "passive rollback failed; backup retained"
+    rm -f -- "$backup/activated-release" "$backup/0" "$backup/1" "$backup/2" "$backup/3" "$backup/4"
+    rmdir -- "$backup"
+    printf 'Restored isolated state before passive activation.\n'
+}
 enable_api_rollout() {
     need_root
     mesh_api_alias || die "API rollout requires the existing NoticePlace mesh unit"
@@ -452,6 +526,8 @@ done
 case "$COMMAND" in
     install|upgrade) install_release ;;
     stage) stage_candidate ;;
+    passive-activate) passive_activate ;;
+    passive-rollback) passive_rollback ;;
     enable-api-rollout) enable_api_rollout ;;
     rollback) rollback_release ;;
     start) need_root; daemon_reload; start_services ;;
