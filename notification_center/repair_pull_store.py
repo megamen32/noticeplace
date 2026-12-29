@@ -123,6 +123,7 @@ def _job(center, row, lease) -> dict[str, Any]:
     if model and not model.startswith('project:'):
         job['model'] = model
     others = [rule.incident_facts(center.get_incident(i)) for i in batch.members(db, row['incident_id'])]
+    others = [f for f in others if f['state'] in ('open', 'acknowledged', 'snoozed')]
     if others:
         job['also'] = [{k: f[k] for k in ('id', 'title', 'severity', 'source_id', 'host_id') if k in f} for f in others]
     job['prompt'] = (rule.prompt(job_kind, facts, plan=plan, diagnosis=diagnosis, continuation=continuation)
@@ -160,6 +161,11 @@ def claim(center, worker: Mapping[str, Any], body: Mapping[str, Any], now: float
             rows.append(row)
         for row, joined in _handouts(db, rows, now):
             if not claim_allowed(center, row, now):
+                if _delivery(db, row['id'])['status'] == 'cancelled':
+                    # Too late for all of them: the message about the first one is enough.
+                    batch.join(db, row['incident_id'], joined, now)
+                    _stopped_together(center, row['incident_id'], batch.members(db, row['incident_id']))
+                    batch.forget(db, row['incident_id'])
                 continue
             receipt = {'route_id': rule.ROUTE_ID, 'status': 'running', 'worker': worker['worker']}
             moved = db.execute('''UPDATE deliveries SET status='sending', claimed_at=?, attempt=attempt+1,
@@ -182,7 +188,7 @@ def claim(center, worker: Mapping[str, Any], body: Mapping[str, Any], now: float
 
 def _handouts(db, rows, now: float):
     """The queue as jobs: each with the other queued jobs that go out together with it."""
-    busy, seen = batch.busy_projects(db), set()
+    busy, seen = batch.busy_projects(db), batch.running(db, rule.DIAGNOSIS)
     waiting = batch.joined_incidents(db)
     rows = [r for r in rows if r['incident_id'] not in waiting]
     for row in rows:
@@ -412,7 +418,8 @@ def expire_leases(center, now: float | None = None) -> int:
                 others = batch.members(db, lease['incident_id'])
                 notify(center, lease['incident_id'], batch.shared_summary(rule.DID_NOT_FINISH, batch.titles(db, others)))
                 _stopped_together(center, lease['incident_id'], others)
-                batch.forget(db, lease['incident_id'])
+                if not lease['session_json']:  # a session may still send its late report for all
+                    batch.forget(db, lease['incident_id'])
             changed += decision is not None
     return changed
 

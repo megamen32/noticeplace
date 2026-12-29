@@ -38,7 +38,7 @@ def group_key(row: Mapping[str, Any], continuation: Mapping[str, Any] | None, di
         return None
     if ':source-check:' in row['delivery_key']:
         session = (continuation or {}).get('session_id')
-        return (row['project'], 'session', session) if session else None
+        return (row['project'], 'session', (continuation or {}).get('harness'), session) if session else None
     return (row['project'], 'new')
 
 
@@ -92,10 +92,10 @@ def joined_incidents(db) -> set[str]:
 
 
 def members(db, lead_incident: str) -> list[str]:
-    """The joined incidents that are still open."""
+    """All joined incidents, healed ones too: a repeated report must say the same words."""
     return [row[0] for row in db.execute('''SELECT m.incident_id FROM repair_pull_members m
-        JOIN incidents i ON i.id=m.incident_id WHERE m.lead_incident=? AND i.state IN ('open','acknowledged','snoozed')
-        ORDER BY i.created_at, m.incident_id''', (lead_incident,))]
+        JOIN incidents i ON i.id=m.incident_id WHERE m.lead_incident=? ORDER BY i.created_at, m.incident_id''',
+        (lead_incident,))]
 
 
 def titles(db, incidents: Sequence[str]) -> list[str]:
@@ -127,6 +127,14 @@ def busy_projects(db) -> set[str]:
     return {row[0] for row in db.execute('''SELECT DISTINCT i.project FROM repair_pull_members m
         JOIN incidents i ON i.id=m.lead_incident JOIN deliveries d ON d.incident_id=m.lead_incident
         WHERE d.status='sending' AND d.channel LIKE 'gptadmin.agent:%' ''')}
+
+
+def running(db, diagnosis: str) -> set[tuple]:
+    """Sessions that already work on a continuation: one at a time in a session."""
+    rows = db.execute('''SELECT d.channel, d.delivery_key, d.target_json, i.project FROM deliveries d
+        JOIN incidents i ON i.id=d.incident_id WHERE d.channel=? AND d.status='sending' ''', (diagnosis,)).fetchall()
+    keys = {group_key(row, continuation_of(row), diagnosis) for row in rows}
+    return {key for key in keys if key and key[1] == 'session'}
 
 
 def continuation_of(row: Mapping[str, Any]) -> dict[str, Any]:
