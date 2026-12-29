@@ -123,7 +123,9 @@ class IncidentCardDeliveryTests(unittest.TestCase):
         self.assertEqual(members[0]['incident_id'],self.center.telegram_card_owner(members[1]['incident_id']))
         self.center.acknowledge(members[0]['incident_id'],'human')
         self.assertEqual('open',self.center.get_incident(members[1]['incident_id'])['state'])
-        claimed = pull(self.center)
+        # Three open incidents are a mass failure (test_repair_batch.py); here they go one by one.
+        with patch('notification_center.repair_batch.MASS', 99):
+            claimed = pull(self.center)
         self.assertEqual(2, len({d['incident']['id'] for d in claimed}))
         self.assertEqual(1, self.center._connection.execute("SELECT count(*) FROM deliveries WHERE channel LIKE 'gptadmin.agent:%' AND status='queued'").fetchone()[0])
         self.center.set_incident_notifications_muted(members[0]['incident_id'],True,'human')

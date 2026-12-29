@@ -14,6 +14,7 @@ import secrets
 import time
 from typing import Any, Mapping
 
+from . import repair_batch as batch
 from . import repair_pull as rule
 
 _LOG = logging.getLogger(__name__)
@@ -29,6 +30,7 @@ _SCHEMA = (
     '''CREATE TABLE IF NOT EXISTS repair_pull_claims (
         worker TEXT NOT NULL, request_key TEXT NOT NULL, delivery_id TEXT NOT NULL,
         created_at REAL NOT NULL, PRIMARY KEY (worker, request_key))''',
+    batch.SCHEMA,
 )
 
 
@@ -120,7 +122,12 @@ def _job(center, row, lease) -> dict[str, Any]:
     model = str(target.get('incident_model') or '')
     if model and not model.startswith('project:'):
         job['model'] = model
-    job['prompt'] = rule.prompt(job_kind, facts, plan=plan, diagnosis=diagnosis, continuation=continuation)
+    others = [rule.incident_facts(center.get_incident(i)) for i in batch.members(db, row['incident_id'])]
+    others = [f for f in others if f['state'] in ('open', 'acknowledged', 'snoozed')]
+    if others:
+        job['also'] = [{k: f[k] for k in ('id', 'title', 'severity', 'source_id', 'host_id') if k in f} for f in others]
+    job['prompt'] = (rule.prompt(job_kind, facts, plan=plan, diagnosis=diagnosis, continuation=continuation)
+                     + batch.brief(others))
     return job
 
 
@@ -138,18 +145,27 @@ def claim(center, worker: Mapping[str, Any], body: Mapping[str, Any], now: float
             row = _delivery(db, bound['delivery_id'])
             return _job(center, row, _lease(db, row['id']) or {'request_key': key, 'lease_until': 0})
         projects = worker['projects']
-        rows = db.execute(f'''SELECT d.*, i.project FROM deliveries d JOIN incidents i ON i.id=d.incident_id
+        batch.release_left_behind(db, now)
+        queued = db.execute(f'''SELECT d.*, i.project FROM deliveries d JOIN incidents i ON i.id=d.incident_id
             WHERE d.channel IN (?,?) AND d.status='queued' AND d.due_at<=?
             AND i.state IN ('open','acknowledged') AND (i.snoozed_until IS NULL OR i.snoozed_until<=?)
             AND i.project IN ({','.join('?' for _ in projects)})
-            ORDER BY d.due_at, d.created_at, d.rowid LIMIT 20''', (*rule.CHANNELS, now, now, *projects)).fetchall()
-        for row in rows:
+            ORDER BY d.due_at, d.created_at, d.rowid LIMIT 100''', (*rule.CHANNELS, now, now, *projects)).fetchall()
+        rows = []
+        for row in queued:
             denial = center._delivery_denial_reason(row['incident_id'], row['channel'], json.loads(row['target_json'] or '{}'))
             if denial:
                 db.execute("UPDATE deliveries SET status='cancelled',last_error=?,updated_at=? WHERE id=? AND status=?",
                            (denial, now, row['id'], row['status']))
                 continue
+            rows.append(row)
+        for row, joined in _handouts(db, rows, now):
             if not claim_allowed(center, row, now):
+                if _delivery(db, row['id'])['status'] == 'cancelled':
+                    # Too late for all of them: the message about the first one is enough.
+                    batch.join(db, row['incident_id'], joined, now)
+                    _stopped_together(center, row['incident_id'], batch.members(db, row['incident_id']))
+                    batch.forget(db, row['incident_id'])
                 continue
             receipt = {'route_id': rule.ROUTE_ID, 'status': 'running', 'worker': worker['worker']}
             moved = db.execute('''UPDATE deliveries SET status='sending', claimed_at=?, attempt=attempt+1,
@@ -163,8 +179,32 @@ def claim(center, worker: Mapping[str, Any], body: Mapping[str, Any], now: float
                 request_key=excluded.request_key, lease_until=excluded.lease_until, session_json=NULL, updated_at=excluded.updated_at''',
                 (row['id'], worker['worker'], key, now + seconds, previous['expiries'] if previous else 0, now))
             db.execute('INSERT INTO repair_pull_claims VALUES (?,?,?,?)', (worker['worker'], key, row['id'], now))
+            if joined:
+                batch.join(db, row['incident_id'], joined, now)
+                center._audit(row['incident_id'], 'repair_joined', 'policy', {'incidents': [r['incident_id'] for r in joined]})
             return _job(center, _delivery(db, row['id']), _lease(db, row['id']))
     return None
+
+
+def _handouts(db, rows, now: float):
+    """The queue as jobs: each with the other queued jobs that go out together with it."""
+    busy, seen = batch.busy_projects(db), batch.running(db, rule.DIAGNOSIS)
+    waiting = batch.joined_incidents(db)
+    rows = [r for r in rows if r['incident_id'] not in waiting]
+    for row in rows:
+        key = batch.group_key(row, batch.continuation_of(row), rule.DIAGNOSIS)
+        if key in seen:
+            continue
+        group = [r for r in rows if batch.group_key(r, batch.continuation_of(r), rule.DIAGNOSIS) == key] if key else [row]
+        group = list({r['incident_id']: r for r in reversed(group)}.values())[::-1]  # the first job of each incident
+        if key and key[1] == 'new':
+            if row['project'] in busy or not batch.ready([r['created_at'] for r in group], now, batch.SETTLE_SECONDS):
+                seen.add(key)
+                continue
+        joined = batch.together(key, group)
+        if joined:
+            seen.add(key)
+        yield row, joined
 
 
 def _held(center, worker, job_id: str, key: str):
@@ -276,9 +316,45 @@ def _carry_out(center, job_id: str, now: float) -> None:
                                  None if effect != 'stop' else 'Ремонт не завершён: ' + parsed['summary'][:200],
                                  claimed_at=row['claimed_at'], attempt=row['attempt'], result=receipt,
                                  schedule_failure_neighbours=False)
+    with center._lock:
+        others = batch.members(db, row['incident_id'])
+        parsed = {**parsed, 'summary': batch.shared_summary(parsed['summary'], batch.titles(db, others))}
     _apply(center, row, effect, parsed, link, lease['worker'])
+    if effect == 'finish':
+        for incident_id in others:
+            _finish_member(center, row, incident_id, parsed, link, lease['worker'])
     with center._lock, db:
+        if effect == 'stop':
+            _stopped_together(center, row['incident_id'], others)
+        if effect != 'plans':
+            batch.forget(db, row['incident_id'])
         db.execute('UPDATE repair_pull_leases SET applied_at=? WHERE delivery_id=?', (now, job_id))
+
+
+def _stopped_together(center, lead_incident: str, others) -> None:
+    """The one message of the lead names them all; a second session on the same cause would not help."""
+    for incident_id in others:
+        center._audit(incident_id, 'repair_joint_stopped', 'repair-worker', {'told_with': lead_incident})
+
+
+def _finish_member(center, row, incident_id: str, parsed, link, worker) -> None:
+    """The joint repair is done: this incident's own source checks it too."""
+    from .core import ValidationError
+    try:
+        center.record_health_agent_session(incident_id, f"repair-pull:{row['id']}:session:{incident_id}", '',
+                                           link['harness'], link['id'], link['base_url'],
+                                           actor='repair-worker', stage='health-diagnosis')
+        _finish(center, row['id'], incident_id, parsed, link, worker)
+    except ValidationError as error:
+        # An older session is bound to it; its signal decides, the others go on.
+        _LOG.warning('joined incident not sent to its source check (%s)', type(error).__name__)
+
+
+def _finish(center, job_id: str, incident_id: str, parsed, link, worker) -> None:
+    from .incident_lifecycle import finish
+    finish(center, None, incident_id, f"repair-pull:{job_id}:finish:{incident_id}",
+           {'attempt_id': job_id, 'session_id': link['id'], 'harness': link['harness'],
+            'evidence_refs': [parsed['summary']]}, executor='repair-worker:' + worker)
 
 
 def finish_cut_off_reports(center, now: float) -> int:
@@ -304,12 +380,9 @@ def _apply(center, row, effect: str, parsed, link, worker) -> None:
                                      'summary': parsed['summary']}, actor='repair-worker')
         return
     if effect == 'finish':
-        from .incident_lifecycle import finish
         from .core import ValidationError
         try:
-            finish(center, None, incident_id, f"repair-pull:{row['id']}:finish",
-                   {'attempt_id': row['id'], 'session_id': link['id'], 'harness': link['harness'],
-                    'evidence_refs': [parsed['summary']]}, executor='repair-worker:' + worker)
+            _finish(center, row['id'], incident_id, parsed, link, worker)
         except ValidationError as error:
             if 'health source incident' not in str(error):
                 raise
@@ -342,7 +415,11 @@ def expire_leases(center, now: float | None = None) -> int:
                     WHERE id=? AND status='sending' ''', (rule.DID_NOT_FINISH, now, lease['delivery_id']))
                 db.execute('UPDATE repair_pull_leases SET expiries=expiries+1, updated_at=? WHERE delivery_id=?',
                            (now, lease['delivery_id']))
-                notify(center, lease['incident_id'], rule.DID_NOT_FINISH)
+                others = batch.members(db, lease['incident_id'])
+                notify(center, lease['incident_id'], batch.shared_summary(rule.DID_NOT_FINISH, batch.titles(db, others)))
+                _stopped_together(center, lease['incident_id'], others)
+                if not lease['session_json']:  # a session may still send its late report for all
+                    batch.forget(db, lease['incident_id'])
             changed += decision is not None
     return changed
 
