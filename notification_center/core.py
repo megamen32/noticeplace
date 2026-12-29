@@ -3091,7 +3091,8 @@ class NotificationCenter:
             raise ValidationError("Idempotency-Key is required")
         self._validate_resolution(event)
         project, recipient, dedup_key = (str(event["project"]), str(event["recipient"]), str(event["dedup_key"]))
-        resolution_scope = self._scope(token, project)
+        # The store's own watchers (phone line) resolve what they opened.
+        resolution_scope = {"project": project, "max_severity": "emergency"} if token == self._STORE_TOKEN else self._scope(token, project)
         if resolution_scope.get('incident_role') == 'executor':
             raise AuthorizationError('executor credentials cannot resolve incidents')
         payload_json = json.dumps(dict(event), ensure_ascii=False, sort_keys=True)
@@ -3151,7 +3152,7 @@ class NotificationCenter:
             event_id = f"evt_{uuid.uuid4().hex}"
             incident_id = str(row["id"]) if row is not None else None
             if incident_id is not None:
-                self._require_severity(self._scope(token, project), str(row["severity"]))
+                self._require_severity(resolution_scope, str(row["severity"]))
                 if event_type == 'health.phase_changed' and (event.get('next_severity') not in {'important', 'critical'} or event.get('next_severity') == row['severity']):
                     raise ValidationError('health severity phase must change to a different valid level')
                 source_matches = self._source_health_recovery_matches(incident_id, event)
@@ -3465,6 +3466,11 @@ class NotificationCenter:
             # Owner order 2026-12-22: a critical incident is posted to the
             # Telegram group once. Its later progress, calls and every other
             # channel stay quiet.
+            return None
+        if (incident['event_type'] == 'noticeplace.phone_line_down' and channel == 'telegram.main'
+                and not any((target or {}).get(key) for key in ('health_session', 'health_outcome'))):
+            # Owner item 2026-12-29: a dead phone line is a Telegram warning,
+            # never a call; its severity stays below the call threshold.
             return None
         return 'quiet_incident_work'
 
@@ -7292,9 +7298,10 @@ class NotificationCenter:
         dispatcher_ready = time.time() - self._dispatcher_heartbeat <= 30
         service_ready = storage_ready and dispatcher_ready
         attention = bool(counts.get(RECONCILIATION_PENDING, 0) or counts.get('uncertain', 0) or counts.get('sending', 0))
+        from .phone_line import phone_line_health
         return {
             'schema': 'notify.health.v1', 'service': 'notification-center',
-            **voice,
+            **voice, 'phone_line': phone_line_health(self),
             'status': 'ok' if service_ready and not attention else 'degraded',
             'service_ready': service_ready, 'storage_ready': storage_ready,
             'dispatcher_ready': dispatcher_ready,
@@ -7432,9 +7439,10 @@ class NotificationCenter:
             pass
         dispatcher_ready = time.time() - self._dispatcher_heartbeat <= 30
         ready = storage_ready and dispatcher_ready and sending == 0 and reconciliation_pending == 0 and reconciliation_required == 0
+        from .phone_line import phone_line_health
         return {
             "schema": "notify.health.v1",
-            **voice,
+            **voice, "phone_line": phone_line_health(self),
             "service": "notification-center",
             "status": "ok" if ready else "degraded",
             "storage_ready": storage_ready,

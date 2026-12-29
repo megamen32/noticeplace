@@ -44,6 +44,10 @@ class AgentCallPhoneAdapter:
         self._requester = requester
 
     @property
+    def socket_path(self) -> str:
+        return self._socket_path
+
+    @property
     def can_phone_call(self) -> bool:
         return bool(self._socket_path)
 

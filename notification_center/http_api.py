@@ -176,7 +176,7 @@ def telegram_mode(incident: dict[str, Any]) -> str:
     executor.digest) is an owner-facing outcome and lands in «Уведомления»
     even though its severity is routine (order 23:55).
     """
-    if str(incident.get("event_type") or "") == "executor.digest":
+    if str(incident.get("event_type") or "") in {"executor.digest", "noticeplace.phone_line_down"}:
         return "notify"
     if str(incident.get("event_type") or "").startswith("health."):
         return "decisions"
@@ -1977,6 +1977,11 @@ class DeliveryWorker:
                 retention_tick()
             except Exception as error:
                 _LOG.warning("history retention tick failed (%s)", type(error).__name__)
+        try:
+            from .phone_line import watch_tick
+            watch_tick(self._center, self._android_phone)
+        except Exception as error:
+            _LOG.warning("phone line check failed (%s)", type(error).__name__)
         return self._dispatch_task_controls()
 
     def _dispatch_task_controls(self, limit: int = 20) -> int:
