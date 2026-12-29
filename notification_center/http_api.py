@@ -1814,6 +1814,14 @@ class DeliveryWorker:
                     schedule_failure_neighbours=False,
                 )
                 return
+            from .agentcall_phone import CallNotAdmitted
+            if isinstance(error, CallNotAdmitted):
+                from .call_outcomes import refusal_receipt
+                self._center.complete_delivery(
+                    delivery['id'], 'failed', f'Звонка не было: {error}',
+                    claimed_at=delivery.get('claimed_at'), attempt=delivery.get('attempt'),
+                    result=refusal_receipt(str(delivery['channel']), error))
+                return
             if intended(delivery) or call_reserved:
                 from .call_outcomes import bridge_error
                 reason = bridge_error(error)
