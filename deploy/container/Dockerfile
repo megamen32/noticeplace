@@ -10,7 +10,7 @@ COPY VERSION LICENSE ./
 COPY server/COPYING.API ./server/
 COPY bin/noticeplace-api /app/bin/noticeplace-api
 # Only reviewed application files may become public, even in a dirty context.
-COPY notification_center/__init__.py notification_center/admin.py notification_center/admin_http.py \
+COPY notification_center/__init__.py notification_center/admin.py notification_center/admin_http.py notification_center/web_push.py notification_center/push_console.py \
      notification_center/agent_job_helper.py notification_center/agentcall_phone.py notification_center/android_phone.py \
      notification_center/api_rollout.py notification_center/consumer_lifecycle.py notification_center/consumer_onboarding.py \
      notification_center/core.py notification_center/delivery_retry.py notification_center/exmanager_notice_transport.py \
