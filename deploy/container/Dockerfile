@@ -11,15 +11,15 @@ COPY server/COPYING.API ./server/
 COPY bin/noticeplace-api /app/bin/noticeplace-api
 # Only reviewed application files may become public, even in a dirty context.
 COPY notification_center/__init__.py notification_center/admin.py notification_center/admin_http.py notification_center/web_push.py notification_center/push_console.py \
-     notification_center/agent_job_helper.py notification_center/agentcall_phone.py notification_center/android_phone.py \
+     notification_center/agentcall_phone.py notification_center/android_phone.py \
      notification_center/api_rollout.py notification_center/audit_retention.py notification_center/consumer_lifecycle.py notification_center/consumer_onboarding.py \
      notification_center/core.py notification_center/delivery_retry.py notification_center/exmanager_notice_transport.py \
-     notification_center/gptadmin_agent.py notification_center/gptadmin_phone.py \
-     notification_center/health_workflow.py notification_center/herder_action_owner.py notification_center/herder_policy_client.py \
+     notification_center/gptadmin_agent.py notification_center/gptadmin_phone.py notification_center/herder_human_completion.py \
+     notification_center/health_workflow.py notification_center/herder_action_owner.py \
      notification_center/historical_discard.py notification_center/history_compaction.py notification_center/http_api.py \
      notification_center/human_request_original.py notification_center/human_request_progress.py notification_center/incident_call_chain.py \
      notification_center/incident_card.py notification_center/incident_classifier.py notification_center/incident_lifecycle.py \
-     notification_center/incident_model_policy.py notification_center/incident_progress.py notification_center/incident_session_policy.py \
+     notification_center/incident_model_policy.py notification_center/repair_pull.py notification_center/repair_pull_http.py notification_center/repair_pull_store.py notification_center/incident_session_policy.py \
      notification_center/incident_skills.py notification_center/instructions.py notification_center/landing.py \
      notification_center/maintenance_clock.py notification_center/maintenance_expiry.py notification_center/mesh_core.py \
      notification_center/mesh_store.py notification_center/notification_mute_policy.py notification_center/operator_consumer_policy.py \

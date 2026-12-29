@@ -1,0 +1,331 @@
+"""Effects of the pulled repair worker API: tokens, leases and reports.
+
+The decisions live in repair_pull.py. Here the durable rows change: a worker
+token is stored as a hash only, a claim is bound to (worker, request_key) so a
+repeated claim returns the same job, and a lease is kept in its own table next
+to the existing delivery row, which stays the queue.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import secrets
+import time
+from typing import Any, Mapping
+
+from . import repair_pull as rule
+
+_SCHEMA = (
+    '''CREATE TABLE IF NOT EXISTS repair_worker_tokens (
+        token_hash TEXT PRIMARY KEY, worker TEXT NOT NULL UNIQUE, projects_json TEXT NOT NULL,
+        created_at REAL NOT NULL, revoked_at REAL)''',
+    '''CREATE TABLE IF NOT EXISTS repair_pull_leases (
+        delivery_id TEXT PRIMARY KEY, worker TEXT NOT NULL, request_key TEXT NOT NULL,
+        lease_until REAL NOT NULL, expiries INTEGER NOT NULL DEFAULT 0, session_json TEXT,
+        report_json TEXT, updated_at REAL NOT NULL)''',
+    '''CREATE TABLE IF NOT EXISTS repair_pull_claims (
+        worker TEXT NOT NULL, request_key TEXT NOT NULL, delivery_id TEXT NOT NULL,
+        created_at REAL NOT NULL, PRIMARY KEY (worker, request_key))''',
+)
+
+
+class Forbidden(PermissionError):
+    """The job belongs to a project this worker is not listed for (403)."""
+
+
+class NotFound(LookupError):
+    """No such pulled job (404)."""
+
+
+class LeaseLost(RuntimeError):
+    """The caller does not hold the job's current lease (409)."""
+
+
+def ensure_schema(connection) -> None:
+    for statement in _SCHEMA:
+        connection.execute(statement)
+
+
+def _hash(token: str) -> str:
+    return hashlib.sha256(token.encode('utf-8')).hexdigest()
+
+
+def issue_worker_token(center, worker: str, projects: list[str]) -> str:
+    """Create one worker token; only its hash is stored. Returned once."""
+    if not worker or not projects or not all(isinstance(p, str) and p for p in projects):
+        raise ValueError('a worker name and at least one project are required')
+    token = 'npw_' + secrets.token_urlsafe(32)
+    with center._lock, center._connection:
+        ensure_schema(center._connection)
+        center._connection.execute(
+            'INSERT INTO repair_worker_tokens(token_hash, worker, projects_json, created_at) VALUES (?,?,?,?)',
+            (_hash(token), worker, json.dumps(sorted(set(projects))), time.time()))
+    return token
+
+
+def authenticate(center, token: str) -> dict[str, Any] | None:
+    with center._lock, center._connection:
+        ensure_schema(center._connection)
+        row = center._connection.execute(
+            'SELECT worker, projects_json FROM repair_worker_tokens WHERE token_hash=? AND revoked_at IS NULL',
+            (_hash(token),)).fetchone()
+    if row is None:
+        return None
+    return {'worker': row['worker'], 'projects': json.loads(row['projects_json'])}
+
+
+def _lease(db, delivery_id: str):
+    return db.execute('SELECT * FROM repair_pull_leases WHERE delivery_id=?', (delivery_id,)).fetchone()
+
+
+def _delivery(db, delivery_id: str):
+    return db.execute('''SELECT d.*, i.project FROM deliveries d JOIN incidents i ON i.id=d.incident_id
+        WHERE d.id=? AND d.channel IN (?,?)''', (delivery_id, *rule.CHANNELS)).fetchone()
+
+
+def _latest_diagnosis(db, incident_id: str) -> dict[str, Any] | None:
+    row = db.execute('''SELECT l.report_json FROM repair_pull_leases l JOIN deliveries d ON d.id=l.delivery_id
+        WHERE d.incident_id=? AND d.channel=? AND l.report_json IS NOT NULL
+        ORDER BY d.created_at DESC LIMIT 1''', (incident_id, rule.DIAGNOSIS)).fetchone()
+    if row is None:
+        return None
+    report = json.loads(row['report_json'])
+    return {'summary': report['summary'], 'options': report['options'], 'outcome': report['outcome']}
+
+
+def _job(center, row, lease) -> dict[str, Any]:
+    """The answer to a claim: everything the worker needs to start."""
+    db = center._connection
+    incident = center.get_incident(row['incident_id'])
+    facts = rule.incident_facts(incident)
+    job_kind = rule.kind(row['channel'], row['delivery_key'])
+    job = {'job_id': row['id'], 'kind': job_kind, 'project': row['project'], 'incident': facts,
+           'status': row['status'], 'request_key': lease['request_key'], 'lease_until': lease['lease_until']}
+    target = json.loads(row['target_json'] or '{}')
+    diagnosis = _latest_diagnosis(db, row['incident_id'])
+    plan = continuation = None
+    if job_kind == 'repair':
+        selected = center.latest_health_selection(row['incident_id']) or {}
+        plan_id = str(selected.get('plan_id') or row['delivery_key'].rsplit(':plan:', 1)[-1])
+        title = next((o['title'] for o in (diagnosis or {}).get('options', []) if o['id'] == plan_id), plan_id)
+        plan = job['plan'] = {'id': plan_id, 'title': title}
+    if job_kind == 'continuation':
+        continuation = job['continuation'] = {k: v for k, v in (target.get('source_check_continuation') or {}).items()
+                                              if k in ('session_id', 'harness', 'attempt_id', 'evidence_refs')}
+    if diagnosis:
+        job['diagnosis'] = diagnosis
+    model = str(target.get('incident_model') or '')
+    if model and not model.startswith('project:'):
+        job['model'] = model
+    job['prompt'] = rule.prompt(job_kind, facts, plan=plan, diagnosis=diagnosis, continuation=continuation)
+    return job
+
+
+def claim(center, worker: Mapping[str, Any], body: Mapping[str, Any], now: float | None = None) -> dict[str, Any] | None:
+    key, seconds = rule.request_key(body), rule.lease_seconds(body)
+    now = time.time() if now is None else now
+    expire_leases(center, now)
+    from .repair_loop import claim_allowed
+    db = center._connection
+    with center._lock, db:
+        ensure_schema(db)
+        bound = db.execute('SELECT delivery_id FROM repair_pull_claims WHERE worker=? AND request_key=?',
+                           (worker['worker'], key)).fetchone()
+        if bound is not None:
+            row = _delivery(db, bound['delivery_id'])
+            return _job(center, row, _lease(db, row['id']) or {'request_key': key, 'lease_until': 0})
+        projects = worker['projects']
+        rows = db.execute(f'''SELECT d.*, i.project FROM deliveries d JOIN incidents i ON i.id=d.incident_id
+            WHERE d.channel IN (?,?) AND d.status='queued' AND d.due_at<=?
+            AND i.state IN ('open','acknowledged') AND (i.snoozed_until IS NULL OR i.snoozed_until<=?)
+            AND i.project IN ({','.join('?' for _ in projects)})
+            ORDER BY d.due_at, d.created_at, d.rowid LIMIT 20''', (*rule.CHANNELS, now, now, *projects)).fetchall()
+        for row in rows:
+            denial = center._delivery_denial_reason(row['incident_id'], row['channel'], json.loads(row['target_json'] or '{}'))
+            if denial:
+                db.execute("UPDATE deliveries SET status='cancelled',last_error=?,updated_at=? WHERE id=? AND status=?",
+                           (denial, now, row['id'], row['status']))
+                continue
+            if not claim_allowed(center, row, now):
+                continue
+            receipt = {'route_id': rule.ROUTE_ID, 'status': 'running', 'worker': worker['worker']}
+            moved = db.execute('''UPDATE deliveries SET status='sending', claimed_at=?, attempt=attempt+1,
+                result_json=?, updated_at=? WHERE id=? AND status=? ''',
+                (now, json.dumps(receipt), now, row['id'], row['status']))
+            if moved.rowcount != 1:
+                continue
+            previous = _lease(db, row['id'])
+            db.execute('''INSERT INTO repair_pull_leases(delivery_id, worker, request_key, lease_until, expiries, updated_at)
+                VALUES (?,?,?,?,?,?) ON CONFLICT(delivery_id) DO UPDATE SET worker=excluded.worker,
+                request_key=excluded.request_key, lease_until=excluded.lease_until, session_json=NULL, updated_at=excluded.updated_at''',
+                (row['id'], worker['worker'], key, now + seconds, previous['expiries'] if previous else 0, now))
+            db.execute('INSERT INTO repair_pull_claims VALUES (?,?,?,?)', (worker['worker'], key, row['id'], now))
+            return _job(center, _delivery(db, row['id']), _lease(db, row['id']))
+    return None
+
+
+def _held(center, worker, job_id: str, key: str):
+    db = center._connection
+    ensure_schema(db)
+    row = _delivery(db, job_id)
+    if row is None:
+        raise NotFound('no such repair job')
+    if row['project'] not in worker['projects']:
+        raise Forbidden('this worker is not listed for the project')
+    lease = _lease(db, job_id)
+    if lease is None or lease['worker'] != worker['worker'] or lease['request_key'] != key:
+        raise LeaseLost('this request does not hold the lease')
+    return row, lease
+
+
+def heartbeat(center, worker, job_id: str, body: Mapping[str, Any], now: float | None = None) -> dict[str, Any]:
+    key, seconds = rule.request_key(body), rule.lease_seconds(body)
+    link = rule.session(body.get('session'))
+    now = time.time() if now is None else now
+    db = center._connection
+    with center._lock, db:
+        row, lease = _held(center, worker, job_id, key)
+        if row['status'] != 'sending':
+            raise LeaseLost('the job is no longer running')
+        db.execute('UPDATE repair_pull_leases SET lease_until=?, updated_at=? WHERE delivery_id=?',
+                   (max(lease['lease_until'], now + seconds), now, job_id))
+    if link and not lease['session_json']:
+        _link_session(center, row, link)
+    replies = db.execute('''SELECT payload_json, created_at FROM audit_events WHERE incident_id=?
+        AND type='telegram_reply_recorded' AND created_at>=? ORDER BY created_at LIMIT 20''',
+        (row['incident_id'], row['claimed_at'] or 0)).fetchall()
+    return {'job_id': job_id, 'lease_until': _lease(db, job_id)['lease_until'],
+            'operator_replies': [{'text': json.loads(r['payload_json']).get('text', ''), 'at': r['created_at']}
+                                 for r in replies]}
+
+
+def _link_session(center, row, link: Mapping[str, str]) -> None:
+    """Record the session once, for the incident card and the completion fence."""
+    job_kind = rule.kind(row['channel'], row['delivery_key'])
+    plan = ''
+    if job_kind == 'repair':
+        plan = str((center.latest_health_selection(row['incident_id']) or {}).get('plan_id') or '')
+    stage = 'health-remediation' if job_kind == 'repair' else 'health-diagnosis'
+    center.record_health_agent_session(row['incident_id'], f"repair-pull:{row['id']}:session", plan,
+                                       link['harness'], link['id'], link['base_url'],
+                                       actor='repair-worker', stage=stage)
+    with center._lock, center._connection:
+        center._connection.execute('UPDATE repair_pull_leases SET session_json=? WHERE delivery_id=?',
+                                   (json.dumps(link, sort_keys=True), row['id']))
+
+
+def report(center, worker, job_id: str, body: Mapping[str, Any], now: float | None = None) -> dict[str, Any]:
+    key, parsed = rule.request_key(body), rule.report(body)
+    now = time.time() if now is None else now
+    db = center._connection
+    stored = json.dumps({k: v for k, v in parsed.items() if k != 'session'}, sort_keys=True, ensure_ascii=False)
+    with center._lock, db:
+        row, lease = _held(center, worker, job_id, key)
+        if lease['report_json'] is not None:
+            if lease['report_json'] != stored:
+                raise LeaseLost('a different report was already recorded')
+            return {'job_id': job_id, 'recorded': True, 'idempotent': True,
+                    'incident_state': center.get_incident(row['incident_id'])['state']}
+        if row['status'] != 'sending':
+            raise LeaseLost('the job is no longer running')
+    if parsed['session'] and not lease['session_json']:
+        _link_session(center, row, parsed['session'])
+        lease = _lease(db, job_id)
+    job_kind = rule.kind(row['channel'], row['delivery_key'])
+    effect = rule.report_effect(job_kind, parsed)
+    if effect == 'finish' and not lease['session_json']:
+        raise rule.Invalid('done needs the session link (heartbeat or report session)')
+    with center._lock, db:
+        db.execute('UPDATE repair_pull_leases SET report_json=?, updated_at=? WHERE delivery_id=?', (stored, now, job_id))
+    receipt = {'route_id': rule.ROUTE_ID, 'worker': worker['worker'], 'report': json.loads(stored),
+               'status': 'succeeded' if parsed['outcome'] != 'not_done' else 'failed',
+               'result': {'summary': parsed['summary'], 'next_steps': [o['title'] for o in parsed['options']]}}
+    if lease['session_json']:
+        link = json.loads(lease['session_json'])
+        receipt['agent_receipt'] = {'session_id': link['id'], 'harness': link['harness'], 'project': row['project']}
+    center.complete_delivery(job_id, 'failed' if effect == 'stop' else 'sent',
+                             None if effect != 'stop' else 'Ремонт не завершён: ' + parsed['summary'][:200],
+                             claimed_at=row['claimed_at'], attempt=row['attempt'], result=receipt,
+                             schedule_failure_neighbours=False)
+    _apply(center, row, effect, parsed, json.loads(lease['session_json'] or 'null'), worker)
+    return {'job_id': job_id, 'recorded': True, 'effect': effect,
+            'incident_state': center.get_incident(row['incident_id'])['state']}
+
+
+def _apply(center, row, effect: str, parsed, link, worker) -> None:
+    incident_id = row['incident_id']
+    if effect == 'plans':
+        center.record_health_update(incident_id, f"repair-pull:{row['id']}:plans", 'health.plans_attached',
+                                    {'plans': [{'plan_id': o['id'], 'title': o['title']} for o in parsed['options']],
+                                     'summary': parsed['summary']}, actor='repair-worker')
+        return
+    if effect == 'finish':
+        from .incident_lifecycle import finish
+        from .core import ValidationError
+        try:
+            finish(center, None, incident_id, f"repair-pull:{row['id']}:finish",
+                   {'attempt_id': row['id'], 'session_id': link['id'], 'harness': link['harness'],
+                    'evidence_refs': [parsed['summary']]}, executor='repair-worker:' + worker['worker'])
+        except ValidationError as error:
+            if 'health source incident' not in str(error):
+                raise
+            # No source check exists: the card says so and the signal decides.
+        return
+    from .repair_loop import notify
+    with center._lock, center._connection:
+        notify(center, incident_id, parsed['summary'], [o['title'] for o in parsed['options']])
+
+
+def expire_leases(center, now: float | None = None) -> int:
+    """Run the lease clock: requeue once, else the 'repair did not finish' path."""
+    now = time.time() if now is None else now
+    from .repair_loop import notify
+    db = center._connection
+    changed = 0
+    with center._lock, db:
+        ensure_schema(db)
+        rows = db.execute('''SELECT l.*, d.incident_id FROM repair_pull_leases l JOIN deliveries d ON d.id=l.delivery_id
+            WHERE d.status='sending' AND l.report_json IS NULL AND l.lease_until<=? LIMIT 50''', (now,)).fetchall()
+        for lease in rows:
+            decision = rule.expiry(lease, now)
+            if decision == 'requeue':
+                db.execute('''UPDATE deliveries SET status='queued', due_at=COALESCE(claimed_at, ?), claimed_at=NULL,
+                    updated_at=? WHERE id=? AND status='sending' ''', (now, now, lease['delivery_id']))
+                db.execute('''UPDATE repair_pull_leases SET expiries=expiries+1, worker='', request_key='',
+                    lease_until=0, updated_at=? WHERE delivery_id=?''', (now, lease['delivery_id']))
+            elif decision == 'did_not_finish':
+                db.execute('''UPDATE deliveries SET status='failed', last_error=?, updated_at=?
+                    WHERE id=? AND status='sending' ''', (rule.DID_NOT_FINISH, now, lease['delivery_id']))
+                db.execute('UPDATE repair_pull_leases SET expiries=expiries+1, updated_at=? WHERE delivery_id=?',
+                           (now, lease['delivery_id']))
+                notify(center, lease['incident_id'], rule.DID_NOT_FINISH)
+            changed += decision is not None
+    return changed
+
+
+class LeaseClock:
+    """The agent worker pool runs the lease clock on its periodic tick."""
+
+    def __init__(self, center) -> None:
+        self._center = center
+
+    def run_once(self, limit: int = 2) -> int:
+        return expire_leases(self._center)
+
+
+def main(argv=None) -> int:
+    """Issue one worker token: the value is printed once, only its hash is kept."""
+    import argparse
+    import os
+    from .core import NotificationCenter
+    parser = argparse.ArgumentParser(description='Issue a repair worker token for /v1/repair-jobs.')
+    parser.add_argument('--worker', required=True, help='worker name, for example agent-herder')
+    parser.add_argument('--project', action='append', required=True, help='listed project; repeat for more')
+    args = parser.parse_args(argv)
+    center = NotificationCenter(os.environ.get('NOTIFY_CENTER_DB', './var/notify-center.sqlite3'), {})
+    print(issue_worker_token(center, args.worker, args.project))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

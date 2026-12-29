@@ -79,33 +79,3 @@ class CardDependencyRetryTests(unittest.TestCase):
     def test_lost_answer_still_blocks_the_next_message(self):
         self.assertFalse(self.reserve_after(
             'Telegram send outcome is uncertain: The read operation timed out'))
-
-
-class InvalidRouteRetryTests(unittest.TestCase):
-    def test_invalid_immutable_route_is_terminal_before_external_admission(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            center = NotificationCenter(Path(temporary) / 'notice.db',
-                {'source': {'project': 'route-test', 'max_severity': 'critical',
-                            'agent_jobs': ['health-diagnosis']}}, default_quiet_hours=[])
-            self.addCleanup(center._connection.close)
-            created = center.create_event('source', 'event', {
-                'schema': 'notify.event.v1', 'kind': 'incident', 'project': 'route-test',
-                'recipient': 'me', 'severity': 'critical', 'title': 'Route fixture',
-                'dedup_key': 'route', 'event_type': 'health.degraded',
-                'source_id': 'probe', 'host_id': 'fixture', 'signal_type': 'unhealthy',
-                'correlation_id': 'episode'})
-            delivery_id = created['agent_job_delivery_id']
-            with center._connection:
-                center._connection.execute('UPDATE deliveries SET target_json=? WHERE id=?',
-                    (json.dumps({'incident_model': 'unsupported'}), delivery_id))
-            adapter = Mock()
-            worker = DeliveryWorker(center, Mock(), agent_jobs={'health-diagnosis': adapter})
-            worker.deliver(center.claim_due_deliveries(delivery_id=delivery_id)[0])
-            row = center._connection.execute('SELECT status,result_json FROM deliveries WHERE id=?',
-                                            (delivery_id,)).fetchone()
-            self.assertEqual('failed', row['status'])
-            self.assertEqual('not_admitted', json.loads(row['result_json'])['admission'])
-            self.assertEqual([], center.claim_due_deliveries(
-                now_epoch=time.time() + 3600, delivery_id=delivery_id))
-            adapter.send.assert_not_called()
-            adapter.send_with_progress.assert_not_called()

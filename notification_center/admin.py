@@ -519,10 +519,9 @@ class AdminConfigStore:
             normalized = normalize_incident_model(value)
         except ValueError as error:
             raise ValidationError(str(error)) from error
-        from .herder_policy_client import HerderPolicyUnavailable
         try:
             write_incident_model(self._consumer_notification_center(), normalized, expected_revision)
-        except HerderPolicyUnavailable as error:
+        except ValueError as error:
             raise ValidationError(str(error)) from error
         self._audit({
             "timestamp": int(time.time()),

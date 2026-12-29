@@ -17,7 +17,6 @@ from notification_center.core import AuthorizationError, NotificationCenter, Val
 from notification_center.health_workflow import HealthWorkflow
 from notification_center.incident_model_policy import PROJECT_ROUTE_INTENT
 from notification_center.gptadmin_agent import (
-    DirectHealthRemediationAdapter,
     GptAdminAgentJobAdapter,
     HealthProgressSupervisor,
 )
@@ -128,39 +127,6 @@ class GptAdminAgentJobTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(1, rows["count"])
 
-    def test_ordinary_health_is_visible_but_incomplete_signal_does_not_launch(self) -> None:
-        center = NotificationCenter(
-            Path(self.tempdir.name) / "health-policy.sqlite3",
-            {"health-token": {"project": "health-monitor", "max_severity": "critical", "agent_jobs": ["health-diagnosis"]}},
-        )
-        base = {
-            "schema": "notify.event.v1",
-            "project": "health-monitor",
-            "recipient": "health",
-            "kind": "incident",
-            "severity": "important",
-            "title": "Health warning",
-            "body": "bounded observation",
-            "dedup_key": "health:host:server-100:disk",
-            "event_type": "health.degraded",
-            "source_id": "host:server-100",
-            "host_id": "server-100",
-            "signal_type": "disk",
-            "correlation_id": "health:server-100:disk:incident-1",
-        }
-        important = center.create_event("health-token", "health-policy-important", base)
-        incomplete = center.create_event(
-            "health-token",
-            "health-policy-incomplete",
-            {**base, "severity": "critical", "dedup_key": "health:incomplete", "correlation_id": ""},
-        )
-        self.assertIsNotNone(important["agent_job_delivery_id"])
-        self.assertIsNone(important["initial_delivery_id"])
-        self.assertIsNone(incomplete["agent_job_delivery_id"])
-        due = center.claim_due_deliveries(now_epoch=10**12)
-        self.assertEqual(["gptadmin.agent:health-diagnosis", "telegram.main"], sorted(item["channel"] for item in due))
-        self.assertEqual([incomplete["initial_delivery_id"]],
-                         [item["id"] for item in due if item["channel"] == "telegram.main"])
 
     def test_crash_reopen_reclaims_same_delivery_key_and_same_hub_job(self) -> None:
         created = self.center.create_event("allowed", "crash-disk-event", self.event)
@@ -439,193 +405,7 @@ class GptAdminAgentJobTests(unittest.TestCase):
         status = self.center._connection.execute("SELECT status FROM deliveries WHERE id = ?", (delivery["id"],)).fetchone()
         self.assertEqual("sent", status["status"])
 
-    def test_completed_health_remediation_closes_only_after_independent_verification(self) -> None:
-        center = NotificationCenter(
-            Path(self.tempdir.name) / "health-remediation.sqlite3",
-            {"health-token": {"project": "health-monitor", "max_severity": "critical"}},
-            default_quiet_hours=[],
-        )
-        workflow = HealthWorkflow(center, callback_secret="x" * 32)
-        created = workflow.intake_signal(
-            "health-token",
-            "health-remediation-intake",
-            {
-                "project": "health-monitor",
-                "recipient": "health",
-                "severity": "critical",
-                "title": "Synthetic source degradation",
-                "body": "The source fingerprint changed.",
-                "dedup_key": "health:source-a:remediation",
-                "source_id": "source-a",
-                "source_fingerprint": "source-fp-1",
-                "host_id": "host-a",
-                "signal_type": "disk",
-            },
-        )
-        plans = [
-            {"plan_id": "observe", "title": "Observe", "summary": "Capture", "step": "observe"},
-            {"plan_id": "repair", "title": "Repair", "summary": "Repair", "step": "repair"},
-            {"plan_id": "verify", "title": "Verify", "summary": "Verify", "step": "verify"},
-        ]
-        workflow.attach_plans(created["incident_id"], "health-remediation-plans", plans, actor="omniroute")
-        workflow.select_plan(created["incident_id"], "health-remediation-selection", "repair", "telegram:42")
-        workflow.record_verification(
-            created["incident_id"],
-            "health-independent-verification",
-            source_id="source-a",
-            verification_id="verification-1",
-            observed_state="healthy",
-            evidence_refs=["probe:source-a"],
-            fingerprint="source-fp-1",
-            actor="probe-b",
-        )
-        due = center.claim_due_deliveries(now_epoch=10**12)
-        delivery = next(item for item in due if item["channel"] == "gptadmin.agent:health-remediation")
 
-        class Adapter:
-            def send_with_progress(self, _payload: dict[str, object], _idempotency_key: str, progress_callback: object) -> dict[str, object]:
-                assert callable(progress_callback)
-                progress_callback({
-                    "status": "running",
-                    "progress": [{
-                        "plan_id": "repair",
-                        "step": "repair",
-                        "fingerprint": "progress-fp-1",
-                        "evidence_refs": ["fresh:repair-receipt"],
-                        "useful_progress": True,
-                    }],
-                })
-                return {
-                    "job_id": "hub-health-remediation-1",
-                    "status": "completed",
-                    "elapsed_ms": 86_400_001,
-                    "agent_receipt": {
-                        "plan_id": "repair",
-                        "step": "repair",
-                        "progress_fingerprint": "progress-fp-1",
-                        "evidence_refs": ["fresh:repair-receipt"],
-                        "source_id": "source-a",
-                        "source_fingerprint": "source-fp-1",
-                        "verification_id": "verification-1",
-                        "verifier_id": "probe-b",
-                        "observed_state": "healthy",
-                        "trace_refs": ["trace-remediation-1"],
-                        "useful_progress": True,
-                    },
-                }
-
-        class Telegram:
-            def send(self, _payload: dict[str, object]) -> None:
-                raise AssertionError("health remediation must not send Telegram in this test")
-
-        worker = DeliveryWorker(center, Telegram(), agent_jobs={"health-remediation": Adapter()})
-        worker.deliver(delivery)
-
-        event_types = [
-            row["event_type"]
-            for row in center._connection.execute(
-                "SELECT event_type FROM events WHERE incident_id = ? ORDER BY created_at, rowid",
-                (created["incident_id"],),
-            ).fetchall()
-        ]
-        self.assertIn("health.progress", event_types)
-        self.assertEqual(1, event_types.count("health.progress"))
-        self.assertEqual(1, event_types.count("health.verification_recorded"))
-        self.assertIn("health.resolved", event_types)
-        self.assertEqual("resolved", center.get_incident(created["incident_id"])["state"])
-        resolved = center.latest_health_event(created["incident_id"], "health.resolved")
-        assert resolved is not None
-        self.assertEqual(86_400_000, resolved["payload"]["elapsed_ms"])
-        self.assertEqual(["trace-remediation-1", "hub-health-remediation-1", "probe:source-a"], resolved["payload"]["trace_refs"])
-        resolved_delivery = center._connection.execute(
-            "SELECT id FROM deliveries WHERE delivery_key = ?",
-            (f"{created['incident_id']}:telegram.main:health.resolved",),
-        ).fetchone()
-        self.assertIsNone(resolved_delivery)
-        card = center.incident_card_payload(created["incident_id"])
-        self.assertEqual("resolved", card["health_outcome"]["status"])
-        self.assertFalse(center.claim_due_deliveries(now_epoch=10**12, channel_group="message"))
-
-        mismatched = center.record_agent_job_result(
-            created["incident_id"],
-            delivery["id"],
-            "health-remediation",
-            {
-                "job_id": "hub-health-remediation-mismatch",
-                "status": "completed",
-                "elapsed_ms": 100,
-                "agent_receipt": {
-                    "plan_id": "repair",
-                    "step": "repair",
-                    "progress_fingerprint": "progress-fp-1",
-                    "evidence_refs": ["fresh:repair-receipt"],
-                    "source_id": "source-a",
-                    "source_fingerprint": "source-fp-1",
-                    "verification_id": "verification-1",
-                    "verifier_id": "evil-probe",
-                    "observed_state": "healthy",
-                },
-            },
-            center.delivery_payload(delivery)["health_context"],
-        )
-        self.assertFalse(mismatched["accepted"])
-
-    def test_healthy_remediation_without_independent_verifier_stays_open(self) -> None:
-        center = NotificationCenter(
-            Path(self.tempdir.name) / "health-remediation-rejected.sqlite3",
-            {"health-token": {"project": "health-monitor", "max_severity": "critical"}},
-            default_quiet_hours=[],
-        )
-        workflow = HealthWorkflow(center, callback_secret="x" * 32)
-        created = workflow.intake_signal(
-            "health-token",
-            "health-rejected-intake",
-            {
-                "project": "health-monitor",
-                "recipient": "health",
-                "severity": "critical",
-                "title": "Synthetic source degradation",
-                "body": "The source fingerprint changed.",
-                "dedup_key": "health:source-a:rejected",
-                "source_id": "source-a",
-                "source_fingerprint": "source-fp-1",
-                "host_id": "host-a",
-                "signal_type": "disk",
-            },
-        )
-        workflow.attach_plans(created["incident_id"], "health-rejected-plans", [
-            {"plan_id": "observe", "title": "Observe", "summary": "Capture", "step": "observe"},
-            {"plan_id": "repair", "title": "Repair", "summary": "Repair", "step": "repair"},
-            {"plan_id": "verify", "title": "Verify", "summary": "Verify", "step": "verify"},
-        ], actor="omniroute")
-        workflow.select_plan(created["incident_id"], "health-rejected-selection", "repair", "telegram:42")
-        delivery = next(item for item in center.claim_due_deliveries(now_epoch=10**12) if item["channel"] == "gptadmin.agent:health-remediation")
-        payload = center.delivery_payload(delivery)
-        result = center.record_agent_job_result(
-            created["incident_id"],
-            delivery["id"],
-            "health-remediation",
-            {
-                "job_id": "hub-health-rejected-1",
-                "status": "completed",
-                "elapsed_ms": 1200,
-                "agent_receipt": {
-                    "plan_id": "repair",
-                    "step": "repair",
-                    "progress_fingerprint": "progress-fp-rejected",
-                    "evidence_refs": ["fresh:repair-receipt"],
-                    "source_id": "source-a",
-                    "source_fingerprint": "source-fp-1",
-                    "verification_id": "verification-missing-verifier",
-                    "verifier_id": "probe-b",
-                    "observed_state": "healthy",
-                    "trace_refs": ["trace-rejected"],
-                },
-            },
-            payload["health_context"],
-        )
-        self.assertFalse(result["accepted"])
-        self.assertEqual("open", center.get_incident(created["incident_id"])["state"])
 
     def test_heartbeat_only_terminal_receipt_cannot_resolve_incident(self) -> None:
         center = NotificationCenter(
@@ -849,17 +629,6 @@ class GptAdminAgentJobTests(unittest.TestCase):
         self.assertEqual(["repair_100"], list(jobs))
         self.assertEqual("repair_100", jobs["repair_100"].job_id)
 
-    def test_environment_uses_direct_herder_for_health_remediation(self) -> None:
-        configured = {
-            "health-diagnosis": {"url": "http://127.0.0.1:9001/webhooks/v1/health-diagnosis", "hmac_secret": "diagnosis-secret"},
-            "health-remediation": {"url": "http://127.0.0.1:9001/webhooks/v1/health-remediation", "hmac_secret": "remediation-secret"},
-        }
-        with mock.patch.dict(os.environ, {"NOTIFY_GPTADMIN_AGENT_JOBS_JSON": json.dumps(configured)}, clear=True):
-            jobs = gptadmin_agent_jobs_from_environment()
-        from notification_center.gptadmin_agent import DirectHealthDiagnosisAdapter
-        self.assertIsInstance(jobs["health-diagnosis"], DirectHealthDiagnosisAdapter)
-        from notification_center.gptadmin_agent import DirectHealthRemediationAdapter
-        self.assertIsInstance(jobs["health-remediation"], DirectHealthRemediationAdapter)
 
     def test_durable_remediation_never_falls_back_after_hub_admission(self) -> None:
         responses = iter([
@@ -894,36 +663,6 @@ class GptAdminAgentJobTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "durable job identity"):
             primary.send({"incident": {"id": "inc-1"}}, "delivery-1")
 
-    def test_direct_remediation_does_not_read_gptadmin_profile_file(self) -> None:
-        adapter = DirectHealthRemediationAdapter(config_path=Path("/definitely/unreadable/gptadmin.json"))
-        progress = mock.Mock()
-        with (
-            mock.patch("notification_center.agent_job_helper.run_profile") as run,
-            mock.patch.dict(os.environ, {}, clear=True),
-        ):
-            def fake_run(*_args: object, **kwargs: object) -> dict[str, object]:
-                kwargs["session_callback"]({"session_id": "ses-live-1", "harness": "opencode", "plan_id": "plan-003"})
-                return {"status": "completed", "useful_progress": True, "evidence_refs": ["probe:1"]}
-            run.side_effect = fake_run
-            result = adapter.send_with_progress(
-                {
-                    "incident": {"id": "inc-direct"},
-                    "health_context": {"incident_model": PROJECT_ROUTE_INTENT},
-                    "health_selection": {
-                        "plan_id": "plan-003",
-                        "execution": {"runtime": "opencode", "provider": "minimax-coding-plan", "model": "MiniMax-M3.1-Flash", "reasoning": "default", "topic": "health"},
-                    },
-                },
-                "delivery-direct-1",
-                progress,
-            )
-        self.assertEqual("completed", result["status"])
-        self.assertEqual("opencode", run.call_args.kwargs["profile_override"]["harness"])
-        self.assertEqual("queue", run.call_args.kwargs["profile_override"]["mode"])
-        self.assertEqual("", run.call_args.kwargs["profile_override"]["model"])
-        self.assertEqual(PROJECT_ROUTE_INTENT, run.call_args.args[1]["health"]["incident_model"])
-        self.assertEqual("http://127.0.0.1:18787/api/sessions/new-or-resume", run.call_args.kwargs["profile_override"]["url"])
-        progress.assert_any_call({"agent_session": {"session_id": "ses-live-1", "harness": "opencode", "plan_id": "plan-003"}})
 
     def test_supervisor_classifies_useful_progress_and_ignores_heartbeat_only_updates(self) -> None:
         supervisor = HealthProgressSupervisor(stale_after_seconds=10, now=lambda: 110)
