@@ -12,7 +12,7 @@ import urllib.request
 from typing import Any, Callable, Mapping
 
 from .core import NotificationCenter, ValidationError
-from .health_workflow import TelegramHealthPlanCodec, health_plan_keyboard
+from .health_workflow import TelegramHealthPlanCodec, health_plan_keyboard, plan_from_token
 from .incident_card import controls as incident_controls
 from .selected_card import apply_selected_card, apply_selection_receipt, canonical_choice_ref
 
@@ -1008,7 +1008,8 @@ class TelegramInteractionPoller:
             if self._health_plan_codec is not None:
                 selected = self._health_plan_codec.decode(str(callback.get("data") or ""))
                 if selected is not None:
-                    incident_id, plan_id = selected
+                    incident_id, token = selected
+                    plan_id = plan_from_token(token, [str(plan.get("plan_id") or "") for plan in self._center.latest_health_plans(incident_id)])
                     result = self._center.record_health_plan_selection(incident_id, plan_id, f"telegram:{actor_id}", f"{incident_id}:health.plan:{plan_id}")
                     plans = self._center.latest_health_plans(incident_id)
                     title = next((plan.get("title") for plan in plans if str(plan.get("plan_id") or "") == plan_id), "")
