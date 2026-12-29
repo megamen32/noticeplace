@@ -560,6 +560,8 @@ class TelegramSender:
             health_keyboard = health_plan_keyboard_cards(TelegramHealthPlanCodec(self._action_codec.secret), incident['id'],
                 health_plans, selected_plan_id=str(selected.get('plan_id') or '') or None)
             action_keyboard['inline_keyboard'] = health_keyboard['inline_keyboard'] + action_keyboard['inline_keyboard']
+        if payload.get('plain_after_refusal'):
+            action_keyboard = {'inline_keyboard': []}
         projection = projection_key(text, action_keyboard)
         request_data = {**destination, 'text': telegram_html(text), 'parse_mode': 'HTML', 'disable_web_page_preview': 'true',
                         'reply_markup': json.dumps(action_keyboard, ensure_ascii=False)}
@@ -588,6 +590,11 @@ class TelegramSender:
                 failure = json.loads(error.read(4096))
             except (ValueError, TypeError):
                 raise error
+            if method == "sendMessage" and error.code == 400 and isinstance(failure, dict):
+                # A refusal is certain: nothing arrived. Words without buttons beat silence.
+                _LOG.warning("Telegram refused a message: %s", str(failure.get("description") or "")[:200])
+                if (payload.get('target') or {}).get('owner_question') and action_keyboard.get('inline_keyboard'):
+                    return self.send({**payload, 'health_plans': None, 'plain_after_refusal': True})
             if (method != "editMessageText" or error.code != 400 or not isinstance(failure, dict)
                     or not str(failure.get("description") or "").lower().startswith("bad request: message is not modified")):
                 raise

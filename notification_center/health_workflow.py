@@ -16,6 +16,8 @@ from .incident_model_policy import (
     read_incident_model,
 )
 
+# "h:" + incident id (36) + ":" + token + ":" + signature (12) stays within 64 bytes.
+_PLAN_TOKEN_LENGTH = 12
 _PLAN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _TEXT_LIMIT = 128
 _SUMMARY_LIMIT = 500
@@ -396,6 +398,18 @@ def _default_health_plans() -> list[dict[str, Any]]:
     ]
 
 
+def plan_token(plan_id: str) -> str:
+    """The plan as a button carries it: Telegram refuses the whole message over 64 bytes of button data."""
+    return plan_id if len(plan_id) <= _PLAN_TOKEN_LENGTH else hashlib.sha256(plan_id.encode()).hexdigest()[:_PLAN_TOKEN_LENGTH]
+
+
+def plan_from_token(token: str, plan_ids: list[str]) -> str:
+    """The attached plan a button means; an unknown token stays as it is and is refused later."""
+    if token in plan_ids:
+        return token
+    return next((plan_id for plan_id in plan_ids if plan_token(plan_id) == token), token)
+
+
 def health_plan_keyboard(
     codec: Any,
     incident: Mapping[str, Any] | str,
@@ -449,7 +463,7 @@ class TelegramHealthPlanCodec:
 
     def encode(self, incident_id: str, plan_id: str) -> str:
         safe_incident = _bounded_text(incident_id, 128)
-        safe_plan = _safe_plan_id(plan_id)
+        safe_plan = plan_token(_safe_plan_id(plan_id))
         unsigned = f"h:{safe_incident}:{safe_plan}"
         signature = hmac.new(self._secret, unsigned.encode(), hashlib.sha256).hexdigest()[:12]
         return f"{unsigned}:{signature}"
@@ -523,7 +537,8 @@ class HealthWorkflow:
         parsed = self._codec.decode(callback_data)
         if parsed is None:
             raise ValidationError("invalid health plan callback")
-        incident_id, plan_id = parsed
+        incident_id, token = parsed
+        plan_id = plan_from_token(token, [str(plan.get("plan_id") or "") for plan in self._center.latest_health_plans(incident_id)])
         return self.select_plan(incident_id, f"{incident_id}:health.plan:{plan_id}", plan_id, actor)
 
     def record_progress(
