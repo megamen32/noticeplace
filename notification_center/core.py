@@ -3664,29 +3664,13 @@ class NotificationCenter:
             return claim(self._connection, str(name), str(holder), moment, ttl_seconds)
 
     def run_history_retention_tick(self):
-        """One bounded maintenance batch on the existing agent worker clock."""
-        from .retention import RetentionWorker
-        import socket
+        """Run the due slice of history maintenance on the worker clock."""
+        from .maintenance_clock import MaintenanceClock
         with self._lock:
-            now = time.monotonic()
-            if now < getattr(self, '_history_retention_due', 0):
-                return None
-            self._history_retention_due = now + 60
-            holder = getattr(self, '_history_retention_holder', None)
-            if holder is None:
-                holder = self._history_retention_holder = socket.gethostname()+':'+uuid.uuid4().hex
-            if not self.claim_runtime_lease('history-retention',holder,ttl_seconds=90):
-                return None
-            from .incident_lifecycle import expire_verification_requests
-            expire_verification_requests(self, limit=20)
-            from .retention import close_silent_incidents
-            close_silent_incidents(self._connection, batch_size=100)
-            worker = RetentionWorker(self._connection,batch_size=1000)
-            from .history_compaction import compact_event_details
-            compact_event_details(self._connection,cutoff=time.time()-worker._effective_days()*86400,batch_size=100)
-            from .maintenance_expiry import maintain_expiry
-            maintain_expiry(self._connection, dry_run=False, batch_size=1000)
-            return worker.run_batch(dry_run=False)
+            clock = getattr(self, '_maintenance_clock', None)
+            if clock is None:
+                clock = self._maintenance_clock = MaintenanceClock()
+        return clock.tick(self)
 
     def claim_due_deliveries(self, now_epoch: float | None = None, limit: int = 20, lease_seconds: float = 60, channel_group: str | None = None, delivery_id: str | None = None) -> list[dict[str, Any]]:
         """Claim due work and reclaim an expired worker lease after a crash.

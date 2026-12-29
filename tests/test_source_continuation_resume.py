@@ -196,7 +196,7 @@ class SourceContinuationResumeTests(unittest.TestCase):
         self.assertEqual(self.event['attempt_id'], self.arm_session_autopilot.call_args.kwargs['notice_attempt']['attemptId'])
         with center._connection:
             center._connection.execute("UPDATE deliveries SET status='uncertain',attempt=1 WHERE id=?", (row['id'],))
-        center._history_retention_due = 0
+        del center._maintenance_clock
         with mock.patch('notification_center.incident_lifecycle.time.time', return_value=finished['verification_deadline']+1000):
             center.run_history_retention_tick()
         self.assertEqual(['uncertain'], [r[0] for r in center._connection.execute(

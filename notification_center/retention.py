@@ -72,13 +72,15 @@ class RetentionWorker:
         cutoff = (time.time() if now is None else float(now)) - days * 86400
         storm_deleted = 0
         if not dry_run:
-            storm_marks = ",".join("?" for _ in STORM_AUDIT_TYPES)
+            # One kind at a time in index order: sorting by rowid would read every
+            # old row of the backlog from the disk before the first deletion.
             with self.connection:
-                storm_deleted = max(0, int(self.connection.execute(
-                    "DELETE FROM audit_events WHERE id IN (SELECT id FROM audit_events "
-                    "WHERE created_at < ? AND type IN (" + storm_marks + ") ORDER BY rowid LIMIT ?)",
-                    (cutoff, *STORM_AUDIT_TYPES, self.batch_size),
-                ).rowcount))
+                for kind in STORM_AUDIT_TYPES:
+                    storm_deleted += max(0, int(self.connection.execute(
+                        "DELETE FROM audit_events WHERE rowid IN (SELECT rowid FROM audit_events "
+                        "WHERE type = ? AND created_at < ? ORDER BY created_at LIMIT ?)",
+                        (kind, cutoff, self.batch_size),
+                    ).rowcount))
         replay_types = ",".join("?" for _ in REPLAY_GUARD_AUDIT_TYPES)
         cursor_row = self.connection.execute(
             "SELECT value FROM runtime_settings WHERE key = ?", (CURSOR_SETTING_KEY,)
@@ -131,8 +133,10 @@ class RetentionWorker:
             return RetentionResult(cutoff, days, 0, 0, storm_deleted, bool(dry_run))
         marks = ",".join("?" for _ in ids)
         sample_old = sum(1 for row in page if float(row[1]) < cutoff)
+        # CROSS JOIN keeps the page first. Left to itself SQLite started from
+        # every closed incident and read its whole history for each page.
         eligible_in_page = self.connection.execute(
-            "SELECT count(*) FROM audit_events a JOIN incidents i ON i.id=a.incident_id "
+            "SELECT count(*) FROM audit_events a CROSS JOIN incidents i ON i.id=a.incident_id "
             f"WHERE a.id IN ({marks}) AND a.created_at < ? AND a.type NOT IN ({replay_types}) "
             "AND i.state IN ('resolved','closed','expired','archived') "
             "AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.incident_id=i.id "
