@@ -23,6 +23,11 @@ def question_readiness():
     return {'ready': False, 'reason': 'userio_missing_dial_deadline_and_confirmed_answer'}
 
 
+def question_readback(attempt_id):
+    # No question receipt endpoint exists on fenced-v1. Never probe by sending.
+    return {'status': 'readback_unsupported', 'attempt_id': attempt_id}
+
+
 def expected_request_id(incident_id, delivery_key=''):
     """Exact UserIO Notice Place request identity."""
     incident_id, delivery_key = str(incident_id or ''), str(delivery_key or '')

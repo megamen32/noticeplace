@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 import os
 import urllib.parse
 import urllib.request
@@ -16,6 +17,8 @@ from .core import ValidationError
 
 PROTOCOL = 'noticeplace.question.v1'
 PREFERENCE_PREFIX = 'question-phone:'
+UNSUPPORTED_TIMEOUT = 3600
+LOG = logging.getLogger(__name__)
 
 
 def call_window(preferences, when):
@@ -121,9 +124,58 @@ class QuestionCalls:
         return dict(row) if row else {}
 
     def has_due(self):
+        return self._due(self.clock().timestamp()) is not None
+
+    def _due(self, now):
         with self.center._lock:
-            return self.center._connection.execute("SELECT 1 FROM question_phone_calls WHERE state='queued' "
-                'AND next_attempt_at<=? LIMIT 1', (self.clock().timestamp(),)).fetchone() is not None
+            return self.center._connection.execute(
+                "SELECT * FROM question_phone_calls WHERE state IN ('queued','reconciliation_pending') "
+                'AND next_attempt_at<=? ORDER BY next_attempt_at,created_at LIMIT 1', (now,)).fetchone()
+
+    def _pending(self, request_id, reason):
+        now = self.clock().timestamp()
+        self._update(request_id, 'reconciliation_pending', reason, readback_started_at=now, next_attempt_at=now + 30)
+        LOG.warning('Question call reconciliation_pending: %s', reason)
+
+    def _readback(self, row, now):
+        key = row['request_id']
+        started = row['readback_started_at'] or now
+        age = max(0, now - started)
+        delay = min(900, max(30, age * 2))
+        # Claim this read by moving its due time, so a crash cannot strand it.
+        with self.center._lock, self.center._connection:
+            claimed = self.center._connection.execute(
+                "UPDATE question_phone_calls SET next_attempt_at=?,readback_started_at=? "
+                "WHERE request_id=? AND state='reconciliation_pending' AND next_attempt_at=?",
+                (now + delay, started, key, row['next_attempt_at'])).rowcount
+        if claimed != 1:
+            return False
+        try:
+            receipt = self.phone.question_readback(row['attempt_id'])
+        except Exception:
+            receipt = None
+        if not isinstance(receipt, dict) or receipt.get('attempt_id') != row['attempt_id']:
+            receipt = {}
+        status = receipt.get('status')
+        bound = receipt.get('protocol') == PROTOCOL and receipt.get('request_id') == key
+        call_id = receipt.get('call_id')
+        if bound and status == 'sent' and isinstance(call_id, str) and call_id.strip() and len(call_id) <= 128:
+            self._update(key, 'sent', from_state='reconciliation_pending', call_id=call_id)
+            return True
+        if bound and status == 'never_admitted':
+            self._update(key, 'not_called', 'never_admitted', from_state='reconciliation_pending')
+            return False
+        unsupported = status == 'readback_unsupported'
+        if unsupported and age >= UNSUPPORTED_TIMEOUT:
+            self._update(key, 'readback_unsupported', 'admission_unverified', from_state='reconciliation_pending')
+            LOG.warning('Question call readback_unsupported; admission unverified, Telegram remains available')
+            return False
+        if unsupported:
+            delay = min(delay, UNSUPPORTED_TIMEOUT - age)
+        reason = 'readback_unsupported' if unsupported else 'admission_unverified'
+        self._update(key, 'reconciliation_pending', reason, from_state='reconciliation_pending', next_attempt_at=now + delay)
+        LOG.warning('Question call reconciliation_pending: %s; retry read in %.0fs', reason, delay)
+        return False
 
     def _eligible(self, request, preferences):
         if (request['state'] != 'pending' or request.get('kind') != 'user'
@@ -139,7 +191,7 @@ class QuestionCalls:
         return preferences.get('enabled') is True and preferences.get('muted') is not True
 
     def _update(self, request_id, state, reason='', *, from_state=None, **fields):
-        allowed = {'call_id', 'deadline', 'actor', 'next_attempt_at'}
+        allowed = {'call_id', 'deadline', 'actor', 'next_attempt_at', 'readback_started_at'}
         assert set(fields) <= allowed
         with self.center._lock, self.center._connection:
             values = {'state': state, 'reason': reason, **fields}
@@ -150,11 +202,11 @@ class QuestionCalls:
     def run_once(self):
         """Run in the existing call executor; no timer, watcher or new process."""
         now = self.clock()
-        with self.center._lock:
-            row = self.center._connection.execute("SELECT request_id FROM question_phone_calls WHERE state='queued' "
-                'AND next_attempt_at<=? ORDER BY created_at LIMIT 1', (now.timestamp(),)).fetchone()
+        row = self._due(now.timestamp())
         if row is None:
             return False
+        if row['state'] == 'reconciliation_pending':
+            return self._readback(row, now.timestamp())
         request_id = row['request_id']
         request = self.center.get_human_request_from_telegram(request_id)
         preferences = self.preferences(request['recipient'])
@@ -202,14 +254,15 @@ class QuestionCalls:
                 'require_readback': True, 'require_confirmation': True,
             })
             if (not isinstance(result, dict) or result.get('ok') is not True
-                    or result.get('protocol') != PROTOCOL or not result.get('call_id')):
-                self._update(request_id, 'reconciliation_pending', 'invalid_native_receipt')
+                    or result.get('protocol') != PROTOCOL or not isinstance(result.get('call_id'), str)
+                    or not result['call_id'].strip() or len(result['call_id']) > 128):
+                self._pending(request_id, 'invalid_native_receipt')
                 return False
-            self._update(request_id, 'active', call_id=str(result['call_id'])[:128], deadline=deadline)
+            self._update(request_id, 'active', call_id=result['call_id'], deadline=deadline)
             return True
         except Exception:
             # Do not copy provider errors: they may contain a number or transcript.
-            self._update(request_id, 'reconciliation_pending', 'transport_unavailable_or_unknown')
+            self._pending(request_id, 'transport_unavailable_or_unknown')
             return False
 
     def handle_event(self, event):
@@ -223,13 +276,13 @@ class QuestionCalls:
         if not call_id:
             return False
         with self.center._lock:
-            row = self.center._connection.execute("SELECT * FROM question_phone_calls WHERE call_id=? AND state='active'", (call_id,)).fetchone()
+            row = self.center._connection.execute("SELECT * FROM question_phone_calls WHERE call_id=? AND state IN ('active','sent')", (call_id,)).fetchone()
         if row is None:
             return False
         attempt = dict(row)
         request_id = attempt['request_id']
         if event.get('event') in {'ended', 'error', 'no_answer', 'voicemail'}:
-            self._update(request_id, 'fallback', 'call_ended_without_answer', from_state='active')
+            self._update(request_id, 'fallback', 'call_ended_without_answer', from_state=attempt['state'])
             return False
         if (event.get('event') != 'question_answer' or event.get('confirmed') is not True
                 or event.get('readback') is not True or event.get('protocol') != PROTOCOL
@@ -241,7 +294,7 @@ class QuestionCalls:
         preferences = self.preferences(request['recipient'])
         if request['state'] != 'pending':
             reason = 'canonical_answer_already_resolved' if request['state'] == 'resolved' else 'request_withdrawn'
-            self._update(request_id, 'fallback', reason, from_state='active')
+            self._update(request_id, 'fallback', reason, from_state=attempt['state'])
             return False
         if (not preferences.get('approval_ref') or not self._eligible(request, preferences) or preferences.get('actor') != attempt['actor']
                 or not self.guard(request)):
@@ -252,7 +305,7 @@ class QuestionCalls:
         if request['mode'] == 'choice' and value not in {choice['value'] for choice in request['choices']}:
             return False
         with self.center._lock, self.center._connection:
-            claimed = self.center._connection.execute("UPDATE question_phone_calls SET state='confirming' WHERE request_id=? AND state='active'",
+            claimed = self.center._connection.execute("UPDATE question_phone_calls SET state='confirming' WHERE request_id=? AND state IN ('active','sent')",
                                                        (request_id,)).rowcount
         if claimed != 1:
             return False
@@ -267,5 +320,8 @@ class QuestionCalls:
                          '' if accepted else 'canonical_answer_conflict', from_state='confirming')
             return accepted
         except Exception:
-            self._update(request_id, 'reconciliation_pending', 'completion_outcome_unknown')
+            # Completion is local: a provider delivery receipt cannot prove an answer.
+            current = self.center.get_human_request_from_telegram(request_id)
+            saved = current['state'] == 'resolved' and current['response_value'] == value and current['response_actor'] == attempt['actor']
+            self._update(request_id, 'completed' if saved else 'fallback', '' if saved else 'completion_unconfirmed', from_state='confirming')
             return False

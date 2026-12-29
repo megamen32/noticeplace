@@ -657,6 +657,8 @@ class NotificationCenter:
                                        ("native_polled_at", "REAL")):
                 if column not in incident_columns:
                     self._connection.execute(f"ALTER TABLE incidents ADD COLUMN {column} {definition}")
+            if not any(row['name'] == 'readback_started_at' for row in self._connection.execute('PRAGMA table_info(question_phone_calls)')):
+                self._connection.execute('ALTER TABLE question_phone_calls ADD COLUMN readback_started_at REAL')
             delivery_columns = {str(row["name"]) for row in self._connection.execute("PRAGMA table_info(deliveries)")}
             if "target_json" not in delivery_columns:
                 self._connection.execute("ALTER TABLE deliveries ADD COLUMN target_json TEXT NOT NULL DEFAULT '{}'")

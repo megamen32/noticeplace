@@ -1,6 +1,6 @@
 """Question-call admission and canonical completion; all recipients are synthetic."""
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -284,3 +284,55 @@ def test_outside_window_waits_then_dials_once_with_deadline(setup):
     assert not calls.run_once()
     phone.question_call.assert_called_once()
     assert phone.question_call.call_args.args[0]['not_after'] == datetime.fromisoformat('2032-10-19T20:00:00+03:00').timestamp()
+
+
+@pytest.mark.parametrize('outcome', ['sent', 'never_admitted', 'unsupported'])
+def test_readback_survives_restart_without_redial(setup, outcome, caplog):
+    center, calls, phone, guard, complete, request, _ = setup
+    from notification_center import fenced_call_client
+    key = request['request_id']
+    start = calls.clock()
+    if outcome == 'sent':
+        phone.question_call.return_value = {'ok': True}
+    else:
+        phone.question_call.side_effect = TimeoutError('private detail')
+    assert not calls.run_once()
+    attempt = phone.question_call.call_args.args[0]['attempt_id']
+    db = center._connection.execute('PRAGMA database_list').fetchone()[2]
+    restarted = NotificationCenter(db, {'token': {'project': 'test', 'max_severity': 'important'}}, default_quiet_hours=[])
+    now = start + timedelta(seconds=30)
+    worker = QuestionCalls(restarted, phone, clock=lambda: now, guard=guard, complete=complete)
+    assert worker.has_due()
+    phone.question_readback.return_value = {'status': 'sent', 'attempt_id': 'wrong', 'call_id': 'wrong',
+                                              'protocol': 'noticeplace.question.v1', 'request_id': key}
+    delays = []
+    for response in [None, TimeoutError('private detail'), {'status': 'unknown'}]:
+        phone.question_readback.side_effect = response if isinstance(response, Exception) else None
+        if isinstance(response, dict):
+            phone.question_readback.return_value = response
+        worker.run_once()
+        row = worker.receipt(key)
+        assert row['state'] == 'reconciliation_pending' and not worker.has_due()
+        delays.append(row['next_attempt_at'] - now.timestamp())
+        now += timedelta(seconds=delays[-1])
+    assert 0 < delays[0] < delays[1] < delays[2] <= 900
+    assert 'reconciliation_pending' in caplog.text and 'private detail' not in caplog.text
+    if outcome == 'unsupported':
+        phone.question_readback.side_effect = fenced_call_client.question_readback
+        worker.run_once()
+        assert worker.receipt(key)['state'] == 'reconciliation_pending'
+        now += timedelta(hours=1)
+    else:
+        phone.question_readback.return_value = {'status': outcome, 'attempt_id': attempt, 'request_id': key,
+                                                  'protocol': 'noticeplace.question.v1', 'call_id': 'recovered'}
+    worker.run_once()
+    row = worker.receipt(key)
+    assert row['state'] == {'sent': 'sent', 'never_admitted': 'not_called', 'unsupported': 'readback_unsupported'}[outcome]
+    if outcome == 'sent':
+        assert row['call_id'] == 'recovered'
+    assert not worker.has_due()
+    assert all(call.args == (attempt,) for call in phone.question_readback.call_args_list)
+    assert restarted.resolve_human_request_from_telegram(key, 'telegram:42', 'later')['state'] == 'resolved'
+    phone.question_call.assert_called_once()
+    complete.assert_not_called()
+    restarted._connection.close()

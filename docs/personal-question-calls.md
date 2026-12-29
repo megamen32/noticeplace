@@ -52,6 +52,16 @@ by attempt, and provide authenticated readback by that key, including the
 call ID, request ID, attempt ID, actor, input method, read-back value and
 explicit confirmation. Never retry an ambiguous admission.
 
+After an ambiguous send the worker queries `question_readback(attempt_id)`
+after 30 seconds, then backs off to at most 15 minutes between reads, even
+across restarts. No read submits a call. An authenticated `sent` receipt
+must echo protocol, request and attempt and supply the call ID. It ends
+delivery reconciliation; only a separate confirmed answer resolves the card.
+`never_admitted` with the same binding ends as `not_called`. Unknown results
+remain `reconciliation_pending` with a redacted log entry. If the adapter
+reports `readback_unsupported` after an hour, that becomes the final state;
+it does not imply that the call failed. Telegram stays available.
+
 Focused synthetic verification:
 
 ```sh
