@@ -1010,7 +1010,7 @@ class TelegramInteractionPoller:
                 if selected is not None:
                     incident_id, token = selected
                     plan_id = plan_from_token(token, [str(plan.get("plan_id") or "") for plan in self._center.latest_health_plans(incident_id)])
-                    result = self._center.record_health_plan_selection(incident_id, plan_id, f"telegram:{actor_id}", f"{incident_id}:health.plan:{plan_id}")
+                    result = self._center.record_health_plan_selection(incident_id, plan_id, f"telegram:{actor_id}", f"{incident_id}:health.plan:{plan_id}", trusted=True)
                     plans = self._center.latest_health_plans(incident_id)
                     title = next((plan.get("title") for plan in plans if str(plan.get("plan_id") or "") == plan_id), "")
                     label = self._health_plan_label(plan_id, title)
@@ -1065,7 +1065,7 @@ class TelegramInteractionPoller:
             if parsed is not None and len(parsed) == 3:
                 action, incident_id, plan_id = parsed
                 if action == "health_plan":
-                    result = self._center.record_health_plan_selection(incident_id, plan_id, f"telegram:{actor_id}", f"{incident_id}:health.plan:{plan_id}")
+                    result = self._center.record_health_plan_selection(incident_id, plan_id, f"telegram:{actor_id}", f"{incident_id}:health.plan:{plan_id}", trusted=True)
                     plans = self._center.latest_health_plans(incident_id)
                     title = next((plan.get("title") for plan in plans if str(plan.get("plan_id") or "") == plan_id), "")
                     label = self._health_plan_label(plan_id, title)

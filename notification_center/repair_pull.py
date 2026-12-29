@@ -77,10 +77,18 @@ def report(body: Mapping[str, Any]) -> dict[str, Any]:
         ident, title = str(item.get('id') or ''), _text(item.get('title'), 180)
         if not _OPTION_ID.fullmatch(ident) or not title:
             raise Invalid('option id must be a short lowercase slug and title is required')
-        options.append({'id': ident, 'title': title})
+        option = {'id': ident, 'title': title}
+        if 'off_watch' in item:
+            if type(item['off_watch']) is not bool:
+                raise Invalid('option off_watch must be boolean')
+            option['off_watch'] = item['off_watch']
+        options.append(option)
     if len({o['id'] for o in options}) != len(options):
         raise Invalid('option ids must be unique')
-    return {'outcome': outcome, 'summary': summary, 'options': options,
+    covers_all = body.get('covers_all', False)
+    if type(covers_all) is not bool:
+        raise Invalid('covers_all must be boolean')
+    return {'outcome': outcome, 'summary': summary, 'options': options, 'covers_all': covers_all,
             'session': session(body.get('session'))}
 
 
@@ -110,11 +118,8 @@ def report_effect(job_kind: str, parsed: Mapping[str, Any]) -> str:
     return 'stop'
 
 
-def summary_covers_all(summary: str, member_count: int) -> bool:
-    """A mass-repair summary is explicit before its off-watch decision is shared."""
-    if member_count <= 0:
-        return True
-    return summary.startswith(f'Общий разбор {member_count + 1} инцидентов, вместе с:')
+def plan_allows_off_watch(options: list[Mapping[str, Any]], plan_id: str) -> bool:
+    return any(option.get('id') == plan_id and option.get('off_watch') is True for option in options)
 
 
 def expiry(lease: Mapping[str, Any], now: float) -> str | None:

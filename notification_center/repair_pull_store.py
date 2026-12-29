@@ -113,7 +113,10 @@ def _job(center, row, lease) -> dict[str, Any]:
         selected = center.latest_health_selection(row['incident_id']) or {}
         plan_id = str(selected.get('plan_id') or row['delivery_key'].rsplit(':plan:', 1)[-1])
         title = next((o['title'] for o in (diagnosis or {}).get('options', []) if o['id'] == plan_id), plan_id)
+        selected_option = next((o for o in (diagnosis or {}).get('options', []) if o['id'] == plan_id), {})
         plan = job['plan'] = {'id': plan_id, 'title': title}
+        if selected_option.get('off_watch') is True:
+            plan['off_watch'] = True
     if job_kind == 'continuation':
         continuation = job['continuation'] = {k: v for k, v in (target.get('source_check_continuation') or {}).items()
                                               if k in ('session_id', 'harness', 'attempt_id', 'evidence_refs')}
@@ -377,14 +380,15 @@ def finish_cut_off_reports(center, now: float) -> int:
 def _validate_off_watch(center, row) -> None:
     """Only the owner's recorded plan choice may end monitoring from a report."""
     selected = center.latest_health_selection(row['incident_id']) or {}
-    actor = str(selected.get('actor') or '')
     plan_id = str(selected.get('plan_id') or '')
     expected = str(row['delivery_key'].rsplit(':plan:', 1)[-1])
-    if not ((actor.startswith('owner:') and len(actor) > len('owner:'))
-            or (actor.startswith('telegram:') and actor[len('telegram:'):].isdigit())):
+    if selected.get('trusted_source') not in {'telegram_button', 'owner_token'}:
         raise rule.Invalid('off_watch requires an owner-selected plan')
     if not plan_id or plan_id != expected:
         raise rule.Invalid('off_watch requires the selected repair plan')
+    diagnosis = _latest_diagnosis(center._connection, row['incident_id']) or {}
+    if not rule.plan_allows_off_watch(diagnosis.get('options', []), expected):
+        raise rule.Invalid('selected plan does not allow off_watch')
 
 
 def _dismiss_repair_question(center, incident_id: str, job_id: str, now: float) -> None:
@@ -394,9 +398,13 @@ def _dismiss_repair_question(center, incident_id: str, job_id: str, now: float) 
                      (incident_id,)).fetchone()
     if row is None:
         return
-    if row['status'] in ('queued', 'claimed', 'sending'):
+    if row['status'] in ('queued', 'claimed'):
         db.execute("UPDATE deliveries SET status='cancelled', last_error=?, updated_at=? WHERE id=?",
                    ('off watch selected', now, row['id']))
+        return
+    if row['status'] == 'sending':
+        db.execute("UPDATE deliveries SET last_error=?, updated_at=? WHERE id=? AND status='sending'",
+                   ('off watch selected:' + job_id, now, row['id']))
         return
     try:
         receipt = json.loads(row['result_json'] or '{}')
@@ -416,7 +424,8 @@ def _apply(center, row, effect: str, parsed, link, worker, others=()) -> None:
     incident_id = row['incident_id']
     if effect == 'plans':
         center.record_health_update(incident_id, f"repair-pull:{row['id']}:plans", 'health.plans_attached',
-                                    {'plans': [{'plan_id': o['id'], 'title': o['title']} for o in parsed['options']],
+                                     {'plans': [{'plan_id': o['id'], 'title': o['title'], **({'off_watch': True} if o.get('off_watch') is True else {})}
+                                                for o in parsed['options']],
                                      'summary': parsed['summary']}, actor='repair-worker')
         from .repair_loop import ask
         with center._lock, center._connection:
@@ -438,9 +447,11 @@ def _apply(center, row, effect: str, parsed, link, worker, others=()) -> None:
         with center._lock, center._connection:
             _dismiss_repair_question(center, row['incident_id'], row['id'], time.time())
             close(center, row['incident_id'], 'owner:' + actor)
-            joined = others if rule.summary_covers_all(parsed['summary'], len(others)) else ()
+            joined = others if parsed.get('covers_all') is True else ()
             for incident_id in joined:
                 close(center, incident_id, 'owner:' + actor)
+            if not joined and others:
+                batch.release(center._connection, row['incident_id'], time.time())
         return
     from .repair_loop import notify
     with center._lock, center._connection:

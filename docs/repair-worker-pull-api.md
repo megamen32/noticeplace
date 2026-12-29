@@ -65,5 +65,8 @@ incident. First remove it from the source, then end the incident:
 taken off watch; nothing claims a recovery.
 
 `np-repair` must send `outcome: "off_watch"` after the owner has removed the
-host from its source monitor; `claude-noticeplace` performs the close and
-question-card edit. Herder's `np-repair` workflow is not changed here.
+host from its source monitor. The selected option in the diagnosis report must
+carry `"off_watch": true`; the repair report must send the same selected plan
+and `outcome: "off_watch"`. For a mass-repair job it must also send
+`"covers_all": true` only when the summary covers every named host; otherwise
+omit it (or send `false`) and only the lead incident is closed.
