@@ -4,6 +4,7 @@ No live server, runtime config, plugin install, notification or question replay.
 Run with unittest; HTTP integration uses the official Hermes PM-selected interpreter.
 """
 import json
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ROOT / 'noticeplace-plugin/packages/noticeplace'
@@ -22,8 +24,9 @@ ENDPOINT = 'https://notify.bezrabotnyi.com/mcp'
 
 def loader():
     if not (HERMES / 'hermes_cli/agent_plugins.py').is_file():
-        raise RuntimeError('official Hermes checkout required for this integration gate')
+        pytest.skip('requires the external official Hermes agent program checkout')
     sys.path.insert(0, str(HERMES))
+    pytest.importorskip('pm', reason='requires the external Hermes program module pm')
     from hermes_cli.agent_plugins import load_agent_plugin
     return load_agent_plugin
 
@@ -121,6 +124,14 @@ else:
 
 
 class HermesPortablePluginTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not (HERMES / 'hermes_cli/agent_plugins.py').is_file():
+            raise unittest.SkipTest('requires the external official Hermes agent program checkout')
+        sys.path.insert(0, str(HERMES))
+        if importlib.util.find_spec('pm') is None:
+            raise unittest.SkipTest('requires the external Hermes program module pm')
+
     def package(self, data):
         # Before the fix, exercise the existing release (not a missing-file error).
         return loader()(NEW if NEW.exists() else OLD, data)
