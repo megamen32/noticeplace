@@ -749,7 +749,9 @@ def due_checks_page(center, token, project, source_id, limit=20, cursor=None, wa
         params = [project, source_id, authenticated, int(exact)]
         if verification_consumer_ids:
             placeholders = ','.join('?' for _ in verification_consumer_ids)
-            source_identity += f" OR i.consumer_id IN ({placeholders})"
+            source_identity += (  # the same canonical consumer that verifier() compares
+                " OR COALESCE(NULLIF(json_extract(l.metadata_json,'$.consumer_id'),''),i.consumer_id)"
+                f" IN ({placeholders})")
             params.extend(verification_consumer_ids)
         sql = ("SELECT l.* FROM incident_lifecycle l JOIN incidents i ON i.id=l.incident_id "
                "WHERE i.project=? AND l.source_id=? AND (" + source_identity + ") "

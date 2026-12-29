@@ -58,8 +58,9 @@ cutover the legacy selection behavior remains available.
 
 For UNKNOWN check-result admission, GET incident lifecycle now exposes the last
 check receipt (request ID, idempotency key and result). SourceVerifier clears its
-intent only when exact request/key/generation/state match. A missing/different
-receipt preserves the fence and never replays POST.
+intent only when exact request/key/generation/state match. With a missing or
+different receipt it repeats the same body under the same idempotency key, which
+cannot count twice.
 
 Dynamic source IDs derived from video URLs use the reviewed opt-in
 `verification_owned_sources: true` on an explicit verifier principal. The server
