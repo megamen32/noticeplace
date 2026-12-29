@@ -40,7 +40,7 @@ class MeshBookkeepingTests(unittest.TestCase):
 
         inflight = set()
         with self.assertRaises(sqlite3.OperationalError):
-            module.worker_iteration(Worker(),'agent',2,inflight,None,None,0,None,0,Executor())
+            module.worker_iteration(Worker(),'agent',2,inflight,None,None,0,Executor())
         self.assertEqual({future}, inflight)
 
     def test_runtime_lease_has_one_owner_and_expired_owner_cannot_renew_over_successor(self):

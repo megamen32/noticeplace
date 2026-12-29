@@ -148,7 +148,7 @@ class NotifyCenterWorkerTests(unittest.TestCase):
                 with mock.patch("notification_center.task_decisions.time.time", return_value=1900.0):
                     iteration(
                         worker, "agent", 1, set(), None, None,
-                        time.monotonic() + 60, None, time.monotonic() + 60, object(),
+                        time.monotonic() + 60, object(),
                     )
 
                 result = center.get_human_request("token", request_id)
