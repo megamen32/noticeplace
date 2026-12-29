@@ -45,7 +45,9 @@ def finish_dispatch(center, delivery, receipt):
     from .core import RECONCILIATION_PENDING
     diagnostic = receipt.get('diagnostic') or {}
     outcome, error, delay = RECONCILIATION_PENDING, None, 0
-    if diagnostic.get('stage') == 'pre_request' and diagnostic.get('error') != 'owner_stopped':
+    if diagnostic.get('error') == 'owner_stopped':
+        outcome, error = 'cancelled', 'Запуск остановлен владельцем.'
+    elif diagnostic.get('stage') == 'pre_request':
         error = 'Herder недоступен. Автоматический ремонт не запущен.'
         attempt = delivery['attempt']
         decision = transition('new', 0, time.time() - delivery['created_at'], attempt)

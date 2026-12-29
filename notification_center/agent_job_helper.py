@@ -22,7 +22,6 @@ _EVENT_LIMIT = 64 * 1024
 _RESPONSE_LIMIT = 64 * 1024
 _SESSION_DETAILS_LIMIT = 1024 * 1024
 _HEALTH_CALLBACK_DEFAULT = "/home/roomhacker/.config/gptadmin/health-callback.json"
-_HERDER_SECRETS_PATH = Path("/home/roomhacker/.config/agent-herder/secrets.json")
 _HERDER_AUTH_PATHS = frozenset({
     "/mcp",
     "/internal/human-requests/ask-user-completion",
@@ -300,7 +299,9 @@ def _repair_first_message(profile: Mapping[str, str], event: Mapping[str, Any], 
                 'Сохрани sha256 и квитанцию публикации в evidence_refs итога. Ошибка Git не означает повтор ремонта или успешную публикацию; '
                 'запиши ошибку, сохрани локальный навык и заверши отчёт о фактической работе без ложного подтверждения источника.'
             )
-    sections = [instructions, "Protected callback file reference: " + sanitize_bounded_text(callback_file, 1024)]
+    sections = [instructions]
+    if not os.environ.get('NOTIFY_HERDER_ORIGIN'):
+        sections.append("Protected callback file reference: " + sanitize_bounded_text(callback_file, 1024))
     operator_instruction = event.get("operator_instruction")
     if isinstance(operator_instruction, str) and operator_instruction:
         quoted_instruction = "\n".join(f"> {line}" for line in operator_instruction.split("\n"))
@@ -945,7 +946,7 @@ def _stop_session(profile: Mapping[str, str], session_id: str, runner: Any) -> s
 
 
 def _herder_loopback_profile() -> dict[str, str]:
-    """The daemon-side Herder seam: loopback only, no credentials."""
+    """Use the configured origin, restricting legacy endpoint overrides to loopback."""
     url = os.environ.get('NOTIFY_HEALTH_REMEDIATION_URL', 'http://127.0.0.1:18787/api/sessions/new-or-resume')
     cwd = os.environ.get('NOTIFY_HEALTH_REMEDIATION_CWD', '/home/roomhacker/ServersAdministartion')
     parsed = urllib.parse.urlsplit(url)
@@ -960,21 +961,15 @@ def _herder_loopback_profile() -> dict[str, str]:
 
 def _herder_http_token() -> str:
     """Load the current Herder HTTP credential from its protected source."""
+    from .repair_loop import origin, token
     try:
-        secrets = json.loads(_HERDER_SECRETS_PATH.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+        return token() if origin() else ''
+    except (OSError, ValueError):
         return ""
-    fields = secrets.get("secrets") if isinstance(secrets, Mapping) else None
-    if not isinstance(fields, Mapping):
-        return ""
-    token = fields.get("AGENT_HERDER_HTTP_TOKEN")
-    if not isinstance(token, str) or not token or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
-        return ""
-    return token
 
 
 def _herder_authorized_headers(url: str, headers: Mapping[str, str]) -> dict[str, str]:
-    """Attach the existing Bearer only to the exact local Herder endpoints."""
+    """Scope the bearer to the configured Herder origin."""
     result = dict(headers)
     from .repair_loop import origin, token as configured_token
     if origin():
@@ -1001,12 +996,7 @@ def _herder_authorized_headers(url: str, headers: Mapping[str, str]) -> dict[str
 
 
 def read_herder_human_request(request_id: str, runner: Any = urllib.request.urlopen) -> dict[str, Any]:
-    """Read one durable Herder Human Request through its existing owner-loopback MCP.
-
-    This is deliberately a query only. It never calls ``human_request_resolve``
-    or any session delivery tool, and it rejects non-loopback targets before
-    opening a connection.
-    """
+    """Read a durable human request through Herder MCP without resolving it."""
     safe_request_id = str(request_id or "").strip()
     if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", safe_request_id):
         raise ValueError("Herder human request read requires a UUID")

@@ -821,7 +821,8 @@ def _accept_check(center, token, incident_id, key, body, row, encoded):
     # One healthy observation is a sample, not a recovery. The episode closes
     # only after the source confirmed the target healthy again.
     observe_healthy(center, incident_id, state == 'healthy')
-    confirmed = state == 'healthy' and sustained_healthy(center, incident_id)
+    from .repair_loop import transition, can_resume
+    confirmed = transition(state, 0, 0) == 'closed' and sustained_healthy(center, incident_id)
     if confirmed:
         center._transition(incident_id,'resolved',principal(center,token))
         center.schedule_health_outcome(incident_id,'recovered','source-check:'+row['request_id'])
@@ -836,7 +837,6 @@ def _accept_check(center, token, incident_id, key, body, row, encoded):
     # must keep the episode open, but it must not manufacture a continuation
     # with null session/attempt fields or schedule a repair delivery that has
     # no admitted executor operation behind it.
-    from .repair_loop import can_resume
     if state == 'degraded' and not continuation and all(row[f] for f in ('attempt_id', 'session_id', 'harness')) and can_resume(center, incident_id):
         continuation = {f:row[f] for f in ('session_id','harness','attempt_id','request_id','generation')}
         continuation['incident_id'] = incident_id
