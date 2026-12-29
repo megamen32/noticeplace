@@ -18,6 +18,11 @@ _HEX64 = re.compile(r'[0-9a-f]{64}')
 _STATUSES = {'accepted','ringing','active','failed','unknown','completed','unanswered'}
 
 
+def question_readiness():
+    # fenced-v1 proves pickup on Matrix/Telegram, never a confirmed question answer.
+    return {'ready': False, 'reason': 'userio_missing_dial_deadline_and_confirmed_answer'}
+
+
 def expected_request_id(incident_id, delivery_key=''):
     """Exact UserIO Notice Place request identity."""
     incident_id, delivery_key = str(incident_id or ''), str(delivery_key or '')

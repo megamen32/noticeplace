@@ -56,6 +56,10 @@ def worker_iteration(worker: DeliveryWorker, channel_group: str, max_workers: in
             completion_future = executor.submit(worker.replay_human_completions, min(2, capacity))
             inflight.add(completion_future)
             capacity -= 1
+        questions = getattr(worker, 'question_calls', None)
+        if channel_group == 'call' and questions is not None and questions.has_due():
+            inflight.add(executor.submit(questions.run_once))
+            capacity -= 1
         if capacity > 0:
             for delivery in worker.claim_due(limit=capacity, channel_group=channel_group):
                 inflight.add(executor.submit(worker.deliver, delivery))
@@ -211,6 +215,9 @@ def main() -> None:
         telegram_call=telegram_call, incident_call_order=call_order,
         task_action_owner=HerderActionOwner.from_environment(),
     )
+    from notification_center import fenced_call_client
+    from notification_center.question_phone import QuestionCalls
+    worker.question_calls = QuestionCalls(center, fenced_call_client)
     pool_sizes = {
         "message": max(0, int(os.environ.get("NOTIFY_CENTER_MESSAGE_WORKERS", "2"))),
         "agent": max(0, int(os.environ.get("NOTIFY_CENTER_AGENT_WORKERS", "2"))),
