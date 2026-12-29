@@ -68,11 +68,14 @@ class RetentionWorker:
 
     def run_batch(self, *, now: float | None = None, dry_run: bool = True,
                   full_preview: bool = False) -> RetentionResult:
+        # Full preview is a read-only report, including when a caller also
+        # supplies the ordinary apply flag. Normalize before any mutation.
+        dry_run = bool(dry_run or full_preview)
         days = self._effective_days()
         cutoff = (time.time() if now is None else float(now)) - days * 86400
         storm_deleted = 0
+        storm_marks = ",".join("?" for _ in STORM_AUDIT_TYPES)
         if not dry_run:
-            storm_marks = ",".join("?" for _ in STORM_AUDIT_TYPES)
             with self.connection:
                 storm_deleted = max(0, int(self.connection.execute(
                     "DELETE FROM audit_events WHERE id IN (SELECT id FROM audit_events "
@@ -96,9 +99,15 @@ class RetentionWorker:
             old_total = int(self.connection.execute(
                 "SELECT count(*) FROM audit_events WHERE created_at < ?", (cutoff,)
             ).fetchone()[0])
-            eligible = int(self.connection.execute(
+            # Match both apply paths: disposable storm detail is eligible
+            # independently of incident state, and must count only once.
+            storm_eligible = int(self.connection.execute(
+                "SELECT count(*) FROM audit_events WHERE created_at < ? AND type IN (" + storm_marks + ")",
+                (cutoff, *STORM_AUDIT_TYPES),
+            ).fetchone()[0])
+            eligible = storm_eligible + int(self.connection.execute(
                 "SELECT count(*) FROM audit_events a JOIN incidents i ON i.id=a.incident_id "
-                "WHERE a.created_at < ? AND a.type NOT IN (" + replay_types + ") "
+                "WHERE a.created_at < ? AND a.type NOT IN (" + replay_types + "," + storm_marks + ") "
                 "AND i.state IN ('resolved','closed','expired','archived') "
                 "AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.incident_id=i.id "
                 "AND lower(d.status) NOT IN ('sent','failed','cancelled','superseded')) "
@@ -107,7 +116,7 @@ class RetentionWorker:
                 "OR lower(coalesce(h.task_control_state,'clear')) IN ('pending','sending','unknown','uncertain','requested','stop') "
                 "OR (lower(coalesce(h.task_control_state,'clear'))='acknowledged' "
                 "AND lower(coalesce(h.task_control_kind,''))='hold' AND h.task_resume_ref IS NULL)))",
-                (cutoff, *REPLAY_GUARD_AUDIT_TYPES),
+                (cutoff, *REPLAY_GUARD_AUDIT_TYPES, *STORM_AUDIT_TYPES),
             ).fetchone()[0])
             return RetentionResult(cutoff, days, eligible, max(0, old_total - eligible), 0, True,
                                    full_preview=True)
