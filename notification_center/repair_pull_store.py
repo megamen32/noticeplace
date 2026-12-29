@@ -248,7 +248,11 @@ def report(center, worker, job_id: str, body: Mapping[str, Any], now: float | No
         elif effect == 'finish' and not lease['session_json']:
             raise rule.Invalid('done needs the session link (heartbeat or report session)')
         with center._lock, db:
-            db.execute('UPDATE repair_pull_leases SET report_json=?, updated_at=? WHERE delivery_id=?', (stored, now, job_id))
+            written = db.execute('''UPDATE repair_pull_leases SET report_json=?, updated_at=?
+                WHERE delivery_id=? AND worker=? AND request_key=? AND report_json IS NULL''',
+                (stored, now, job_id, worker['worker'], key))
+            if written.rowcount != 1:
+                raise LeaseLost('the job changed hands while the report arrived')
     if lease['applied_at'] is None:
         _carry_out(center, job_id, now)
     return {'job_id': job_id, 'recorded': True, 'effect': effect, **({'idempotent': True} if repeated else {}),

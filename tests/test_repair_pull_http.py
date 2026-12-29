@@ -297,3 +297,18 @@ def test_worker_gets_the_newest_owner_replies(api):
             center._audit(inc, 'telegram_reply_recorded', 'owner', {'text': f'ответ {n}'})
     replies = call(path + '/heartbeat', {'request_key': 'k1'})[1]['operator_replies']
     assert [r['text'] for r in replies] == [f'ответ {n}' for n in range(5, 25)]
+
+
+def test_report_never_lands_in_the_next_holders_lease(api, monkeypatch):
+    """The job changes hands between the lease check and the write of the report."""
+    from notification_center import repair_pull_store as store
+    center, call, _ = api
+    incident(center)
+    path, body = diagnosed(call)
+
+    def job_changes_hands(*_):
+        store.expire_leases(center, time.time() + 7200)
+        assert call('/v1/repair-jobs/claim', {'request_key': 'k2'})[1]['job'] is not None
+    monkeypatch.setattr(store, '_link_session', job_changes_hands)
+    assert call(path + '/report', {**body, 'session': SESSION})[0] == 409
+    assert call(path + '/report', {**body, 'request_key': 'k2', 'summary': 'Другая причина'})[0] == 200
