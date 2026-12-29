@@ -642,7 +642,7 @@ class NotificationCenter:
                     self._connection.execute(f"ALTER TABLE incidents ADD COLUMN {column} TEXT")
             for column, definition in (("telegram_card_owner_id", "TEXT"), ("telegram_card_updated_at", "REAL"),
                                        ("telegram_card_projection", "TEXT"), ("native_projection_json", "TEXT"),
-                                       ("native_polled_at", "REAL")):
+                                       ("native_polled_at", "REAL"), ("last_signal_at", "REAL")):
                 if column not in incident_columns:
                     self._connection.execute(f"ALTER TABLE incidents ADD COLUMN {column} {definition}")
             delivery_columns = {str(row["name"]) for row in self._connection.execute("PRAGMA table_info(deliveries)")}
@@ -815,7 +815,7 @@ class NotificationCenter:
                 self._connection, "incidents_open_dedup_scope", "incidents",
                 "CREATE UNIQUE INDEX incidents_open_dedup_scope "
                 "ON incidents(project, recipient, IFNULL(consumer_id, ''), dedup_key, IFNULL(correlation_id, '')) "
-                "WHERE state NOT IN ('resolved','discarded')",
+                "WHERE state NOT IN ('resolved','discarded','closed_silent')",
             )
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS incidents_health_episode "
@@ -845,6 +845,10 @@ class NotificationCenter:
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS audit_events_incident_type_created "
                 "ON audit_events(incident_id, type, created_at)"
+            )
+            self._connection.execute(
+                "CREATE INDEX IF NOT EXISTS audit_events_type_created "
+                "ON audit_events(type, created_at)"
             )
             self._ensure_builtin_profiles()
 
@@ -2790,13 +2794,13 @@ class NotificationCenter:
                 existing = self._connection.execute(
                     "SELECT id FROM incidents WHERE project = ? AND recipient = ? "
                     "AND IFNULL(consumer_id, '') = IFNULL(?, '') AND dedup_key = ? "
-                    "AND correlation_id = ? AND state NOT IN ('resolved','discarded')",
+                    "AND correlation_id = ? AND state NOT IN ('resolved','discarded','closed_silent')",
                     (project, recipient, consumer_id, dedup_key, correlation_id),
                 ).fetchone()
             else:
                 existing = self._connection.execute(
                     "SELECT id FROM incidents WHERE project = ? AND recipient = ? "
-                    "AND IFNULL(consumer_id, '') = IFNULL(?, '') AND dedup_key = ? AND state NOT IN ('resolved','discarded')",
+                    "AND IFNULL(consumer_id, '') = IFNULL(?, '') AND dedup_key = ? AND state NOT IN ('resolved','discarded','closed_silent')",
                     (project, recipient, consumer_id, dedup_key),
                 ).fetchone()
             terminal = None
@@ -2816,23 +2820,30 @@ class NotificationCenter:
                 # share a transaction even with an independent policy writer.
                 self._connection.execute(
                     "INSERT INTO incidents(id, project, recipient, kind, severity, title, body, operator_note, "
-                    "dedup_key, collapse_key, consumer_id, state, occurrences, created_at, updated_at, event_type, "
+                    "dedup_key, collapse_key, consumer_id, state, occurrences, created_at, updated_at, last_signal_at, event_type, "
                     "producer, plugin, correlation_id, parent_event_id, parent_incident_id, peer_ip, source_ip, "
                     "proxy_ip, forwarded_for, consumer_policy_revision) VALUES ("
-                    + ", ".join(["?"] * 11) + ", 'open', 1, " + ", ".join(["?"] * 12)
+                    + ", ".join(["?"] * 11) + ", 'open', 1, " + ", ".join(["?"] * 13)
                     + ", COALESCE((SELECT policy_revision FROM consumers WHERE id = ?), 0))",
                     (incident_id, project, recipient, str(event["kind"]), str(event["severity"]), str(event["title"]),
                      str(event.get("body") or ""), str(event.get("operator_note") or "").strip() or None,
-                     dedup_key, event.get("collapse_key"), consumer_id, now, now, event_type, producer, plugin,
+                     dedup_key, event.get("collapse_key"), consumer_id, now, now, now, event_type, producer, plugin,
                      correlation_id, parent_event_id, parent_incident_id, ingress.get("peer_ip"),
                      ingress.get("source_ip"), ingress.get("proxy_ip"), ingress.get("forwarded_for"), consumer_id),
                 )
                 self._audit(incident_id, "incident_created", "producer", {"dedup_key": dedup_key})
+                silent = self._connection.execute(
+                    "SELECT id FROM incidents WHERE project = ? AND recipient = ? AND IFNULL(consumer_id, '') = IFNULL(?, '') "
+                    "AND dedup_key = ? AND state = 'closed_silent' AND id != ? ORDER BY resolved_at DESC, rowid DESC LIMIT 1",
+                    (project, recipient, consumer_id, dedup_key, incident_id)).fetchone()
+                if silent is not None:
+                    self._audit(incident_id, "incident_returned_after_silence", "producer",
+                                {"dedup_key": dedup_key, "previous_incident_id": str(silent["id"])})
                 if parent_incident_id:
                     self._audit(incident_id, "incident_child_linked", "producer", {"parent_incident_id": parent_incident_id, "parent_event_id": parent_event_id})
             elif existing is not None:
                 incident_id = str(existing["id"])
-                self._connection.execute("UPDATE incidents SET occurrences = occurrences + 1, title = ?, body = ?, operator_note = ?, updated_at = ? WHERE id = ?", (str(event["title"]), str(event.get("body") or ""), str(event.get("operator_note") or "").strip() or None, now, incident_id))
+                self._connection.execute("UPDATE incidents SET occurrences = occurrences + 1, title = ?, body = ?, operator_note = ?, updated_at = ?, last_signal_at = ? WHERE id = ?", (str(event["title"]), str(event.get("body") or ""), str(event.get("operator_note") or "").strip() or None, now, now, incident_id))
                 self._audit(incident_id, "incident_repeated", "producer", {"dedup_key": dedup_key})
             else:
                 incident_id = str(terminal["id"])
@@ -2918,7 +2929,8 @@ class NotificationCenter:
                     "FROM incidents AS member JOIN incidents AS card "
                     "ON card.id=COALESCE(member.telegram_card_owner_id,member.id) "
                     "WHERE member.project=? AND member.recipient=? AND member.collapse_key=? "
-                    "AND member.id!=? AND member.state!='discarded' "
+                    "AND member.id!=? AND member.state NOT IN ('discarded','closed_silent') "
+                    "AND card.state!='closed_silent' "
                     "AND (member.state!='resolved' OR member.created_at>=?) "
                     "GROUP BY card.id ORDER BY MIN(member.created_at),MIN(member.rowid)",
                     (incident['project'], incident['recipient'], family, incident_id, cutoff),
@@ -3084,33 +3096,33 @@ class NotificationCenter:
                 if scoped_consumer:
                     row = self._connection.execute(
                         "SELECT id, severity FROM incidents WHERE project = ? AND recipient = ? AND dedup_key = ? "
-                        "AND IFNULL(consumer_id, '') = ? AND correlation_id = ? AND state NOT IN ('resolved','discarded')",
+                        "AND IFNULL(consumer_id, '') = ? AND correlation_id = ? AND state NOT IN ('resolved','discarded','closed_silent')",
                         (project, recipient, dedup_key, scoped_consumer, correlation_id),
                     ).fetchone()
                 else:
                     row = self._connection.execute(
                         "SELECT id, severity FROM incidents WHERE project = ? AND recipient = ? AND dedup_key = ? "
-                        "AND correlation_id = ? AND state NOT IN ('resolved','discarded')",
+                        "AND correlation_id = ? AND state NOT IN ('resolved','discarded','closed_silent')",
                         (project, recipient, dedup_key, correlation_id),
                     ).fetchone()
                 if row is None:
                     if scoped_consumer:
                         conflicting = self._connection.execute(
                             "SELECT id FROM incidents WHERE project = ? AND recipient = ? AND dedup_key = ? "
-                            "AND IFNULL(consumer_id, '') = ? AND state NOT IN ('resolved','discarded') LIMIT 1",
+                            "AND IFNULL(consumer_id, '') = ? AND state NOT IN ('resolved','discarded','closed_silent') LIMIT 1",
                             (project, recipient, dedup_key, scoped_consumer),
                         ).fetchone()
                     else:
                         conflicting = self._connection.execute(
                             "SELECT id FROM incidents WHERE project = ? AND recipient = ? AND dedup_key = ? "
-                            "AND state NOT IN ('resolved','discarded') LIMIT 1",
+                            "AND state NOT IN ('resolved','discarded','closed_silent') LIMIT 1",
                             (project, recipient, dedup_key),
                         ).fetchone()
                     if conflicting is not None:
                         raise ValidationError("health recovery correlation_id does not match an active episode")
             else:
                 row = self._connection.execute(
-                    "SELECT id, severity FROM incidents WHERE project = ? AND recipient = ? AND dedup_key = ? AND state NOT IN ('resolved','discarded')",
+                    "SELECT id, severity FROM incidents WHERE project = ? AND recipient = ? AND dedup_key = ? AND state NOT IN ('resolved','discarded','closed_silent')",
                     (project, recipient, dedup_key),
                 ).fetchone()
             event_id = f"evt_{uuid.uuid4().hex}"
@@ -3410,6 +3422,8 @@ class NotificationCenter:
             return None
         if self._pending_operator_question(incident_id):
             return None
+        if channel == 'telegram.main' and ((target or {}).get('health_outcome') or {}).get('options'):
+            return None
         internal_notice = str(incident['event_type'] or '') in {'executor.digest', 'agent.done'}
         if incident['kind'] != 'incident' and not internal_notice:
             return None
@@ -3445,7 +3459,7 @@ class NotificationCenter:
             incident = self._row(self._connection.execute(
                 "SELECT severity, event_type FROM incidents WHERE id = ?", (incident_id,)
             ).fetchone())
-            if self._pending_operator_question(incident_id):
+            if self._pending_operator_question(incident_id) or ((target or {}).get('health_outcome') or {}).get('options'):
                 mode = 'decisions'
             elif incident and (self._manual_card_update_allowed(incident_id, channel, target)
                                or self._resolved_card_update_allowed(incident_id, channel, target)):
@@ -3665,11 +3679,13 @@ class NotificationCenter:
                 return None
             from .incident_lifecycle import expire_verification_requests
             expire_verification_requests(self, limit=20)
-            worker = RetentionWorker(self._connection,batch_size=100)
+            from .retention import close_silent_incidents
+            close_silent_incidents(self._connection, batch_size=100)
+            worker = RetentionWorker(self._connection,batch_size=1000)
             from .history_compaction import compact_event_details
             compact_event_details(self._connection,cutoff=time.time()-worker._effective_days()*86400,batch_size=100)
             from .maintenance_expiry import maintain_expiry
-            maintain_expiry(self._connection, dry_run=False, batch_size=100)
+            maintain_expiry(self._connection, dry_run=False, batch_size=1000)
             return worker.run_batch(dry_run=False)
 
     def claim_due_deliveries(self, now_epoch: float | None = None, limit: int = 20, lease_seconds: float = 60, channel_group: str | None = None, delivery_id: str | None = None) -> list[dict[str, Any]]:
@@ -3688,6 +3704,9 @@ class NotificationCenter:
         if channel_group not in channel_filters:
             raise ValidationError("unsupported delivery channel group")
         with self._lock, self._connection:
+            if channel_group in (None, 'call'):
+                from .call_outcomes import resume_pending
+                resume_pending(self)
             # Age in the database clock domain: python time may be mocked, the
             # delivery rows are not.
             db_now = float(self._connection.execute("SELECT strftime('%s','now')").fetchone()[0])
@@ -3724,21 +3743,30 @@ class NotificationCenter:
                 cursor = self._connection.execute("UPDATE deliveries SET status = 'claimed', claimed_at = ?, attempt = attempt + 1, updated_at = ? WHERE id = ? AND (status = 'queued' OR (status = 'claimed' AND claimed_at <= ?))", (now, now, row["id"], now - max(1, lease_seconds)))
                 if cursor.rowcount != 1:
                     continue
+                if row['channel'] in ('gptadmin.agent:health-diagnosis', 'gptadmin.agent:health-remediation'):
+                    from .repair_loop import claim_allowed
+                    if not claim_allowed(self, row, db_now):
+                        self._connection.execute("UPDATE deliveries SET status='queued',attempt=attempt-1,claimed_at=NULL,due_at=? WHERE id=? AND status='claimed'", (now+15,row['id']))
+                        continue
                 claimed = self._connection.execute("SELECT * FROM deliveries WHERE id = ?", (row["id"],)).fetchone()
                 result.append(dict(claimed))
             return result
 
-    def reconciliation_pending_deliveries(self, limit: int = 20, channels: list[str] | None = None) -> list[dict[str, Any]]:
+    def reconciliation_pending_deliveries(self, limit: int = 20, channels: list[str] | None = None, now: float | None = None) -> list[dict[str, Any]]:
         """Return bounded readback work without reopening an external send."""
+        now = time.time() if now is None else float(now)
         with self._lock:
-            if channels is not None and not channels:
-                return []
-            channel_filter = " AND d.channel IN (" + ",".join("?" for _ in channels) + ")" if channels is not None else ""
+            channel_filter = ("(d.channel IN (" + ",".join("?" for _ in channels) + ") OR d.created_at<=?)"
+                              if channels else "d.created_at<=?")
+            channel_params = (*(channels or []), now - 86400) if channels else (now - 86400,)
             rows = self._connection.execute(
                 "SELECT d.*, i.consumer_id FROM deliveries d JOIN incidents i ON i.id=d.incident_id "
-                "WHERE d.status = ? AND i.state != 'discarded' " + channel_filter +
-                " ORDER BY d.updated_at, d.rowid LIMIT ?",
-                (RECONCILIATION_PENDING, *(channels or []), max(1, min(int(limit), 100))),
+                "WHERE " + channel_filter + " AND d.status = ? AND i.state != 'discarded' "
+                "AND (d.created_at<=? OR json_extract(d.result_json, '$._reconciliation.next_at') IS NULL "
+                "OR json_extract(d.result_json, '$._reconciliation.next_at')<=?) "
+                "ORDER BY CASE WHEN d.created_at<=? THEN 0 ELSE 1 END, d.updated_at, d.rowid LIMIT ?",
+                (*channel_params, RECONCILIATION_PENDING, now - 86400, now, now - 86400,
+                 max(1, min(int(limit), 100))),
             ).fetchall()
             return [dict(row) for row in rows]
 
@@ -3768,6 +3796,9 @@ class NotificationCenter:
             if before is None or before['status'] != 'claimed' or before['claimed_at'] != claimed_at or before['attempt'] != attempt:
                 return False
             denial = self._delivery_denial_reason(str(before['incident_id']), str(before['channel']), json.loads(before['target_json'] or '{}'))
+            if self._connection.execute("SELECT 1 FROM incidents WHERE id=? AND state='closed_silent'",
+                                        (before['incident_id'],)).fetchone():
+                denial = 'incident_closed_silent'
             if denial:
                 self._connection.execute(
                     "UPDATE deliveries SET status='cancelled',last_error=?,updated_at=? WHERE id=? AND status='claimed' AND claimed_at=? AND attempt=?",
@@ -3783,7 +3814,7 @@ class NotificationCenter:
             row = self._connection.execute(
                 "SELECT d.*, i.project, i.recipient, i.dedup_key, i.collapse_key FROM deliveries d JOIN incidents i ON i.id=d.incident_id WHERE d.id=?", (delivery_id,),
             ).fetchone()
-            if row is not None and str(row["channel"]).startswith("telegram.") and not str(row["channel"]).endswith(".call"):
+            if row is not None and str(row["channel"]).startswith("telegram.") and not str(row["channel"]).endswith(".call") and not row['delivery_key'].endswith(':calls-missed'):
                 owner_id = self.telegram_card_owner(str(row['incident_id']))
                 owner = self.get_incident(owner_id) or {}
                 from .incident_card import setting
@@ -3878,7 +3909,7 @@ class NotificationCenter:
         key = self._call_problem_key(row)
         previous = self._connection.execute("SELECT last_attempt_at,last_delivery_id FROM call_problem_budgets WHERE scope_key=?", (key,)).fetchone()
         from .incident_call_chain import continuation, metadata, intended
-        if continuation(self, row, previous):
+        if continuation(self, row, previous, now):
             self._connection.execute('UPDATE call_problem_budgets SET last_delivery_id=? WHERE scope_key=?', (row['id'],key))
             self._audit(str(row['incident_id']), 'call_chain_continued', 'policy', {'delivery_id':row['id']})
             return True
@@ -4018,7 +4049,7 @@ class NotificationCenter:
             "AND incident_id IN (SELECT id FROM incidents WHERE id=? OR telegram_card_owner_id=?)",
             (now, now, CARD_RECEIPT_PENDING, owner_id, owner_id))
 
-    def complete_delivery(self, delivery_id: str, outcome: str, error: str | None = None, retry_after_seconds: float = 30, claimed_at: float | None = None, attempt: int | None = None, result: Mapping[str, Any] | None = None, schedule_failure_neighbours: bool = True, reconciliation: bool = False, expected_result_json: str | None = None, terminal_reconciliation: bool = False) -> None:
+    def complete_delivery(self, delivery_id: str, outcome: str, error: str | None = None, retry_after_seconds: float = 30, claimed_at: float | None = None, attempt: int | None = None, result: Mapping[str, Any] | None = None, schedule_failure_neighbours: bool = True, reconciliation: bool = False, expected_result_json: str | None = None) -> None:
         """Mark one claim sent, cancelled, or safely queued for a future retry."""
         if outcome not in ("sent", "failed", "cancelled", "retry", "uncertain", RECONCILIATION_PENDING, "superseded"):
             raise ValidationError("delivery outcome must be sent, failed, cancelled, retry, reconciliation_pending, or superseded")
@@ -4028,7 +4059,7 @@ class NotificationCenter:
         safe_error = " ".join((error or "").replace("\x00", "").splitlines())[-1000:] or None
         with self._lock, self._connection:
             row = self._connection.execute(
-                "SELECT d.id, d.status, d.claimed_at, d.attempt, d.incident_id, d.channel, d.delivery_key, "
+                "SELECT d.id, d.status, d.claimed_at, d.attempt, d.incident_id, d.channel, d.delivery_key, d.updated_at, d.created_at, "
                 "d.policy_step_id, d.repeat_number, d.target_json, i.state, i.consumer_id, "
                 "i.consumer_policy_revision, i.event_type "
                 "FROM deliveries d JOIN incidents i ON i.id = d.incident_id WHERE d.id = ?", (delivery_id,),
@@ -4038,11 +4069,18 @@ class NotificationCenter:
             if reconciliation and str(row["status"]) != RECONCILIATION_PENDING:
                 return
             from .incident_call_chain import metadata, receipt_projection, advance, fallback_evidence
+            from .reconciliation_policy import RECONCILIATION_TTL_SECONDS
             chain = metadata(row)
+            # Only the day limit, checked here, may end a fenced attempt.
+            day_limit_end = (reconciliation and outcome == 'failed'
+                             and now - float(row['created_at']) >= RECONCILIATION_TTL_SECONDS)
+            if chain and reconciliation and outcome == RECONCILIATION_PENDING:
+                # Query-only readback must not restart the grace period.
+                now = row['updated_at']
             if chain is not None and str(row['status']) not in {'claimed','sending',RECONCILIATION_PENDING}:
                 return
             if (chain is not None and 'fenced_plan' in chain and row['channel'] in {'matrix.call','telegram.call'}
-                    and reconciliation and not terminal_reconciliation):
+                    and reconciliation and not day_limit_end):
                 return
             if (chain is not None and 'fenced_plan' in chain and row['channel'] in {'matrix.call','telegram.call'}
                     and row['status']=='sending' and outcome=='retry'):
@@ -4054,7 +4092,8 @@ class NotificationCenter:
             bounded_result = receipt_projection(result) if chain is not None else result
             if (chain is not None and 'fenced_plan' in chain and row['channel'] in {'matrix.call','telegram.call'}
                     and isinstance(bounded_result, Mapping) and bounded_result.get('receipt_type')
-                    and (row['status']!='sending' or claimed_at is None or attempt is None or reconciliation)):
+                    and (row['status']!='sending' or claimed_at is None or attempt is None or reconciliation)
+                    and not day_limit_end):
                 # A versioned receipt only belongs to the exact newly reserved
                 # sending lease. Neither unreserved work nor crash readback may
                 # consume it or create another channel.
@@ -4093,7 +4132,7 @@ class NotificationCenter:
                 return
             if attempt is not None and int(row["attempt"] or 0) != int(attempt):
                 return
-            if outcome in ("sent", "failed", "retry") and str(row["state"]) not in DELIVERABLE_STATES and not _is_session_notice(row) and not (str(row["channel"]).startswith("gptadmin.agent:") and row["state"] == "acknowledged") and not (outcome in {"sent", "failed"} and (row["status"] == "sending" or (reconciliation and direct_diagnosis) or (terminal_reconciliation and reconciliation and outcome == "failed"))):
+            if outcome in ("sent", "failed", "retry") and str(row["state"]) not in DELIVERABLE_STATES and not _is_session_notice(row) and not (str(row["channel"]).startswith("gptadmin.agent:") and row["state"] == "acknowledged") and not (outcome in {"sent", "failed"} and (row["status"] == "sending" or (reconciliation and direct_diagnosis))):
                 outcome = "cancelled"
                 safe_error = safe_error or "incident is no longer active"
             if outcome == "retry":
@@ -4109,7 +4148,7 @@ class NotificationCenter:
             if outcome == 'sent' and isinstance(result, Mapping) and result.get('card_deleted'):
                 self._audit(str(row['incident_id']), 'telegram_card_deleted', 'worker',
                             {'chat_id': result['chat_id'], 'message_id': result['message_id'], 'delivery_id': delivery_id})
-            if outcome == 'sent' and str(row['channel']).startswith('telegram.') and not str(row['channel']).endswith('.call') and isinstance(result, Mapping) and result.get('message_id') and not result.get('card_deleted'):
+            if outcome == 'sent' and str(row['channel']).startswith('telegram.') and not str(row['channel']).endswith('.call') and not row['delivery_key'].endswith(':calls-missed') and isinstance(result, Mapping) and result.get('message_id') and not result.get('card_deleted'):
                 if not result.get('coalesced'):
                     self._connection.execute("UPDATE incidents SET telegram_card_updated_at=?,telegram_card_projection=COALESCE(?,telegram_card_projection) WHERE id=?",
                                              (now, result.get('card_projection'), self.telegram_card_owner(str(row['incident_id']))))
@@ -4118,7 +4157,7 @@ class NotificationCenter:
                                          (str(result['chat_id']), int(result['message_id']), row['incident_id']))
                 if row['state'] in {'resolved', 'acknowledged'} and not result.get('coalesced') and not _is_session_notice(row):
                     self.queue_incident_card_refresh(str(row['incident_id']), now)
-            if chain is not None and not terminal_reconciliation:
+            if chain is not None:
                 advance(self, row, outcome, bounded_result, now)
             elif (outcome in {"failed", "retry"} and schedule_failure_neighbours
                   and str(row["state"]) in DELIVERABLE_STATES and not _is_session_notice(row)):
@@ -4157,8 +4196,9 @@ class NotificationCenter:
             self._audit(str(row["incident_id"]), f"delivery_{outcome}", "worker", {"delivery_id": delivery_id, "error": safe_error})
             # A failed executor launch escalates regardless of the incident's
             # review state: the owner policy is about the executor, not the card.
+            # A receipt that merely ran out is no news about launches today.
             launch_failure = row if (outcome == "failed" and str(row["channel"]).startswith("gptadmin.agent:")
-                                     and safe_error) else None
+                                     and safe_error and not day_limit_end) else None
         if launch_failure:
             # A failed shared executor route is a platform emergency, outside
             # the scheduling transaction to respect the store lock.
@@ -4634,7 +4674,7 @@ class NotificationCenter:
             owner_id = self.telegram_card_owner(incident_id)
             rows = self._connection.execute(
                 "SELECT result_json FROM deliveries WHERE incident_id IN (SELECT id FROM incidents WHERE id=? OR telegram_card_owner_id=?) AND status='sent' "
-                "AND (channel LIKE 'telegram.%' AND channel NOT LIKE '%.call') ORDER BY updated_at, rowid", (owner_id, owner_id),
+                "AND delivery_key NOT LIKE '%:calls-missed' AND (channel LIKE 'telegram.%' AND channel NOT LIKE '%.call') ORDER BY updated_at, rowid", (owner_id, owner_id),
             ).fetchall()
         card = None
         for row in rows:
@@ -5710,7 +5750,7 @@ class NotificationCenter:
                 with self._connection:
                     selection = self._connection.execute(
                         "INSERT INTO health_plan_selections(incident_id, plan_id, idempotency_key, created_at) "
-                        "SELECT id, ?, ?, ? FROM incidents WHERE id=? AND state NOT IN ('resolved','discarded')",
+                        "SELECT id, ?, ?, ? FROM incidents WHERE id=? AND state NOT IN ('resolved','discarded','closed_silent')",
                         (safe_plan, idempotency_key, time.time(), incident_id),
                     )
                     if selection.rowcount != 1:
@@ -5862,6 +5902,8 @@ class NotificationCenter:
         return result
 
     def _require_health_progress_plan(self, incident_id, safe_plan):
+        if safe_plan and self._health_selected_plan(incident_id) == safe_plan:
+            return
         candidates = self._health_plan_candidates(incident_id)
         # A repair-first executor has no plan card: its own pinned plan carries
         # the progress. A card-backed incident keeps the selection gate.
@@ -6238,10 +6280,10 @@ class NotificationCenter:
             where = "project = ? AND " + where
             params.insert(0, str(project))
         if include_resolved:
-            where += " AND state != 'discarded' AND (state != 'resolved' OR resolved_at >= ?)"
+            where += " AND state NOT IN ('discarded','closed_silent') AND (state != 'resolved' OR resolved_at >= ?)"
             params.append(time.time() - 86400)
         else:
-            where += " AND state NOT IN ('resolved','discarded')"
+            where += " AND state NOT IN ('resolved','discarded','closed_silent')"
         terms = [term for term in str(query or "").casefold().split() if term][:8]
         for term in terms:
             where += " AND (lower(COALESCE(title,'')) LIKE ? OR lower(COALESCE(body,'')) LIKE ? OR lower(project) LIKE ?)"
@@ -6251,11 +6293,13 @@ class NotificationCenter:
         # The separate mesh read connection serializes itself; a shared SQLite
         # connection still needs the center lock. The two statements may then
         # observe different instants, which a bounded context view tolerates.
+        from .open_incidents import broken_window_seconds, project_open_incidents
         with (self._lock if self._read_connection is self._connection else nullcontext()):
+            window = broken_window_seconds(self._read_connection)
             total = self._read_connection.execute(
                 "SELECT count(*) FROM incidents WHERE " + where, params).fetchone()[0]
             rows = self._read_connection.execute(
-                "SELECT id, project, state, severity, title, body, updated_at, resolved_at FROM incidents WHERE "
+                "SELECT id, project, state, severity, title, body, created_at, updated_at, resolved_at, occurrences FROM incidents WHERE "
                 + where + " ORDER BY CASE severity WHEN 'emergency' THEN 6 WHEN 'critical' THEN 5 "
                 "WHEN 'important' THEN 4 WHEN 'notice' THEN 3 WHEN 'info' THEN 2 ELSE 1 END DESC, updated_at DESC LIMIT ?",
                 (*params, bound)).fetchall()
@@ -6265,14 +6309,18 @@ class NotificationCenter:
                 "id": str(row["id"]), "project": str(row["project"]), "state": str(row["state"]),
                 "severity": str(row["severity"]), "title": str(row["title"] or "")[:600],
                 "body": str(row["body"] or "")[:2000],
+                "created_at": float(row["created_at"] or 0),
                 "updated_at": float(row["updated_at"] or 0),
                 "resolved_at": float(row["resolved_at"]) if row["resolved_at"] else None,
             })
+        triage = project_open_incidents([dict(item, occurrences=row['occurrences']) for item, row in zip(items, rows)],
+                                        now=time.time(), broken_window=window)
+        triage["folded_count"] += max(0, int(total) - len(items))
         return {
             "schema": "noticeplace.incident.context.v1", "project": str(project),
             "audiences": audiences, "total_in_scope": int(total), "returned": len(items),
             "truncated": int(total) > len(items), "includes_recent_resolved": bool(include_resolved),
-            "incidents": items,
+            "incidents": items, "triage": triage,
         }
 
     def incident_session_binding(self, incident_id: str) -> dict[str, Any]:
@@ -6313,9 +6361,14 @@ class NotificationCenter:
                     or self._notification_prefix_muted(project, recipient, collapse, dedup)
                 incident["lifecycle"] = self.incident_lifecycle(incident_id)
                 jobs = self._connection.execute(
-                    "SELECT id,status,result_json FROM deliveries WHERE incident_id=? AND channel='gptadmin.agent:health-diagnosis' ORDER BY created_at",
+                    "SELECT id,status,result_json,last_error FROM deliveries WHERE incident_id=? AND channel='gptadmin.agent:health-diagnosis' ORDER BY created_at",
                     (incident_id,)).fetchall()
                 incident['diagnosis_jobs'] = []
+                if jobs and incident['state'] != 'resolved':
+                    if str(jobs[-1]['last_error'] or '').startswith('Herder недоступен'):
+                        incident['repair_note'] = jobs[-1]['last_error']
+                    elif not incident['lifecycle']:
+                        incident['repair_note'] = 'У источника нет проверки. Ждём прекращения сигнала.'
                 for job in jobs:
                     try:
                         receipt = json.loads(job['result_json'] or '{}')
@@ -7166,7 +7219,7 @@ class NotificationCenter:
         if (info.st_dev, info.st_ino) != (device, inode):
             raise ValueError("active SQLite store identity changed")
 
-    def _readonly_service_probe(self) -> tuple[dict[str, int], dict[str, str]]:
+    def _readonly_service_probe(self) -> tuple[dict[str, int], dict[str, str], dict]:
         """Read the same committed SQLite store when only the writer lock is busy."""
         if self._health_sqlite_identity is None:
             raise ValueError("independent health probe requires an existing SQLite runtime")
@@ -7185,10 +7238,12 @@ class NotificationCenter:
             if opened is None or Path(opened[2]) != path:
                 raise ValueError("active SQLite store path changed")
             counts = self._service_delivery_counts(reader)
+            from .call_outcomes import call_health
+            voice = call_health(reader)
             self._verify_health_sqlite_identity()
             if time.monotonic() >= deadline:
                 raise TimeoutError("SQLite health query deadline exceeded")
-        return counts, _store_observation(False, str(path))
+        return counts, _store_observation(False, str(path)), voice
 
     def service_health(self) -> dict[str, Any]:
         """Bounded watchdog probe; historical card audits are not a liveness check.
@@ -7201,11 +7256,14 @@ class NotificationCenter:
         active_store = None
         counts = {}
         storage_probe = "unavailable"
+        from .call_outcomes import call_health
+        voice = {'calls': {}, 'calls_ok': False}
         acquired = self._lock.acquire(timeout=0.25)
         try:
             if acquired:
                 self._verify_health_sqlite_identity()
                 counts = self._service_delivery_counts(self._connection)
+                voice = call_health(self._connection)
                 self._verify_health_sqlite_identity()
                 if self._store_transport is not None:
                     active_store = _store_observation(True, None)
@@ -7215,7 +7273,7 @@ class NotificationCenter:
                 storage_ready = True
                 storage_probe = "primary"
             elif self._health_sqlite_identity is not None:
-                counts, active_store = self._readonly_service_probe()
+                counts, active_store, voice = self._readonly_service_probe()
                 storage_ready = True
                 storage_probe = "sqlite_readonly"
         except (sqlite3.Error, OSError, ValueError):
@@ -7228,6 +7286,7 @@ class NotificationCenter:
         attention = bool(counts.get(RECONCILIATION_PENDING, 0) or counts.get('uncertain', 0) or counts.get('sending', 0))
         return {
             'schema': 'notify.health.v1', 'service': 'notification-center',
+            **voice,
             'status': 'ok' if service_ready and not attention else 'degraded',
             'service_ready': service_ready, 'storage_ready': storage_ready,
             'dispatcher_ready': dispatcher_ready,
@@ -7244,6 +7303,8 @@ class NotificationCenter:
 
     def health(self) -> dict[str, Any]:
         """Probe durable dependencies and return only safe externally visible state."""
+        from .call_outcomes import call_health
+        voice = {'calls': {}, 'calls_ok': False}
         storage_ready = False
         queued: int | None = None
         sending: int | None = None
@@ -7256,6 +7317,7 @@ class NotificationCenter:
                 queued = self._connection.execute("SELECT COUNT(*) AS count FROM deliveries WHERE status = 'queued'").fetchone()["count"]
                 sending = self._connection.execute("SELECT COUNT(*) AS count FROM deliveries WHERE status = 'sending'").fetchone()["count"]
                 uncertain = 0
+                voice = call_health(self._connection)
                 reconciliation_pending = self._connection.execute(
                     "SELECT COUNT(*) AS count FROM deliveries WHERE status = ?",
                     (RECONCILIATION_PENDING,),
@@ -7364,6 +7426,7 @@ class NotificationCenter:
         ready = storage_ready and dispatcher_ready and sending == 0 and reconciliation_pending == 0 and reconciliation_required == 0
         return {
             "schema": "notify.health.v1",
+            **voice,
             "service": "notification-center",
             "status": "ok" if ready else "degraded",
             "storage_ready": storage_ready,

@@ -16,7 +16,7 @@ DISCARD = "incident_discard_episode"
 OPEN_SQL = (
     "CREATE UNIQUE INDEX incidents_open_dedup_scope "
     "ON incidents(project, recipient, IFNULL(consumer_id, ''), dedup_key, IFNULL(correlation_id, '')) "
-    "WHERE state NOT IN ('resolved','discarded')"
+    "WHERE state NOT IN ('resolved','discarded','closed_silent')"
 )
 DISCARD_SQL = (
     "CREATE INDEX incident_discard_episode "

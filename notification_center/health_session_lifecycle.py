@@ -14,6 +14,9 @@ from .source_gate import source_launch_fields
 
 
 def _archive_profile() -> dict[str, str]:
+    from .repair_loop import origin
+    if origin():
+        return {'url': origin() + '/api/sessions/new-or-resume', 'cwd': '/', 'harness': 'codex'}
     # Reuse the Notice service's existing direct-Herder seam. Hub helper
     # profiles belong to roomhacker/0600 and are unreadable by this daemon.
     url = os.environ.get('NOTIFY_HEALTH_REMEDIATION_URL', 'http://127.0.0.1:18787/api/sessions/new-or-resume')

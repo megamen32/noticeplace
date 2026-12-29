@@ -22,7 +22,6 @@ _EVENT_LIMIT = 64 * 1024
 _RESPONSE_LIMIT = 64 * 1024
 _SESSION_DETAILS_LIMIT = 1024 * 1024
 _HEALTH_CALLBACK_DEFAULT = "/home/roomhacker/.config/gptadmin/health-callback.json"
-_HERDER_SECRETS_PATH = Path("/home/roomhacker/.config/agent-herder/secrets.json")
 _HERDER_AUTH_PATHS = frozenset({
     "/mcp",
     "/internal/human-requests/ask-user-completion",
@@ -116,9 +115,12 @@ def _load_profile(profile_id: str, config_path: Path) -> dict[str, Any]:
 
 
 def _validate_profile(profile: dict[str, Any]) -> dict[str, str]:
+    from .repair_loop import origin
     normalized = {key: str(profile.get(key) or "").strip() for key in ("url", "harness", "name", "cwd", "mode", "instruction", "model", "reasoning", "topic", "callback_file", "diagnosis_timeout_seconds", "remediation_timeout_seconds", "start_plan_failover_seconds", "poll_seconds", "orchestrator_name", "orchestrator_requested_model", "orchestrator_model", "health_launch_token")}
     parsed = urllib.parse.urlsplit(normalized["url"])
-    if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "::1", "localhost") or parsed.path != "/api/sessions/new-or-resume":
+    if origin():
+        normalized['url'] = origin() + '/api/sessions/new-or-resume'
+    elif parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "::1", "localhost") or parsed.path != "/api/sessions/new-or-resume":
         raise RuntimeError("agent job profile URL must be the loopback Agent Herder new-or-resume endpoint")
     if normalized["harness"] not in ("opencode", "codex", "hermes", "zcode"):
         raise RuntimeError("agent job profile harness must be opencode, codex, hermes, or zcode")
@@ -159,6 +161,9 @@ def protected_launch_token(profile_id: str, config_path: Path) -> str:
     receipt, an audit row or an error message. An unavailable or unprotected
     profile yields no token, and the health launch then fails closed.
     """
+    from .repair_loop import origin, token as configured_token
+    if origin():
+        return configured_token()
     try:
         profile = _load_profile(profile_id, config_path)
     except RuntimeError:
@@ -239,7 +244,7 @@ def _repair_first_message(profile: Mapping[str, str], event: Mapping[str, Any], 
         "из защищённого ASK_HUMAN_ENV_FILE, не показывая и не копируя токен. "
         "Прогресс публикуй через noticeplace_incident_progress либо existing protected GPTADMIN_HEALTH_CALLBACK_FILE: JSON с url "
         "и tokens[original project] (legacy token только без карты tokens); user-owned mode 0600, authenticated loopback HTTP. "
-        "POST /v1/incidents/{original incident id}/health/progress: plan_id=repair, короткий реальный русский step, evidence_refs, "
+        "POST /v1/incidents/{original incident id}/health/progress: plan_id=" + str((health.get('selection') or {}).get('plan_id') or 'repair') + ", короткий реальный русский step, evidence_refs, "
         "стабильный progress_fingerprint, actor=agent-herder и Idempotency-Key. Если токена исходного проекта нет, не используй другой scope. "
         "Не раскрывай token/file contents в сообщениях. Наблюдение модели не является независимой verification и не закрывает инцидент; "
         "закрытие подтверждает отдельная проверка исходного источника. "
@@ -294,7 +299,9 @@ def _repair_first_message(profile: Mapping[str, str], event: Mapping[str, Any], 
                 'Сохрани sha256 и квитанцию публикации в evidence_refs итога. Ошибка Git не означает повтор ремонта или успешную публикацию; '
                 'запиши ошибку, сохрани локальный навык и заверши отчёт о фактической работе без ложного подтверждения источника.'
             )
-    sections = [instructions, "Protected callback file reference: " + sanitize_bounded_text(callback_file, 1024)]
+    sections = [instructions]
+    if not os.environ.get('NOTIFY_HERDER_ORIGIN'):
+        sections.append("Protected callback file reference: " + sanitize_bounded_text(callback_file, 1024))
     operator_instruction = event.get("operator_instruction")
     if isinstance(operator_instruction, str) and operator_instruction:
         quoted_instruction = "\n".join(f"> {line}" for line in operator_instruction.split("\n"))
@@ -421,6 +428,9 @@ def _profile_seconds(profile: Mapping[str, str], key: str, default: float, minim
 
 
 def _read_json_request(request: urllib.request.Request, runner: Any, timeout: float = 90, *, response_limit: int = _RESPONSE_LIMIT) -> dict[str, Any]:
+    from .repair_loop import origin, herder_open
+    if origin() and request.full_url.startswith(origin() + '/') and runner is urllib.request.urlopen:
+        runner = herder_open
     endpoint = urllib.parse.urlsplit(request.full_url).path or "loopback"
     try:
         with runner(request, timeout=timeout) as response:
@@ -642,11 +652,8 @@ def project_launch(profile: Mapping[str, str], project: str, cwd: str, message: 
         payload["operation_id"] = operation_id
     if harness:
         payload["harness"] = harness
-    if model:
+    if model and purpose != HEALTH_LAUNCH_PURPOSE:
         payload["model"] = model
-    elif purpose == HEALTH_LAUNCH_PURPOSE:
-        # Herder's Notice Place v1 admission contract requires this exact route.
-        payload["model"] = "minimax-coding-plan/MiniMax-M3.1-Flash"
     if harness_order:
         # The configured project route decides the order; this profile value is
         # only a hint and must never override the saved route.
@@ -939,11 +946,14 @@ def _stop_session(profile: Mapping[str, str], session_id: str, runner: Any) -> s
 
 
 def _herder_loopback_profile() -> dict[str, str]:
-    """The daemon-side Herder seam: loopback only, no credentials."""
+    """Use the configured origin, restricting legacy endpoint overrides to loopback."""
     url = os.environ.get('NOTIFY_HEALTH_REMEDIATION_URL', 'http://127.0.0.1:18787/api/sessions/new-or-resume')
     cwd = os.environ.get('NOTIFY_HEALTH_REMEDIATION_CWD', '/home/roomhacker/ServersAdministartion')
     parsed = urllib.parse.urlsplit(url)
-    if (parsed.scheme != 'http' or parsed.hostname not in {'127.0.0.1', '::1', 'localhost'}
+    from .repair_loop import origin
+    if origin():
+        url = origin() + '/api/sessions/new-or-resume'
+    elif (parsed.scheme != 'http' or parsed.hostname not in {'127.0.0.1', '::1', 'localhost'}
             or parsed.path != '/api/sessions/new-or-resume' or parsed.query or parsed.fragment):
         raise ValueError('Herder seam must be the configured loopback endpoint')
     return {'url': url, 'cwd': os.path.normpath(cwd), 'harness': 'opencode'}
@@ -951,22 +961,21 @@ def _herder_loopback_profile() -> dict[str, str]:
 
 def _herder_http_token() -> str:
     """Load the current Herder HTTP credential from its protected source."""
+    from .repair_loop import origin, token
     try:
-        secrets = json.loads(_HERDER_SECRETS_PATH.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+        return token() if origin() else ''
+    except (OSError, ValueError):
         return ""
-    fields = secrets.get("secrets") if isinstance(secrets, Mapping) else None
-    if not isinstance(fields, Mapping):
-        return ""
-    token = fields.get("AGENT_HERDER_HTTP_TOKEN")
-    if not isinstance(token, str) or not token or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
-        return ""
-    return token
 
 
 def _herder_authorized_headers(url: str, headers: Mapping[str, str]) -> dict[str, str]:
-    """Attach the existing Bearer only to the exact local Herder endpoints."""
+    """Scope the bearer to the configured Herder origin."""
     result = dict(headers)
+    from .repair_loop import origin, token as configured_token
+    if origin():
+        if url.startswith(origin() + '/'):
+            result['Authorization'] = 'Bearer ' + configured_token()
+        return result
     try:
         parsed = urllib.parse.urlsplit(url)
         allowed = (
@@ -987,12 +996,7 @@ def _herder_authorized_headers(url: str, headers: Mapping[str, str]) -> dict[str
 
 
 def read_herder_human_request(request_id: str, runner: Any = urllib.request.urlopen) -> dict[str, Any]:
-    """Read one durable Herder Human Request through its existing owner-loopback MCP.
-
-    This is deliberately a query only. It never calls ``human_request_resolve``
-    or any session delivery tool, and it rejects non-loopback targets before
-    opening a connection.
-    """
+    """Read a durable human request through Herder MCP without resolving it."""
     safe_request_id = str(request_id or "").strip()
     if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", safe_request_id):
         raise ValueError("Herder human request read requires a UUID")
@@ -1015,6 +1019,9 @@ def read_herder_human_request(request_id: str, runner: Any = urllib.request.urlo
         }),
         method="POST",
     )
+    from .repair_loop import herder_open
+    if runner is urllib.request.urlopen:
+        runner = herder_open
     with runner(request, timeout=5) as response:
         raw = response.read(_RESPONSE_LIMIT + 1)
     if len(raw) > _RESPONSE_LIMIT:
@@ -1155,6 +1162,9 @@ def resume_bound_native_session(request_id: str, harness: str, session_id: str, 
     # Preserve the completion envelope on non-2xx replies: only Herder's
     # explicit non-admission permits a retry. A generic HTTP/network error is
     # not proof that the bound native session did not receive the answer.
+    from .repair_loop import herder_open
+    if runner is urllib.request.urlopen:
+        runner = herder_open
     try:
         with runner(request, timeout=10) as response:
             raw = response.read(_RESPONSE_LIMIT + 1)
@@ -1807,7 +1817,7 @@ def run_profile(
     profile = _validate_profile(configured)
     incident_project = str(incident.get("project") or "")
     from .incident_model_policy import PROJECT_ROUTE_INTENT
-    incident_model = _selected_incident_model(event) if profile_id in _HEALTH_JOB_IDS and not continuation else ""
+    incident_model = PROJECT_ROUTE_INTENT if profile_override and profile_id in _HEALTH_JOB_IDS else (_selected_incident_model(event) if profile_id in _HEALTH_JOB_IDS and not continuation else "")
     if profile_id in _HEALTH_JOB_IDS and not continuation:
         selected_model = "" if incident_model == PROJECT_ROUTE_INTENT else incident_model or profile["model"]
         if not incident_model and not selected_model:
@@ -1825,9 +1835,8 @@ def run_profile(
             require_herder_owner_running(profile, runner)
         except HerderOwnerStateBlocked as error:
             return _owner_blocked_receipt(error, event, profile_id, operation_id)
-    if profile_id in _REPAIR_FIRST_JOB_IDS:
-        # Validate the callback credential before creating a session, avoiding
-        # an untracked agent if the result sink is unavailable.
+    if profile_id in _REPAIR_FIRST_JOB_IDS and not admission_only:
+        # Direct admissions report through Herder's bound executor session.
         _load_health_callback(profile, str(incident.get("project") or ""))
     classification = None
     if profile_id in _REPAIR_FIRST_JOB_IDS and (event.get('health') or {}).get('classifier_enabled') is True:

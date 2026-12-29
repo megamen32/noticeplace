@@ -92,8 +92,9 @@ class ProgressReceiptContractFixture(unittest.TestCase):
         self.assertEqual(first["event_id"], repeated["event_id"])
         self.assertEqual(first["payload"], repeated["payload"])
         status, fresh = self.request(key="fixture-fresh-key")
-        self.assertEqual(400, status, fresh)
-        self.assertEqual(before, self.counts())
+        self.assertEqual(200, status, fresh)
+        self.assertFalse(fresh['idempotent'])
+        self.assertEqual((before[0]+1, before[1]+1, before[2], before[3]+1), self.counts())
 
     def test_bound_receipt_refuses_other_principals_content_gate_and_legacy_writer(self):
         self.assertEqual(200, self.request()[0])
@@ -591,7 +592,12 @@ class ProgressReceiptContractFixture(unittest.TestCase):
             "SELECT progress_receipt_version FROM events WHERE idempotency_key=?", ("fixture-legacy-new",)).fetchone()[0])
         self.assertEqual(before[3], self.counts()[3])
         self.reattach()
-        self.assertEqual(400, self.request()[0])
+        settled = self.counts()
+        status, replay = self.request()
+        self.assertEqual(200, status, replay)
+        self.assertEqual(first["event_id"], replay["event_id"])
+        self.assertTrue(replay["idempotent"])
+        self.assertEqual(settled, self.counts())
 
     def test_failed_audit_rolls_back_event_and_new_receipt(self):
         before = self.counts()

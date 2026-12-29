@@ -84,6 +84,21 @@ class SuppressedDetectionTests(unittest.TestCase):
         self.assertIn("не запускается автоматическое исправление", escalation["title"])
         self.assertEqual("notify", telegram_mode({"event_type": "executor.launch_failed", "severity": "critical"}))
 
+    def test_outcome_unknown_for_a_day_is_not_a_launch_failure(self) -> None:
+        """A receipt that ran out says nothing about launches today: an old backlog must not ring."""
+        with patch.dict("os.environ", ENV):
+            created = self.center.create_event(self.intake, "probe-stale", _dosor_event())
+        with self.center._lock, self.center._connection:
+            self.center._connection.execute(
+                "UPDATE deliveries SET status = 'reconciliation_pending', created_at = ? WHERE id = ?",
+                (time.time() - 25 * 3600, created["agent_job_delivery_id"]))
+        self.center.complete_delivery(created["agent_job_delivery_id"], "failed",
+                                      error="Outcome never confirmed within 24 hours", reconciliation=True)
+        self.assertEqual("failed", self.center._connection.execute(
+            "SELECT status FROM deliveries WHERE id = ?", (created["agent_job_delivery_id"],)).fetchone()[0])
+        self.assertEqual(0, self.center._connection.execute(
+            "SELECT COUNT(*) FROM incidents WHERE event_type = 'executor.launch_failed'").fetchone()[0])
+
     def test_hourly_digest_is_retired(self) -> None:
         with patch.dict("os.environ", ENV):
             created = self.center.create_event(self.intake, "probe-digest", _dosor_event(dedup_key="views-coverage/digest/1"))
