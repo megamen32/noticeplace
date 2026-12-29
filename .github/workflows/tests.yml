@@ -28,7 +28,8 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: |
-          mapfile -t files < <(find tests -type f -name 'test_*.py' -print | sort)
+          mkdir -p .tmp
+          mapfile -t files < <(find tests -type f \( -name 'test_*.py' -o -name '*_test.py' \) -print | sort)
           selected=()
           for i in "${!files[@]}"; do
             if (( i % 8 == SHARD )); then selected+=("${files[$i]}"); fi
