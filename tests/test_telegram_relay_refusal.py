@@ -88,6 +88,7 @@ class TelegramRelayRefusalTests(unittest.TestCase):
         row = {
             'incident_id': INCIDENT['id'], 'id': 'synthetic-telegram-delivery',
             'channel': 'telegram.call', 'delivery_key': KEY, 'state': 'open',
+            'updated_at': 100,
             'target_json': json.dumps({'incident_call_chain': {
                 'root': INCIDENT['id'] + ':voice-chain', 'index': 1,
             }}),
