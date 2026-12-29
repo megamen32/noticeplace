@@ -311,7 +311,8 @@ class NotificationCenter:
             if require_existing_store:
                 before = path.stat()
                 self._connection = sqlite3.connect(
-                    path.as_uri() + "?mode=rw", uri=True, check_same_thread=False)
+                    path.as_uri() + "?mode=rw", uri=True, check_same_thread=False,
+                    cached_statements=0)
                 try:
                     tables = {row[0] for row in self._connection.execute(
                         "SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -329,7 +330,10 @@ class NotificationCenter:
                     raise
             else:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                self._connection = sqlite3.connect(path, check_same_thread=False)
+                # No statement cache: it hands one prepared statement to two
+                # threads, and a request then reads another request's row.
+                self._connection = sqlite3.connect(
+                    path, check_same_thread=False, cached_statements=0)
             self._read_connection = self._connection
         self._connection.row_factory = sqlite3.Row
         # Test runs create many disposable SQLite databases.  WAL with NORMAL
