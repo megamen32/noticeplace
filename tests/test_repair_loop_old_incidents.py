@@ -6,7 +6,7 @@ import pytest
 
 from notification_center.incident_lifecycle import expire_verification_requests
 from notification_center.repair_loop import expiry_speaks, attempt_counts
-from repair_pull_helpers import pull
+from tests.repair_pull_helpers import pull
 
 DIAGNOSIS = 'gptadmin.agent:health-diagnosis'
 ROUTE = json.dumps({'route_id': 'noticeplace-direct-health-diagnosis', 'status': 'running'})
