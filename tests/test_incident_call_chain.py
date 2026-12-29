@@ -44,7 +44,7 @@ class ChainTests(unittest.TestCase):
                 return this.result
         class Phone:
             can_phone_call=True
-            def phone_call(this,payload): self.calls.append('phone');return {'callId':'fake-call'}
+            def phone_call(this,payload): self.calls.append('phone');return {'callId':'fake-call','answered':True}
         self.matrix=Sender('matrix',dict(MISSED));self.telegram=Sender('telegram',dict(MISSED))
         self.worker=DeliveryWorker(self.center,Message(),matrix_call=self.matrix,
             telegram_call=self.telegram,android_phone=Phone(),incident_call_order=ORDER,
@@ -152,7 +152,67 @@ class ChainTests(unittest.TestCase):
         self.start();self.step();self.step();self.step()
         self.assertEqual(['matrix','telegram'],self.calls)
 
-    def test_unknown_or_post_reservation_exception_never_advances_or_retries(self):
+    def test_pending_then_refusal_reaches_phone_once(self):
+        self.matrix.result={'uncertain':True}
+        def reject(request, timeout):
+            self.calls.append('telegram')
+            raise urllib.error.HTTPError(request.full_url,409,'conflict',{},io.BytesIO(
+                b'{"error":"existing account-bound Telegram relay required"}'))
+        self.worker._telegram_call=IncidentCallSender('http://fixture/v1/calls/telegram/noticeplace','fake',runner=reject)
+        self.start(); self.step()
+        with patch('time.time',return_value=time.time()+181):
+            self.step(); self.step(); self.step()
+        self.assertEqual(['matrix','telegram','phone'],self.calls)
+        health=self.center.service_health()
+        self.assertTrue(health['calls']['android.phone.call']['last_confirmed_at'])
+        self.assertFalse(health['calls_ok'])
+        self.assertEqual(1,health['calls']['telegram.call']['failures_since'])
+
+    def test_missed_summary(self):
+        def fail(payload):
+            raise RuntimeError('AgentCall bridge rejected the call: device offline +12025550147')
+        self.worker._android_phone.phone_call=fail
+        self.start(); self.step(); self.step(); self.step()
+        phone=self.rows()[-1]
+        for field in ('last_error','result_json'):
+            self.assertIn('device offline',phone[field]); self.assertNotIn('202555',phone[field])
+        with patch('time.time',return_value=time.time()+181):
+            self.step(); self.step()
+        from notification_center.http_api import TelegramSender, TelegramActionCodec
+        self.worker._telegram=TelegramSender('fake','-100',action_codec=TelegramActionCodec('x'*32),
+            center=self.center,severity_routes={'decisions':{'chat_id':'-100','message_thread_id':1}})
+        response=io.BytesIO(b'{"ok":true,"result":{"message_id":42}}'); response.status=200
+        with patch('urllib.request.urlopen',return_value=response) as network:
+            for row in self.center.claim_due_deliveries(time.time()+182,channel_group='message'): self.worker.deliver(row)
+        network.assert_called_once()
+        request=network.call_args.args[0]
+        self.assertTrue(request.full_url.endswith('/sendMessage'))
+        data=urllib.parse.parse_qs(request.data.decode())
+        self.assertEqual(['false'],data['disable_notification'])
+        for name in ('Не дозвонился:', 'Matrix', 'Telegram', 'Телефон'): self.assertIn(name,data['text'][0])
+
+    def test_ack_survives_restart_during_grace_period(self):
+        self.matrix.result={'uncertain':True}
+        incident=self.start(); self.step(); self.center.acknowledge_if_active(incident,'human')
+        self.center=NotificationCenter(Path(self.temp.name)/'db',{},default_quiet_hours=[])
+        with patch('time.time',return_value=time.time()+181):
+            self.assertEqual([],self.step())
+        self.assertEqual(['matrix'],self.calls)
+
+    def test_readback_does_not_postpone_configured_fallback(self):
+        self.center.set_runtime_setting('call_uncertain_delay_seconds','10')
+        self.matrix.result={'uncertain':True}
+        self.start(); self.step()
+        first=self.rows()[0]
+        with patch('time.time',return_value=first['updated_at']+9):
+            self.center.complete_delivery(first['id'],'reconciliation_pending',
+                result=self.matrix.result,reconciliation=True)
+            self.assertEqual([],self.step())
+        with patch('time.time',return_value=first['updated_at']+10):
+            self.step()
+        self.assertEqual(['matrix','telegram'],self.calls)
+
+    def test_unknown_or_post_reservation_exception_waits_without_retry(self):
         for outcome in ({'answered':None,'uncertain':True},TimeoutError('lost ACK')):
             with self.subTest(outcome=type(outcome).__name__):
                 self.matrix.result=outcome

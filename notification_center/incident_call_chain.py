@@ -1,13 +1,13 @@
 """One durable incident call episode: Matrix, Telegram, then cellular.
 
-Continuation spends the same episode's call budget only after a proven missed
-call. Unknown provider outcomes never grant another attempt or another channel.
+An unclear attempt remains pending; only a different channel may follow it.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,6 +19,15 @@ ORDER = ('matrix.call', 'telegram.call', 'android.phone.call')
 DESTINATION_FIELDS = ('account_ref', 'room_id', 'target', 'participants')
 HTTP_ERROR_BODY_LIMIT = 64 * 1024
 HTTP_ERROR_METADATA_KEYS = ('code', 'error', 'type', 'status', 'message', 'detail')
+PREFLIGHT = {
+    ('telegram', 409): {'existing account-bound Telegram relay required'},
+    ('telegram', 502): {'a Telegram call is already active'},
+    ('telegram', 400): {'relay caller identity changed', 'invalid Telegram call bounds'},
+    ('matrix', 409): {'send capability disabled', 'primary Matrix voice control is not configured',
+                      'primary Matrix voice control is not authorized'},
+    ('matrix', 400): {'another Matrix voice call is active', 'Matrix identity changed',
+                      "'Matrix account not found'", 'Matrix room, recipient and call purpose required'},
+}
 
 _BEARER = re.compile(r'(?i)\bBearer\s+[^\s,;]+')
 _SECRET_ASSIGNMENT = re.compile(
@@ -143,7 +152,12 @@ def fallback_evidence(row, receipt):
             return verified_close(receipt,channel,pin) or verified_missed(receipt,channel,pin)
     # Do not reinterpret a historical bare-409 classification or an unpinned
     # versioned receipt as a proven failed rung.
-    if receipt.get('http_status')==409 or receipt.get('receipt_type'): return False
+    if receipt.get('receipt_type'): return False
+    if receipt.get('http_status')==409:
+        channel = row['channel'].split('.')[0]
+        return (receipt.get('status')=='not_admitted' and receipt.get('channel')==channel
+                and safe_missed(receipt) and any(receipt.get('response_metadata')=={'error':reason}
+                    for reason in PREFLIGHT.get((channel,409), ())))
     return safe_missed(receipt)
 
 
@@ -217,10 +231,13 @@ def _http_error_receipt(error):
     metadata={}
     if not truncated:
         try:
-            decoded=json.loads(body.decode('utf-8'))
+            decoded=json.loads(body.decode('utf-8'), object_pairs_hook=lambda pairs:
+                               dict(pairs) if len(dict(pairs)) == len(pairs) else None)
         except (UnicodeDecodeError,ValueError):
             decoded=None
         metadata=_safe_error_metadata(decoded)
+        if isinstance(decoded,dict) and set(decoded)=={'error'} and isinstance(decoded['error'],str):
+            receipt['exact_error']=decoded['error']
     if metadata:
         receipt['response_metadata']=metadata
     else:
@@ -243,8 +260,18 @@ def start(center, incident_id, due_at, fenced_plan=None):
 
 def advance(center, row, outcome, receipt, now):
     chain = metadata(row)
-    if chain is None or outcome != 'failed' or not fallback_evidence(row,receipt): return
-    if row['state'] not in ('open','snoozed') or chain['index'] == len(ORDER)-1: return
+    if chain is None: return
+    from .call_outcomes import next_action, delay_seconds, schedule_missed
+    pending = outcome == 'reconciliation_pending'
+    if pending and row['status'] != outcome: return
+    last = chain['index']==len(ORDER)-1
+    action = next_action(row['state'], outcome, receipt, last or fallback_evidence(row,receipt),
+                         now-row['updated_at'] if pending else 0,
+                         delay_seconds(center) if pending else 0, last)
+    if action == 'notify':
+        if not center.incident_is_matrix_only(row['incident_id']): schedule_missed(center,row['incident_id'])
+        return
+    if action != 'advance': return
     index = chain['index'] + 1
     successor = ORDER[index]
     if successor.split('.', 1)[0] != 'matrix' and center.incident_is_matrix_only(str(row['incident_id'])):
@@ -267,14 +294,16 @@ def continuation(center, row, budget):
     if chain.get('previous') != budget['last_delivery_id']: return False
     prior = center._connection.execute('SELECT * FROM deliveries WHERE id=?',
                                         (chain['previous'],)).fetchone()
-    if prior is None or prior['incident_id'] != row['incident_id'] or prior['status'] != 'failed': return False
+    if prior is None or prior['incident_id'] != row['incident_id']: return False
     previous = metadata(prior)
     if (previous is None or previous['root'] != chain['root']
         or previous['index'] + 1 != chain['index']
         or previous.get('fenced_plan') != chain.get('fenced_plan')): return False
     try: receipt = json.loads(prior['result_json'] or '{}')
     except (ValueError, TypeError): return False
-    return fallback_evidence(prior,receipt)
+    from .call_outcomes import next_action, delay_seconds
+    return isinstance(receipt,dict) and next_action('open', prior['status'], receipt,
+        fallback_evidence(prior,receipt), time.time()-prior['updated_at'], delay_seconds(center), False)=='advance'
 
 
 class IncidentCallSender:
@@ -338,18 +367,13 @@ class IncidentCallSender:
             if error.code in {401,403,404}:
                 return {'answered':False,'ended':True,'safe_to_fallback':True,'status':'unavailable'}
             receipt=_http_error_receipt(error)
-            # UserIO rejects Matrix admission before creating a call when a
-            # different Matrix voice call is already active. That exact 400
-            # is a known no-delivery receipt, so continue the ordered chain;
-            # generic validation errors and every other HTTP failure remain
-            # uncertain and must stop escalation.
-            if (error.code == 400
-                and urllib.parse.urlsplit(self.url).path == '/v1/calls/matrix/noticeplace'
-                and receipt.get('response_metadata',{}).get('error') == 'another Matrix voice call is active'):
-                return {'answered':False,'ended':True,'safe_to_fallback':True,
-                        'status':'not_admitted','channel':'matrix','http_status':400,
-                        'error':'another Matrix voice call is active',
-                        'response_metadata':receipt['response_metadata']}
+            reason = receipt.pop('exact_error', None)
+            for index, channel in enumerate(('matrix','telegram')):
+                if (reason in PREFLIGHT.get((channel,error.code),()) and error.url==self.url
+                    and destination is None and urllib.parse.urlsplit(self.url).path==f'/v1/calls/{channel}/noticeplace'
+                    and delivery_key==f"{incident['id']}:{channel}.call:voice-chain:{index}"):
+                    return {**receipt,'answered':False,'uncertain':False,'ended':True,'error':reason,
+                            'safe_to_fallback':True,'status':'not_admitted','channel':channel}
             return receipt
         except urllib.error.URLError as error:
             if not isinstance(error.reason, ConnectionRefusedError): raise

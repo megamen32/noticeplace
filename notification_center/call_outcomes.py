@@ -1,0 +1,107 @@
+"""Incident voice policy and durable missed-call notifications."""
+import json
+import math
+import os
+import time
+
+from .incident_call_chain import ORDER, metadata, fallback_evidence, _safe_diagnostic_text
+
+
+def next_action(state, status, receipt, definite, elapsed, delay, last):
+    if state not in ('open', 'snoozed') or receipt.get('answered') or receipt.get('acknowledged'):
+        return 'stop'
+    if status == 'reconciliation_pending':
+        if elapsed < delay:
+            return 'wait'
+    elif status != 'failed' or not definite:
+        return 'stop'
+    return 'notify' if last else 'advance'
+
+
+def delay_seconds(center):
+    try:
+        delay = float(center.get_runtime_setting('call_uncertain_delay_seconds',
+                      os.getenv('CALL_UNCERTAIN_DELAY_SECONDS', '180')))
+        return delay if math.isfinite(delay) and delay >= 0 else 180
+    except (TypeError, ValueError):
+        return 180
+
+
+def receipt_of(row):
+    try:
+        value = json.loads(row['result_json'] or '{}')
+        return value if isinstance(value, dict) else {}
+    except ValueError:
+        return {}
+
+
+def resume_pending(center):
+    # Only the latest reserved rung can spend this problem's budget.
+    now = time.time()
+    delay = delay_seconds(center)
+    rows = center._connection.execute('''SELECT d.*, i.state FROM call_problem_budgets b
+        JOIN deliveries d ON d.id=b.last_delivery_id JOIN incidents i ON i.id=d.incident_id
+        WHERE i.state='open' AND d.status='reconciliation_pending' AND d.updated_at<=?
+        AND d.delivery_key LIKE '%:voice-chain:%'
+        AND NOT EXISTS (SELECT 1 FROM deliveries n WHERE n.delivery_key=d.incident_id||':telegram.message:calls-missed')
+        ''', (now-delay,)).fetchall()
+    from .incident_call_chain import advance
+    for row in rows:
+        advance(center, row, row['status'], receipt_of(row), now)
+
+
+def bridge_error(error):
+    prefix = 'AgentCall bridge rejected the call: '
+    if isinstance(error, RuntimeError) and str(error).startswith(prefix):
+        return _safe_diagnostic_text(str(error)[len(prefix):][:512]) or 'bridge_rejected'
+    return type(error).__name__
+
+
+def reason(row):
+    receipt = receipt_of(row)
+    if receipt.get('status') == 'not_admitted':
+        if 'active' in receipt.get('error',''):
+            return 'линия занята'
+        return 'нет подключения к аккаунту'
+    if receipt.get('status') == 'unavailable' or receipt.get('outcome') == 'closed_without_admission':
+        return 'канал недоступен'
+    if receipt.get('answered') is False:
+        return 'нет ответа'
+    if row['channel'] == ORDER[-1] and receipt.get('error'):
+        error = str(receipt['error']).lower()
+        for keyword, text in [('offline','телефон недоступен'), ('busy','линия занята'),
+                              ('timeout','истекло время ожидания'), ('permission','нет разрешения на звонок')]:
+            if keyword in error:
+                return text
+        return 'телефон не подтвердил звонок'
+    return 'результат звонка неизвестен'
+
+
+def schedule_missed(center, incident_id):
+    rows = center._connection.execute('SELECT * FROM deliveries WHERE incident_id=? AND delivery_key LIKE ?',
+                                      (incident_id, '%:voice-chain:%')).fetchall()
+    attempts = {r['channel']: r for r in rows if metadata(r)}
+    if set(attempts) != set(ORDER) or any(r['status']=='sent' for r in attempts.values()):
+        return
+    reasons = [f'{name}: {reason(attempts[channel])}' for name, channel in
+               zip(('Matrix', 'Telegram', 'Телефон'), ORDER)]
+    title = center.get_incident(incident_id)['title'][:160]
+    target = {'calls_missed': f'Не дозвонился: {title}\n' + '\n'.join(reasons)}
+    for channel in MISSED_CHANNELS:
+        center._schedule_delivery(incident_id, channel, 'calls-missed', time.time(), target)
+
+
+# Additional *.message adapters can subscribe to the same durable event.
+MISSED_CHANNELS = ('telegram.message',)
+
+
+def call_health(connection):
+    calls = {}
+    for channel in ORDER:
+        row = connection.execute('''WITH attempts AS (
+            SELECT status, updated_at FROM deliveries WHERE channel=?
+        ), confirmed AS (SELECT max(updated_at) AS stamp FROM attempts WHERE status='sent')
+        SELECT stamp, (SELECT count(*) FROM attempts WHERE status IN ('failed','reconciliation_pending')
+                       AND (stamp IS NULL OR updated_at>stamp)) FROM confirmed''', (channel,)).fetchone()
+        calls[channel] = {'last_confirmed_at': row[0], 'failures_since': row[1]}
+    return {'calls': calls, 'calls_ok': not any(c['failures_since'] for c in calls.values())}

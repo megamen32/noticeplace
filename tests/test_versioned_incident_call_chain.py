@@ -405,16 +405,16 @@ class WorkerTests(unittest.TestCase):
 
 
 class LegacyTests(unittest.TestCase):
-    def test_default_off_exact_telegram_409_is_unknown(self):
+    def test_default_off_exact_telegram_409_precedes_admission(self):
         url=ORIGIN+'/v1/calls/telegram/noticeplace'
         def reject(request, timeout):
             raise urllib.error.HTTPError(url,409,'synthetic',{},io.BytesIO(
                 b'{"error":"existing account-bound Telegram relay required"}'))
         receipt=chain.IncidentCallSender(url,'synthetic',runner=reject).send(
             {'incident':{'id':'synthetic','title':'fixture'}},'synthetic:telegram.call:voice-chain:1')
-        self.assertIsNone(receipt['answered'])
-        self.assertTrue(receipt['uncertain'])
-        self.assertFalse(chain.safe_missed(receipt))
+        self.assertFalse(receipt['answered'])
+        self.assertFalse(receipt['uncertain'])
+        self.assertTrue(chain.safe_missed(receipt))
 
 
     def test_configuration_is_default_off_and_anchored_to_existing_origin(self):

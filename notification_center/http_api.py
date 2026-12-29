@@ -529,10 +529,12 @@ class TelegramSender:
         health_plans = payload.get('health_plans')
         choice_options = payload.get('choices')
         incident_card = (payload.get('target') or {}).get('incident_card')
+        missed = (payload.get('target') or {}).get('calls_missed')
         ai_card = payload.get('ai_card') if payload.get('health_session') else None
         card = incident_card if isinstance(incident_card, dict) else ai_card
+        if missed: card = None
         from .telegram_cleanup import should_delete
-        if should_delete(self._center, payload):
+        if not missed and should_delete(self._center, payload):
             if not isinstance(card, dict):
                 return {'cleanup_no_card': True, 'coalesced': True}
             if self._delete_message_best_effort(str(card['chat_id']), int(card['message_id'])):
@@ -548,7 +550,8 @@ class TelegramSender:
             raise RuntimeError('Telegram topic route is not configured')
         if mode == 'decisions' and self._action_codec is None:
             raise RuntimeError('Telegram decision delivery requires signed callback configuration')
-        text, action_keyboard = render(payload, self._action_codec)
+        text, action_keyboard = (missed, {}) if missed else render(payload, self._action_codec)
+        if missed: health_plans = None
         health_keyboard = None
         if isinstance(health_plans, list) and health_plans and incident.get('state') != 'resolved' and not payload.get('human_question'):
             if self._action_codec is None:
@@ -565,7 +568,7 @@ class TelegramSender:
             method = 'editMessageText'
         else:
             sound_key = 'telegram_critical_sound_enabled' if incident['severity'] in {'critical', 'emergency'} else 'telegram_routine_sound_enabled'
-            request_data['disable_notification'] = 'false' if setting(self._center, sound_key) else 'true'
+            request_data['disable_notification'] = 'false' if missed or setting(self._center, sound_key) else 'true'
             method = 'sendMessage'
         overflow_text = None
         data = urllib.parse.urlencode(request_data).encode()
@@ -1525,7 +1528,7 @@ class DeliveryWorker:
                     from .incident_card import render, projection_key
                     owner = self._center.get_incident(self._center.telegram_card_owner(str(payload['incident']['id']))) or {}
                     text, keyboard = render(payload, getattr(self._telegram, '_action_codec', None))
-                    card = (payload.get('target') or {}).get('incident_card')
+                    card = None if delivery['delivery_key'].endswith(':calls-missed') else (payload.get('target') or {}).get('incident_card')
                     from .telegram_cleanup import should_delete
                     if card and not should_delete(self._center, payload) and not payload.get('health_plans') and owner.get('telegram_card_projection') == projection_key(text, keyboard):
                         self._center.complete_delivery(delivery['id'], 'sent', claimed_at=delivery.get('claimed_at'), attempt=delivery.get('attempt'),
@@ -1607,14 +1610,15 @@ class DeliveryWorker:
                   and call_chain_metadata(delivery)):
                 from .incident_call_chain import IncidentCallSender, fallback_evidence
                 adapter = self._matrix_call if delivery['channel']=='matrix.call' else self._telegram_call
-                if adapter is None: raise RuntimeError('incident call adapter is unavailable')
                 if not self._center.reserve_delivery_send(str(delivery['id']),float(delivery['claimed_at']),int(delivery['attempt'])):
                     return
                 call_reserved = True
                 reserved=self._center.reserved_call_delivery(
                     str(delivery['id']),float(delivery['claimed_at']),int(delivery['attempt']))
                 if reserved is None: return
-                if isinstance(adapter,IncidentCallSender):
+                if adapter is None and 'fenced_plan' not in call_chain_metadata(reserved):
+                    result={'answered':False,'ended':True,'safe_to_fallback':True,'status':'unavailable'}
+                elif isinstance(adapter,IncidentCallSender):
                     exact_payload=(self._center.delivery_payload(reserved)
                                    if 'fenced_plan' in (call_chain_metadata(reserved) or {}) else payload)
                     result=adapter.send_reserved(exact_payload,reserved)
@@ -1628,7 +1632,7 @@ class DeliveryWorker:
                     reason=('Подтверждено отсутствие допущенного звонка' if result.get('outcome')=='closed_without_admission'
                             else 'Звонок завершён без ответа')
                     outcome='failed'
-                else: outcome,reason='uncertain','Результат звонка неизвестен; повтор и переход к другому каналу остановлены'
+                else: outcome,reason='uncertain','Результат звонка неизвестен; повтор на этом канале остановлен'
                 self._center.complete_delivery(delivery['id'],outcome,reason,
                     claimed_at=delivery.get('claimed_at'),attempt=delivery.get('attempt'),result=result)
                 if outcome=='sent':
@@ -1678,8 +1682,8 @@ class DeliveryWorker:
                 ):
                     return
                 call_reserved = True
+                chain = call_chain_metadata(delivery)
                 if delivery["channel"] == "android.phone.call":
-                    chain = call_chain_metadata(delivery)
                     # A chain's exact completed predecessors already prove
                     # Matrix and Telegram did not deliver. The spoken incident
                     # goes in the phone call itself; don't make cellular
@@ -1707,6 +1711,11 @@ class DeliveryWorker:
                         delivery["id"], "uncertain", "Phone call outcome unknown; automatic redial suppressed",
                         claimed_at=delivery.get("claimed_at"), attempt=delivery.get("attempt"),
                     )
+                    return
+                if chain and isinstance(result, Mapping) and (result.get('answered',True) is not True or result.get('uncertain') or result.get('ok') is False):
+                    self._center.complete_delivery(delivery['id'], 'failed' if result.get('answered') is False and not result.get('uncertain') else 'uncertain',
+                        'Телефон не подтвердил ответ', claimed_at=delivery['claimed_at'], attempt=delivery['attempt'],
+                        result=result)
                     return
                 self._center.complete_delivery(
                     delivery["id"], "sent", claimed_at=delivery.get("claimed_at"), attempt=delivery.get("attempt"),
@@ -1811,10 +1820,12 @@ class DeliveryWorker:
                 )
                 return
             if intended(delivery) or call_reserved:
+                from .call_outcomes import bridge_error
+                reason = bridge_error(error)
                 self._center.complete_delivery(delivery['id'],RECONCILIATION_PENDING if call_reserved else 'failed',
-                    'Звонок не подтверждён; автоматическое повторение остановлено',
+                    'Звонок не подтверждён: ' + reason,
                     claimed_at=delivery.get('claimed_at'),attempt=delivery.get('attempt'),
-                    result={'answered':None,'uncertain':True,'error':type(error).__name__})
+                    result={'answered':None,'uncertain':True,'error':reason})
                 return
             from .source_gate import HealthSourceGateBlocked
             if isinstance(error, HealthSourceGateBlocked):
@@ -1923,6 +1934,8 @@ class DeliveryWorker:
                 expected_result_json=delivery.get('result_json') if channel == 'gptadmin.agent:health-diagnosis' and previous.get('route_id') == 'noticeplace-direct-health-diagnosis' else None,
             )
             if outcome != RECONCILIATION_PENDING:
+                if outcome == 'sent' and call_chain_metadata(delivery) and (result.get('answered') or result.get('acknowledged')):
+                    self._center.acknowledge_if_active(delivery['incident_id'], str(result.get('actor') or channel))
                 resolved += 1
         return resolved
 

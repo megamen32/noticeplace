@@ -35,12 +35,10 @@ class TelegramRelayRefusalTests(unittest.TestCase):
         self.assertEqual(len(requests), 1)
         return result
 
-    def test_exact_recorded_refusal_is_unknown_without_a_close(self):
+    def test_exact_recorded_refusal_precedes_dialling(self):
         result = self.send()
-        self.assertFalse(safe_missed(result), result)
-        self.assertEqual(result['status'], 'unknown')
-        self.assertIsNone(result['answered'])
-        self.assertTrue(result['uncertain'])
+        self.assertTrue(safe_missed(result), result)
+        self.assertEqual(result['status'], 'not_admitted')
         self.assertEqual(result['http_status'], 409)
         self.assertEqual(result['response_metadata']['error'], REASON)
 
@@ -76,7 +74,7 @@ class TelegramRelayRefusalTests(unittest.TestCase):
                 {'incident': INCIDENT}, KEY,
             )
 
-    def test_exact_refusal_does_not_advance_the_existing_unscoped_chain(self):
+    def test_exact_refusal_advances_only_unscoped_chain(self):
         result = self.send()
         scheduled = []
 
@@ -95,7 +93,7 @@ class TelegramRelayRefusalTests(unittest.TestCase):
             }}),
         }
         advance(FakeCenter(), row, 'failed', result, 100)
-        self.assertEqual(scheduled, [])
+        self.assertEqual(scheduled[0][1], 'android.phone.call')
 
         class MatrixOnlyCenter(FakeCenter):
             def incident_is_matrix_only(self, incident_id):
