@@ -44,7 +44,7 @@ class ChainTests(unittest.TestCase):
                 return this.result
         class Phone:
             can_phone_call=True
-            def phone_call(this,payload): self.calls.append('phone');return {'callId':'fake-call'}
+            def phone_call(this,payload): self.calls.append('phone');return {'callId':'fake-call','answered':True}
         self.matrix=Sender('matrix',dict(MISSED));self.telegram=Sender('telegram',dict(MISSED))
         self.worker=DeliveryWorker(self.center,Message(),matrix_call=self.matrix,
             telegram_call=self.telegram,android_phone=Phone(),incident_call_order=ORDER,
@@ -114,6 +114,40 @@ class ChainTests(unittest.TestCase):
         self.assertEqual('reconciliation_pending', self.center._connection.execute(
             'SELECT status FROM deliveries WHERE id=?', (delivery_id,)).fetchone()[0])
 
+    def test_signal_returning_after_silent_close_alerts_again_as_a_new_incident(self):
+        from notification_center import web_push
+        from notification_center.retention import close_silent_incidents
+        with patch.dict('os.environ', {'NOTIFY_PUSH_KEY': 'fixture-key', 'NOTIFY_PUSH_OWNER': 'me'}), \
+                patch.object(web_push, 'config', return_value={'enabled': True}):
+            with self.center._connection:
+                self.center._connection.execute(
+                    "INSERT INTO push_subscriptions VALUES ('device-1','me','https://push.example/x','{}',1)")
+            first = self.start()
+            first_keys = {r[0] for r in self.center._connection.execute(
+                'SELECT delivery_key FROM deliveries WHERE incident_id=?', (first,))}
+            self.assertIn(f'{first}:telegram.main:initial', first_keys)
+            with self.center._connection:
+                self.center._connection.execute('UPDATE incidents SET updated_at=1,last_signal_at=1 WHERE id=?', (first,))
+            self.assertEqual(1, close_silent_incidents(self.center._connection, now=1 + 8 * 86400))
+            self.assertEqual('closed_silent', self.center.get_incident(first)['state'])
+            second = self.start(key='after-silence')
+        self.assertNotEqual(first, second)
+        self.assertEqual('closed_silent', self.center.get_incident(first)['state'])
+        fresh = self.center.get_incident(second)
+        self.assertEqual(('open', 1), (fresh['state'], fresh['occurrences']))
+        channels = {(r['channel'], r['delivery_key']) for r in self.center._connection.execute(
+            'SELECT channel, delivery_key FROM deliveries WHERE incident_id=?', (second,))}
+        self.assertIn(('telegram.main', f'{second}:telegram.main:initial'), channels)
+        self.assertIn(('web.push', f'{second}:web.push:open:device-1'), channels)
+        self.assertEqual(['matrix.call'], [r['channel'] for r in self.rows() if r['incident_id'] == second])
+        self.step()
+        self.assertEqual(['matrix'], self.calls)
+        link = self.center._connection.execute(
+            "SELECT payload_json FROM audit_events WHERE incident_id=? AND type='incident_returned_after_silence'",
+            (second,)).fetchone()
+        self.assertIsNotNone(link)
+        self.assertEqual(first, json.loads(link[0])['previous_incident_id'])
+
     def test_serial_fallback_uses_one_episode_and_retains_phone_ack_receipt(self):
         self.start();self.assertEqual(['matrix.call'],[r['channel'] for r in self.rows()])
         self.step();self.assertEqual(['matrix'],self.calls)
@@ -152,7 +186,171 @@ class ChainTests(unittest.TestCase):
         self.start();self.step();self.step();self.step()
         self.assertEqual(['matrix','telegram'],self.calls)
 
-    def test_unknown_or_post_reservation_exception_never_advances_or_retries(self):
+    def test_pending_then_refusal_reaches_phone_once(self):
+        self.matrix.result={'uncertain':True}
+        def reject(request, timeout):
+            self.calls.append('telegram')
+            raise urllib.error.HTTPError(request.full_url,409,'conflict',{},io.BytesIO(
+                b'{"error":"existing account-bound Telegram relay required"}'))
+        self.worker._telegram_call=IncidentCallSender('http://fixture/v1/calls/telegram/noticeplace','fake',runner=reject)
+        self.start(); self.step()
+        with patch('time.time',return_value=time.time()+181):
+            self.step(); self.step(); self.step()
+        self.assertEqual(['matrix','telegram','phone'],self.calls)
+        health=self.center.service_health()
+        self.assertTrue(health['calls']['android.phone.call']['last_confirmed_at'])
+        self.assertFalse(health['calls_ok'])
+        self.assertEqual(1,health['calls']['telegram.call']['failures_since'])
+
+    def test_missed_summary(self):
+        from notification_center.agentcall_phone import AgentCallPhoneAdapter
+        def reject(path, body, timeout):
+            self.calls.append('phone')
+            return b'{"ok":false,"error":"device offline +12025550147 token=private"}'
+        self.worker._android_phone=AgentCallPhoneAdapter('fake',requester=reject)
+        self.start(); self.step(); self.step(); self.step()
+        phone=self.rows()[-1]
+        for field in ('last_error','result_json'):
+            self.assertIn('device offline',phone[field]); self.assertNotIn('202555',phone[field])
+            self.assertNotIn('private',phone[field])
+        with patch('time.time',return_value=time.time()+181):
+            self.step(); self.step()
+        from notification_center.http_api import TelegramSender, TelegramActionCodec
+        self.worker._telegram=TelegramSender('fake','-100',action_codec=TelegramActionCodec('x'*32),
+            center=self.center,severity_routes={'decisions':{'chat_id':'-100','message_thread_id':1}})
+        response=io.BytesIO(b'{"ok":true,"result":{"message_id":42}}'); response.status=200
+        with patch('urllib.request.urlopen',return_value=response) as network:
+            for row in self.center.claim_due_deliveries(time.time()+182,channel_group='message'): self.worker.deliver(row)
+        network.assert_called_once()
+        self.assertEqual(['matrix','telegram','phone'],self.calls)
+        request=network.call_args.args[0]
+        self.assertTrue(request.full_url.endswith('/sendMessage'))
+        data=urllib.parse.parse_qs(request.data.decode())
+        self.assertEqual(['false'],data['disable_notification'])
+        for name in ('Не дозвонился:', 'Matrix', 'Telegram', 'Телефон'): self.assertIn(name,data['text'][0])
+
+    def test_ack_survives_restart_during_grace_period(self):
+        self.matrix.result={'uncertain':True}
+        incident=self.start(); self.step(); self.center.acknowledge_if_active(incident,'human')
+        self.center=NotificationCenter(Path(self.temp.name)/'db',{},default_quiet_hours=[])
+        with patch('time.time',return_value=time.time()+181):
+            self.assertEqual([],self.step())
+        self.assertEqual(['matrix'],self.calls)
+
+    def test_expired_pending_call_chains_end_silently_but_recent_chain_advances(self):
+        from notification_center.call_outcomes import resume_pending
+        self.matrix.result={'uncertain':True}
+        old_ids=[]
+        for index in range(200):
+            incident=self.start(dict(self.event, severity='emergency', dedup_key=f'old-{index}'), key=f'old-{index}')
+            self.step()
+            old_ids.append(incident)
+        recent=self.start(dict(self.event, severity='emergency', dedup_key='recent'), key='recent')
+        self.step()
+        now=time.time()
+        with self.center._connection:
+            self.center._connection.execute("UPDATE deliveries SET updated_at=? WHERE status='reconciliation_pending'", (now-86400,))
+            row=self.center._connection.execute("SELECT id FROM deliveries WHERE incident_id=? AND status='reconciliation_pending'",(recent,)).fetchone()
+            self.center._connection.execute("UPDATE deliveries SET updated_at=? WHERE id=?",(now-240,row['id']))
+        before=len(self.calls)
+        with patch('notification_center.call_outcomes.time.time',return_value=now):
+            resume_pending(self.center)
+        self.assertEqual(before,len(self.calls))
+        # The hour only forbids the next rung; the attempt stays on readback.
+        self.assertEqual(200,self.center._connection.execute(
+            "SELECT count(*) FROM deliveries WHERE incident_id IN (" + ','.join('?' for _ in old_ids)
+            + ") AND status='reconciliation_pending'", old_ids).fetchone()[0])
+        self.assertEqual(0,self.center._connection.execute(
+            "SELECT count(*) FROM deliveries WHERE incident_id IN (" + ','.join('?' for _ in old_ids) + ") AND channel='telegram.call'", old_ids).fetchone()[0])
+        self.assertEqual(1,self.center._connection.execute(
+            "SELECT count(*) FROM deliveries WHERE incident_id=? AND channel='telegram.call'",(recent,)).fetchone()[0])
+        self.assertEqual(0,self.center._connection.execute(
+            "SELECT count(*) FROM deliveries WHERE delivery_key LIKE '%:calls-missed'").fetchone()[0])
+
+    def test_late_refusal_does_not_make_an_old_chain_ring_again(self):
+        from notification_center.call_outcomes import resume_pending
+        self.matrix.result={'uncertain':True}
+        self.start(); self.step()
+        first=self.rows()[0]; now=time.time()
+        with patch('notification_center.call_outcomes.time.time',return_value=now+600):
+            resume_pending(self.center)
+        self.assertEqual(['reconciliation_pending','queued'],[r['status'] for r in self.rows()])
+        with self.center._connection:
+            self.center._connection.execute("UPDATE deliveries SET updated_at=? WHERE id=?",(now-7200,first['id']))
+            self.center._connection.execute("UPDATE call_problem_budgets SET last_attempt_at=?",(now-7200,))
+        self.center.complete_delivery(first['id'],'failed','late refusal',reconciliation=True,result=dict(MISSED))
+        self.step()
+        self.assertEqual(['matrix'],self.calls)
+
+    def test_uncertain_chain_goes_on_after_the_snooze_ends(self):
+        from notification_center.call_outcomes import resume_pending
+        self.matrix.result={'uncertain':True}
+        incident=self.start(); self.step(); now=time.time()
+        with self.center._connection:
+            self.center._connection.execute("UPDATE incidents SET state='snoozed',snoozed_until=? WHERE id=?",(now+900,incident))
+        for later,channels in ((600,1),(1200,2)):
+            with patch('notification_center.call_outcomes.time.time',return_value=now+later):
+                resume_pending(self.center)
+            self.assertEqual(channels,len(self.rows()))
+
+    def test_chain_older_than_an_hour_keeps_its_attempt_on_readback_until_late_receipt(self):
+        from notification_center.call_outcomes import resume_pending
+        self.matrix.result={'uncertain':True}
+        incident=self.start(); self.step()
+        row=self.rows()[0]
+        now=time.time()
+        with self.center._connection:
+            self.center._connection.execute("UPDATE deliveries SET updated_at=? WHERE id=?",(now-3601,row['id']))
+        with patch('notification_center.call_outcomes.time.time',return_value=now):
+            resume_pending(self.center)
+        self.assertEqual('reconciliation_pending',self.rows()[0]['status'])
+        self.assertIn(row['id'],[d['id'] for d in self.center.reconciliation_pending_deliveries(100,['matrix.call'],now=now)])
+        self.center.complete_delivery(row['id'],'sent','late receipt',reconciliation=True,
+                                      result={'answered':True,'status':'answered'})
+        self.assertEqual('sent',self.rows()[0]['status'])
+        self.assertEqual(['matrix'],self.calls)
+        self.assertEqual(['matrix.call'],[r['channel'] for r in self.rows()])
+        self.assertEqual(incident,self.rows()[0]['incident_id'])
+
+    def test_fenced_attempt_ends_by_the_checked_day_limit_without_calling(self):
+        self.matrix.result={'uncertain':True}
+        self.start(); self.step()
+        row=self.rows()[0]
+        target=json.loads(row['target_json']); target['incident_call_chain']['fenced_plan']={'matrix.call':{}}
+        with self.center._connection:
+            self.center._connection.execute("UPDATE deliveries SET target_json=?,created_at=?,updated_at=? WHERE id=?",
+                (json.dumps(target),time.time()-86401,time.time()-86401,row['id']))
+        before=len(self.calls)
+        self.worker.reconcile_pending()
+        self.assertEqual('failed',self.rows()[0]['status'])
+        self.assertEqual(before,len(self.calls))
+        self.assertEqual(1,len(self.rows()))
+        self.assertEqual(0,self.center._connection.execute(
+            "SELECT count(*) FROM deliveries WHERE delivery_key LIKE '%:calls-missed'").fetchone()[0])
+        # A fresh fenced attempt still refuses an ordinary readback outcome.
+        self.matrix.result={'uncertain':True}
+        self.start(dict(self.event,dedup_key='fresh'),key='fresh'); self.step()
+        fresh=self.rows()[-1]
+        target=json.loads(fresh['target_json']); target['incident_call_chain']['fenced_plan']={'matrix.call':{}}
+        with self.center._connection:
+            self.center._connection.execute("UPDATE deliveries SET target_json=? WHERE id=?",(json.dumps(target),fresh['id']))
+        self.center.complete_delivery(fresh['id'],'failed','readback',reconciliation=True,result={'outcome':'unconfirmed'})
+        self.assertEqual('reconciliation_pending',self.rows()[-1]['status'])
+
+    def test_readback_does_not_postpone_configured_fallback(self):
+        self.center.set_runtime_setting('call_uncertain_delay_seconds','10')
+        self.matrix.result={'uncertain':True}
+        self.start(); self.step()
+        first=self.rows()[0]
+        with patch('time.time',return_value=first['updated_at']+9):
+            self.center.complete_delivery(first['id'],'reconciliation_pending',
+                result=self.matrix.result,reconciliation=True)
+            self.assertEqual([],self.step())
+        with patch('time.time',return_value=first['updated_at']+10):
+            self.step()
+        self.assertEqual(['matrix','telegram'],self.calls)
+
+    def test_unknown_or_post_reservation_exception_waits_without_retry(self):
         for outcome in ({'answered':None,'uncertain':True},TimeoutError('lost ACK')):
             with self.subTest(outcome=type(outcome).__name__):
                 self.matrix.result=outcome

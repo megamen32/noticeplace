@@ -297,11 +297,11 @@ class SelectedRouteLaunchTests(unittest.TestCase):
         self.assertEqual("", launch.call_args.kwargs["model"])
         self.assertEqual("provider/chosen", receipt["model"])
 
-    def test_concrete_old_snapshot_is_forwarded_exactly(self) -> None:
+    def test_herder_selects_model_even_for_an_old_snapshot(self) -> None:
         _, launch = self._run({"outcome": "accepted", "session_id": "s1", "selected_harness": "opencode",
                                "model": "legacy/provider-model", "operation_id": "op-1"},
                               intent="legacy/provider-model")
-        self.assertEqual("legacy/provider-model", launch.call_args.kwargs["model"])
+        self.assertEqual('', launch.call_args.kwargs['model'])
 
     def test_dedicated_launch_bearer_is_header_only(self) -> None:
         calls = []
@@ -317,7 +317,7 @@ class SelectedRouteLaunchTests(unittest.TestCase):
         self.assertEqual("Bearer fixture-token", calls[0].get_header("Authorization"))
         self.assertNotIn("fixture-token", calls[0].data.decode())
 
-    def test_explicit_legacy_model_is_not_replaced_in_request(self) -> None:
+    def test_explicit_legacy_model_is_omitted_from_health_request(self) -> None:
         calls = []
         def runner(request, **_kwargs):
             calls.append(json.loads(request.data))
@@ -326,7 +326,7 @@ class SelectedRouteLaunchTests(unittest.TestCase):
             agent_job_helper.project_launch(self._profile(), "fleet-health", "/tmp", "repair", runner,
                 operation_id="op-1", harness="opencode", model="legacy/provider-model",
                 purpose=HEALTH_LAUNCH_PURPOSE, health_launch_token="fixture-token")
-        self.assertEqual("legacy/provider-model", calls[0]["model"])
+        self.assertNotIn('model', calls[0])
 
     def test_herder_structured_no_harness_receipt_is_not_replayed(self) -> None:
         launch = mock.Mock(side_effect=lambda *args, **kwargs: {

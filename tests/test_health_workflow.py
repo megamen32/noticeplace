@@ -774,6 +774,19 @@ class HealthWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "useful progress"):
             self.center.resolve(self.created["incident_id"], "api")
 
+    def test_selected_plan_survives_replacement(self):
+        incident = self.created['incident_id']
+        self.workflow.attach_plans(incident, 'first', self._plans(), actor='worker')
+        self.workflow.select_plan(incident, 'selected', 'observe', 'telegram:42')
+        plans = [dict(plan, plan_id='new-' + plan['plan_id']) for plan in self._plans()]
+        self.workflow.attach_plans(incident, 'second', plans, actor='worker')
+        def progress(plan):
+            return self.workflow.record_progress(incident, 'progress-' + plan, plan_id=plan,
+                step='Checked logs', evidence_refs=['logs'], progress_fingerprint='checked', actor='worker')
+        progress('observe')
+        with self.assertRaisesRegex(ValidationError, 'selected plan'):
+            progress('new-observe')
+
     def test_selection_requires_attached_plans(self) -> None:
         with self.assertRaisesRegex(ValidationError, "unknown health plan"):
             self.workflow.select_plan(self.created["incident_id"], "selection-before-plans", "repair", "telegram:42")

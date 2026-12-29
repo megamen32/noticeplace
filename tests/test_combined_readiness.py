@@ -142,6 +142,7 @@ class CombinedReadinessTests(unittest.TestCase):
         self.assertFalse(ready("combined", status, health))
 
     def test_real_combined_runtime_reports_attention_but_stays_service_ready(self):
+        now = time.time()
         with sqlite3.connect(self.db) as connection:
             connection.execute(
                 "INSERT INTO incidents(id,project,recipient,kind,severity,title,body,dedup_key,"
@@ -150,8 +151,8 @@ class CombinedReadinessTests(unittest.TestCase):
             connection.executemany(
                 "INSERT INTO deliveries(id,incident_id,channel,delivery_key,due_at,status,attempt,"
                 "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                ((f"fixture-{i}","fixture-incident","fixture.unavailable",f"key-{i}",1,
-                  "reconciliation_pending",1,1,1) for i in range(146)))
+                ((f"fixture-{i}","fixture-incident","fixture.unavailable",f"key-{i}",now,
+                  "reconciliation_pending",1,now,now) for i in range(146)))
         with running(self.db, "combined") as listen:
             status, health = request(listen, "/health", "fixture-health")
             self.assertEqual(503, status, health)

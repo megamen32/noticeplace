@@ -68,14 +68,14 @@ def test_project_intent_submits_without_model_and_uses_receipt():
     assert diagnose.call_args.args[0]['model'] == 'provider/selected'
 
 
-def test_old_concrete_snapshot_is_submitted_exactly():
+def test_old_snapshot_cannot_override_herder_model():
     from notification_center import agent_job_helper as h
     profile = {'url':'http://127.0.0.1:18787/api/sessions/new-or-resume', 'name':'health', 'harness':'opencode', 'cwd':'/tmp', 'mode':'queue', 'instruction':'repair'}
     event = {'schema':'notify.agent-job.v1','job_id':'health-diagnosis','incident':{'id':'fixture','project':'sample'},'health':{'incident_model':'old/model'}}
     response = {'outcome':'no_harness', 'routing_reason_code':'model_not_permitted_for_project', 'routing_reason':'denied', 'attempts':[], 'project':'sample', 'operation_id':h._operation_id(event, 'health-diagnosis')}
     with patch.object(h, 'require_herder_owner_running'), patch.object(h, '_load_health_callback'), patch.object(h, 'source_launch_fields', return_value={}), patch.object(h, 'project_launch', return_value=response) as launch:
         receipt = h.run_profile('health-diagnosis', event, Path('/unused'), profile_override=profile)
-    assert launch.call_count == 1 and launch.call_args.kwargs['model'] == 'old/model'
+    assert launch.call_count == 1 and launch.call_args.kwargs['model'] == ''
     assert receipt['admission'] == 'not_attempted' and receipt['reason'] == 'herder_rejected'
 
 

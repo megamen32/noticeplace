@@ -116,7 +116,7 @@ class AgentJobHelperTests(unittest.TestCase):
                 self.assertRegex(body["operation_id"], r"^[0-9a-f]{32}$")
                 self.assertEqual("opencode", body["harness"])
                 self.assertEqual("noticeplace.health-analysis", body["purpose"])
-                self.assertNotIn("model", body)
+                self.assertNotIn('model', body)
                 return _Response(project_launch_response("ses-model-less", model=selected_model, created=True))
             if "/api/autopilot/sessions/" in url:
                 return _Response({"enabled": True, "sessionId": "ses-model-less"})
@@ -362,7 +362,7 @@ class AgentJobHelperTests(unittest.TestCase):
                     self.assertEqual("health-monitor", body["project"])
                     self.assertRegex(body["operation_id"], r"^[0-9a-f]{32}$")
                     self.assertEqual("noticeplace.health-analysis", body["purpose"])
-                    self.assertNotIn("model", body)
+                    self.assertNotIn('model', body)
                     self.assertEqual("opencode", body["harness"])
                     return _Response(project_launch_response("opencode-health-diagnosis-1", model=admitted_model, created=True))
                 if "/progress?" in url:
@@ -445,7 +445,7 @@ class AgentJobHelperTests(unittest.TestCase):
             self.assertEqual("health-monitor", result["project"])
             body = json.loads([r for r in requests if "project-launch" in str(r.full_url)][0].data)
             self.assertEqual("opencode", body["harness"])
-            self.assertEqual("minimax-coding-plan/MiniMax-M3.1-Flash", body["model"])
+            self.assertNotIn('model', body)
             self.assertIn("selected plan repair", body["message"])
             self.assertIn("Execution runtime is opencode through Agent Herder", body["message"])
 
@@ -650,7 +650,7 @@ class AgentJobHelperTests(unittest.TestCase):
                 return _Response({"version": 1, "preferredHarness": "opencode", "allowedHarnesses": ["opencode"]})
             if url.endswith("/api/automation/project-launch"):
                 body = json.loads(request.data.decode())
-                self.assertEqual("legacy-pinned/model", body["model"])
+                self.assertNotIn('model', body)
                 return _Response({"outcome": "pre_admission_rejected", "operation_id": body["operation_id"],
                     "routing_reason": "model not permitted for project", "attempts": []})
             return _Response(owner_open_payload())
@@ -729,7 +729,7 @@ class AgentJobHelperTests(unittest.TestCase):
                 url = str(getattr(request, "full_url", ""))
                 if "/api/automation/project-launch" in url:
                     body = json.loads(request.data.decode())
-                    self.assertEqual("minimax-coding-plan/MiniMax-M3.1-Flash", body["model"])
+                    self.assertNotIn('model', body)
                     return _Response(project_launch_response("opencode-legacy-1", model="minimax-coding-plan/MiniMax-M3.1-Flash"))
                 if url.endswith("/api/sessions/new-or-resume"):
                     return _Response({"ok": True, "created": True, "sessionId": "opencode-legacy-1", "delivery": "accepted"})
@@ -756,7 +756,7 @@ class AgentJobHelperTests(unittest.TestCase):
                 )
             body = json.loads(next(r for r in requests if "project-launch" in r.full_url).data)
             self.assertEqual("opencode", body["harness"])
-            self.assertEqual("minimax-coding-plan/MiniMax-M3.1-Flash", body["model"])
+            self.assertNotIn('model', body)
             self.assertEqual("opencode", result["harness"])
 
     def test_profile_owns_target_identity_and_event_is_only_telemetry(self) -> None:

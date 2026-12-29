@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ROOT / 'noticeplace-plugin/packages/noticeplace'
@@ -22,11 +21,17 @@ HERMES = Path(os.environ.get('NOTICEPLACE_HERMES_SOURCE', '/home/roomhacker/.her
 ENDPOINT = 'https://notify.bezrabotnyi.com/mcp'
 
 
-def loader():
+def require_hermes():
     if not (HERMES / 'hermes_cli/agent_plugins.py').is_file():
-        pytest.skip('requires the external official Hermes agent program checkout')
-    sys.path.insert(0, str(HERMES))
-    pytest.importorskip('pm', reason='requires the external Hermes program module pm')
+        raise unittest.SkipTest('requires the external official Hermes agent program checkout')
+    if str(HERMES) not in sys.path:
+        sys.path.insert(0, str(HERMES))
+    if importlib.util.find_spec('pm') is None:
+        raise unittest.SkipTest('requires the external Hermes program module pm')
+
+
+def loader():
+    require_hermes()
     from hermes_cli.agent_plugins import load_agent_plugin
     return load_agent_plugin
 
@@ -126,11 +131,7 @@ else:
 class HermesPortablePluginTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not (HERMES / 'hermes_cli/agent_plugins.py').is_file():
-            raise unittest.SkipTest('requires the external official Hermes agent program checkout')
-        sys.path.insert(0, str(HERMES))
-        if importlib.util.find_spec('pm') is None:
-            raise unittest.SkipTest('requires the external Hermes program module pm')
+        require_hermes()
 
     def package(self, data):
         # Before the fix, exercise the existing release (not a missing-file error).
@@ -200,6 +201,10 @@ class HermesPortablePluginTests(unittest.TestCase):
 
     def test_existing_native_http_entry_wins_without_duplicate_registration(self):
         self.assertEqual({'native_wins': True, 'servers': 1}, self.transport_proof('merge'))
+
+
+class PackageLocalTests(unittest.TestCase):
+    """Checks of the package itself; they need neither Hermes nor pm."""
 
     def test_native_projections_preserve_shared_http_auth_and_skill(self):
         package = NEW if NEW.exists() else OLD

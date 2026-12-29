@@ -10,7 +10,7 @@ jobs:
   pytest:
     name: pytest shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
@@ -36,3 +36,6 @@ jobs:
           done
           test "${#selected[@]}" -gt 0
           pytest -q -n 2 "${selected[@]}"
+      - name: Run the watcher example
+        if: matrix.shard == 0
+        run: PYTHONPATH=python:. python -m pytest -q examples/outage_watch

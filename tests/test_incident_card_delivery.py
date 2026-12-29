@@ -122,7 +122,9 @@ class IncidentCardDeliveryTests(unittest.TestCase):
         self.assertEqual(members[0]['incident_id'],self.center.telegram_card_owner(members[1]['incident_id']))
         self.center.acknowledge(members[0]['incident_id'],'human')
         self.assertEqual('open',self.center.get_incident(members[1]['incident_id'])['state'])
-        self.assertEqual(3,len(self.center.claim_due_deliveries(channel_group='agent')))
+        claimed = self.center.claim_due_deliveries(channel_group='agent')
+        self.assertEqual(2, len({d['incident_id'] for d in claimed}))
+        self.assertEqual(1, self.center._connection.execute("SELECT count(*) FROM deliveries WHERE channel LIKE 'gptadmin.agent:%' AND status='queued'").fetchone()[0])
         self.center.set_incident_notifications_muted(members[0]['incident_id'],True,'human')
         self.assertTrue(self.center.get_incident(members[1]['incident_id'])['notifications_muted'])
         distinct=self.center.create_event('p','different',{**event,'issue_family':'disk-pressure','signal_type':'disk',
