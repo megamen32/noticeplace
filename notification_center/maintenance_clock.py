@@ -50,6 +50,7 @@ class MaintenanceClock:
         return self._slice(center)
 
     def _steps(self, center) -> None:
+        from .audit_retention import delete_batch
         from .history_compaction import compact_event_details
         from .incident_lifecycle import expire_verification_requests
         from .maintenance_expiry import maintain_expiry
@@ -63,6 +64,8 @@ class MaintenanceClock:
             started = time.monotonic()
             compact_event_details(db, cutoff=cutoff, batch_size=self.compaction)
             self.compaction = next_batch(self.compaction, time.monotonic() - started)
+        with center._lock:
+            delete_batch(db)  # old noise rows, off by default
         with center._lock:
             maintain_expiry(db, dry_run=False, batch_size=MAX_BATCH)
 
