@@ -209,14 +209,61 @@ def telegram_inline_keyboard(action_codec: TelegramActionCodec, incident: dict[s
                 # back to the opaque Agent Herder choice_id server-side.
                 buttons.append([{"text": label[:128], "callback_data": action_codec.encode("choice", incident_id, choice_id=str(index))}])
         if buttons:
-            return {"inline_keyboard": buttons + controls(action_codec, incident, incident.get('ai_session'))}
+            return _without_resolved_ai(action_codec, incident, {
+                "inline_keyboard": buttons + controls(action_codec, incident, incident.get('ai_session')),
+            })
     ai = {"text": "AI", "callback_data": action_codec.encode("ai", incident_id)}
     muted = bool(incident.get("notifications_muted"))
     mute = {
         "text": "🔔 Включить обратно" if muted else "🔕 Отключить такие",
         "callback_data": action_codec.encode("unmute" if muted else "mute", incident_id),
     }
-    return {"inline_keyboard": controls(action_codec, incident, incident.get('ai_session'))}
+    return _without_resolved_ai(action_codec, incident, {
+        "inline_keyboard": controls(action_codec, incident, incident.get('ai_session')),
+    })
+
+
+def _without_resolved_ai(codec: TelegramActionCodec | None, incident: Mapping[str, Any], keyboard: dict[str, Any]) -> dict[str, Any]:
+    """A closed incident cannot offer a new remediation launch."""
+    if incident.get("state") != "resolved" or codec is None:
+        return keyboard
+    rows = keyboard.get("inline_keyboard")
+    if not isinstance(rows, list):
+        return keyboard
+    filtered: list[list[dict[str, Any]]] = []
+    for row in rows:
+        if not isinstance(row, list):
+            continue
+        kept = []
+        for button in row:
+            if not isinstance(button, dict):
+                continue
+            action = codec.decode(str(button.get("callback_data") or ""))
+            if not action or action[0] != "ai":
+                kept.append(button)
+        if kept:
+            filtered.append(kept)
+    return {**keyboard, "inline_keyboard": filtered}
+
+
+def _restore_incident_body_linebreaks(text: str, incident: Mapping[str, Any]) -> str:
+    """Restore sanitized Markdown line breaks before the Telegram HTML formatter."""
+    raw_body = incident.get("body")
+    if not isinstance(raw_body, str) or "\n" not in raw_body and "\r" not in raw_body:
+        return text
+    flat = sanitize_bounded_text(raw_body, 800)
+    if not flat:
+        return text
+    safe_lines = [sanitize_bounded_text(line, 800) for line in raw_body.splitlines()]
+    multiline = "\n".join(safe_lines).strip()[:800]
+    if not multiline or multiline == flat:
+        return text
+    # render() sanitizes and appends the incident body. Replace its final
+    # flattened occurrence only, retaining the renderer's labels and redaction.
+    offset = text.rfind(flat)
+    if offset < 0:
+        return text
+    return text[:offset] + multiline + text[offset + len(flat):]
 
 
 def _health_plans_ready(payload: Mapping[str, Any]) -> bool:
@@ -493,6 +540,8 @@ class TelegramSender:
         if mode == 'decisions' and self._action_codec is None:
             raise RuntimeError('Telegram decision delivery requires signed callback configuration')
         text, action_keyboard = render(payload, self._action_codec)
+        text = _restore_incident_body_linebreaks(text, incident)
+        action_keyboard = _without_resolved_ai(self._action_codec, incident, action_keyboard)
         health_keyboard = None
         if isinstance(health_plans, list) and health_plans and incident.get('state') != 'resolved' and not payload.get('human_question'):
             if self._action_codec is None:
