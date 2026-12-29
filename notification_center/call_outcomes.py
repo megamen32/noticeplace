@@ -75,6 +75,7 @@ def bridge_error(error):
     return type(error).__name__
 
 
+PHONE_CHANNELS = (ORDER[-1], 'phone.call')
 # What the phone gate answers when it refuses before dialling.
 PHONE_REFUSALS = (
     ('switched off', 'звонки выключены'),
@@ -99,7 +100,7 @@ def refusal_reason(error):
 
 def reason(row):
     receipt = receipt_of(row)
-    if row['channel'] == ORDER[-1] and receipt.get('status') == 'not_admitted':
+    if row['channel'] in PHONE_CHANNELS and receipt.get('status') == 'not_admitted':
         return refusal_reason(receipt.get('error'))
     if receipt.get('status') == 'not_admitted':
         if 'active' in receipt.get('error',''):
@@ -139,7 +140,7 @@ def schedule_refused(center, row, receipt):
     Runs inside the transaction that records the refusal, so neither exists
     without the other."""
     incident_id = str(row['incident_id'])
-    if (receipt.get('status') != 'not_admitted' or row['channel'] != ORDER[-1]
+    if (receipt.get('status') != 'not_admitted' or row['channel'] not in PHONE_CHANNELS
             or center.incident_is_matrix_only(incident_id)):
         return
     title = center.get_incident(incident_id)['title'][:160]

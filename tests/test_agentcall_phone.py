@@ -178,13 +178,13 @@ class AgentCallPhoneAdapterTests(unittest.TestCase):
             self.assertFalse(any(row["channel"] in {"phone.call", "android.phone.call"}
                                  for row in center.claim_due_deliveries(now_epoch=10**12)))
 
-    def refused(self, center, answer, dedup="refused"):
+    def refused(self, center, answer, dedup="refused", channel="android.phone.call"):
         """One escalation to the phone whose gate gives this answer; the rows it leaves."""
         event = {"schema": "notify.event.v1", "project": "test", "recipient": "me", "kind": "notification",
                  "severity": "critical", "title": "Заявка", "body": "Проверка", "dedup_key": dedup}
         created = center.create_event("test", dedup, event)
         center.complete_delivery(created["initial_delivery_id"], "sent")
-        center.schedule_escalation(created["incident_id"], "android.phone.call", 0)
+        center.schedule_escalation(created["incident_id"], channel, 0)
         phone = AgentCallPhoneAdapter("/unit/control.sock", requester=lambda *_: json.dumps(answer).encode())
         DeliveryWorker(center, mock.Mock(active_modes=None), android_phone=phone,
                        android_phone_quiet_start_hour=0, android_phone_quiet_end_hour=0).run_once()
@@ -192,16 +192,18 @@ class AgentCallPhoneAdapterTests(unittest.TestCase):
             "SELECT * FROM deliveries WHERE incident_id=?", (created["incident_id"],)).fetchall()
         missed = [json.loads(r["target_json"])["calls_missed"] for r in rows
                   if r["delivery_key"].endswith(":calls-missed")]
-        return next(r for r in rows if r["channel"] == "android.phone.call"), missed
+        return next(r for r in rows if r["channel"] == channel), missed
 
     def test_a_refusal_before_dialling_is_a_known_failure_and_is_told(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             center = NotificationCenter(Path(directory) / "notify.sqlite3",
                                         {"test": {"project": "test", "max_severity": "emergency"}}, default_quiet_hours=[])
-            row, missed = self.refused(center, {"ok": False, "admitted": False, "error": "calls are switched off"})
-            self.assertEqual("failed", row["status"])
-            self.assertEqual("not_admitted", json.loads(row["result_json"])["status"])
-            self.assertEqual(["Не дозвонился: Заявка\nТелефон: звонки выключены"], missed)
+            for channel in ("android.phone.call", "phone.call"):
+                row, missed = self.refused(center, {"ok": False, "admitted": False, "error": "calls are switched off"},
+                                           channel, channel)
+                self.assertEqual("failed", row["status"])
+                self.assertEqual("not_admitted", json.loads(row["result_json"])["status"])
+                self.assertEqual(["Не дозвонился: Заявка\nТелефон: звонки выключены"], missed)
 
     def test_a_refusal_with_an_unknown_outcome_stays_doubtful(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
