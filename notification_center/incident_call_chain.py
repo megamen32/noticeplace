@@ -261,7 +261,13 @@ def start(center, incident_id, due_at, fenced_plan=None):
 def advance(center, row, outcome, receipt, now):
     chain = metadata(row)
     if chain is None: return
-    from .call_outcomes import next_action, delay_seconds, schedule_missed
+    from .call_outcomes import next_action, delay_seconds, schedule_missed, call_chain_is_fresh, call_chain_max_age_seconds
+    if receipt.get('outcome') == 'unconfirmed':
+        center._audit(str(row['incident_id']), 'call_chain_expired', 'policy', {'delivery_id': str(row['id'])})
+        return
+    if not call_chain_is_fresh(float(row['updated_at']), now, call_chain_max_age_seconds(center)):
+        center._audit(str(row['incident_id']), 'call_chain_expired', 'policy', {'delivery_id': str(row['id'])})
+        return
     pending = outcome == 'reconciliation_pending'
     if pending and row['status'] != outcome: return
     last = chain['index']==len(ORDER)-1
@@ -287,7 +293,7 @@ def advance(center, row, outcome, receipt, now):
         {'incident_call_chain':next_chain})
 
 
-def continuation(center, row, budget):
+def continuation(center, row, budget, now=None):
     """Validate the persisted exact predecessor, not a caller's continuation flag."""
     chain = metadata(row)
     if chain is None or chain['index'] == 0 or budget is None: return False
@@ -299,6 +305,11 @@ def continuation(center, row, budget):
     if (previous is None or previous['root'] != chain['root']
         or previous['index'] + 1 != chain['index']
         or previous.get('fenced_plan') != chain.get('fenced_plan')): return False
+    from .call_outcomes import call_chain_is_fresh, call_chain_max_age_seconds
+    if not call_chain_is_fresh(float(prior['updated_at']), time.time() if now is None else now,
+                               call_chain_max_age_seconds(center)):
+        center._audit(str(row['incident_id']), 'call_chain_expired', 'policy', {'delivery_id': str(prior['id'])})
+        return False
     try: receipt = json.loads(prior['result_json'] or '{}')
     except (ValueError, TypeError): return False
     from .call_outcomes import next_action, delay_seconds

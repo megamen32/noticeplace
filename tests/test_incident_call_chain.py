@@ -203,6 +203,34 @@ class ChainTests(unittest.TestCase):
             self.assertEqual([],self.step())
         self.assertEqual(['matrix'],self.calls)
 
+    def test_expired_pending_call_chains_end_silently_but_recent_chain_advances(self):
+        from notification_center.call_outcomes import resume_pending
+        self.matrix.result={'uncertain':True}
+        old_ids=[]
+        for index in range(200):
+            incident=self.start(dict(self.event, severity='emergency', dedup_key=f'old-{index}'), key=f'old-{index}')
+            self.step()
+            old_ids.append(incident)
+        recent=self.start(dict(self.event, severity='emergency', dedup_key='recent'), key='recent')
+        self.step()
+        now=time.time()
+        with self.center._connection:
+            self.center._connection.execute("UPDATE deliveries SET updated_at=? WHERE status='reconciliation_pending'", (now-86400,))
+            row=self.center._connection.execute("SELECT id FROM deliveries WHERE incident_id=? AND status='reconciliation_pending'",(recent,)).fetchone()
+            self.center._connection.execute("UPDATE deliveries SET updated_at=? WHERE id=?",(now-240,row['id']))
+        before=len(self.calls)
+        with patch('notification_center.call_outcomes.time.time',return_value=now):
+            resume_pending(self.center)
+        self.assertEqual(before,len(self.calls))
+        self.assertEqual(200,self.center._connection.execute(
+            "SELECT count(*) FROM audit_events WHERE type='call_chain_expired'").fetchone()[0])
+        self.assertEqual(0,self.center._connection.execute(
+            "SELECT count(*) FROM deliveries WHERE incident_id IN (" + ','.join('?' for _ in old_ids) + ") AND channel='telegram.call'", old_ids).fetchone()[0])
+        self.assertEqual(1,self.center._connection.execute(
+            "SELECT count(*) FROM deliveries WHERE incident_id=? AND channel='telegram.call'",(recent,)).fetchone()[0])
+        self.assertEqual(0,self.center._connection.execute(
+            "SELECT count(*) FROM deliveries WHERE delivery_key LIKE '%:calls-missed'").fetchone()[0])
+
     def test_readback_does_not_postpone_configured_fallback(self):
         self.center.set_runtime_setting('call_uncertain_delay_seconds','10')
         self.matrix.result={'uncertain':True}

@@ -8,6 +8,8 @@ from .incident_call_chain import ORDER, metadata, fallback_evidence, _safe_diagn
 
 
 def next_action(state, status, receipt, definite, elapsed, delay, last):
+    if receipt.get('outcome') == 'unconfirmed':
+        return 'stop'
     if state not in ('open', 'snoozed') or receipt.get('answered') or receipt.get('acknowledged'):
         return 'stop'
     if status == 'reconciliation_pending':
@@ -16,6 +18,19 @@ def next_action(state, status, receipt, definite, elapsed, delay, last):
     elif status != 'failed' or not definite:
         return 'stop'
     return 'notify' if last else 'advance'
+
+
+def call_chain_is_fresh(last_attempt_at, now, max_age):
+    return now - last_attempt_at < max_age
+
+
+def call_chain_max_age_seconds(center):
+    try:
+        value = float(center.get_runtime_setting('call_chain_max_age_seconds',
+                    os.getenv('CALL_CHAIN_MAX_AGE_SECONDS', '3600')))
+        return value if math.isfinite(value) and value > 0 else 3600
+    except (TypeError, ValueError):
+        return 3600
 
 
 def delay_seconds(center):
@@ -47,6 +62,11 @@ def resume_pending(center):
         ''', (now-delay,)).fetchall()
     from .incident_call_chain import advance
     for row in rows:
+        if not call_chain_is_fresh(float(row['updated_at']), now, call_chain_max_age_seconds(center)):
+            center.complete_delivery(str(row['id']), 'failed', 'Call chain exceeded its maximum age',
+                reconciliation=True, schedule_failure_neighbours=False,
+                result={**receipt_of(row), 'outcome': 'unconfirmed'})
+            continue
         advance(center, row, row['status'], receipt_of(row), now)
 
 

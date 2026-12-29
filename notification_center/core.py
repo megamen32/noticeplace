@@ -842,6 +842,10 @@ class NotificationCenter:
                 "CREATE INDEX IF NOT EXISTS audit_events_incident_type_created "
                 "ON audit_events(incident_id, type, created_at)"
             )
+            self._connection.execute(
+                "CREATE INDEX IF NOT EXISTS audit_events_type_created "
+                "ON audit_events(type, created_at)"
+            )
             self._ensure_builtin_profiles()
 
     def _ensure_builtin_profiles(self) -> None:
@@ -3656,11 +3660,11 @@ class NotificationCenter:
                 return None
             from .incident_lifecycle import expire_verification_requests
             expire_verification_requests(self, limit=20)
-            worker = RetentionWorker(self._connection,batch_size=100)
+            worker = RetentionWorker(self._connection,batch_size=1000)
             from .history_compaction import compact_event_details
             compact_event_details(self._connection,cutoff=time.time()-worker._effective_days()*86400,batch_size=100)
             from .maintenance_expiry import maintain_expiry
-            maintain_expiry(self._connection, dry_run=False, batch_size=100)
+            maintain_expiry(self._connection, dry_run=False, batch_size=1000)
             return worker.run_batch(dry_run=False)
 
     def claim_due_deliveries(self, now_epoch: float | None = None, limit: int = 20, lease_seconds: float = 60, channel_group: str | None = None, delivery_id: str | None = None) -> list[dict[str, Any]]:
@@ -3722,17 +3726,21 @@ class NotificationCenter:
                 result.append(dict(claimed))
             return result
 
-    def reconciliation_pending_deliveries(self, limit: int = 20, channels: list[str] | None = None) -> list[dict[str, Any]]:
+    def reconciliation_pending_deliveries(self, limit: int = 20, channels: list[str] | None = None, now: float | None = None) -> list[dict[str, Any]]:
         """Return bounded readback work without reopening an external send."""
+        now = time.time() if now is None else float(now)
         with self._lock:
-            if channels is not None and not channels:
-                return []
-            channel_filter = " AND d.channel IN (" + ",".join("?" for _ in channels) + ")" if channels is not None else ""
+            channel_filter = ("(d.channel IN (" + ",".join("?" for _ in channels) + ") OR d.created_at<=?)"
+                              if channels else "d.created_at<=?")
+            channel_params = (*(channels or []), now - 86400) if channels else (now - 86400,)
             rows = self._connection.execute(
                 "SELECT d.*, i.consumer_id FROM deliveries d JOIN incidents i ON i.id=d.incident_id "
-                "WHERE d.status = ? AND i.state != 'discarded' " + channel_filter +
-                " ORDER BY d.updated_at, d.rowid LIMIT ?",
-                (RECONCILIATION_PENDING, *(channels or []), max(1, min(int(limit), 100))),
+                "WHERE " + channel_filter + " AND d.status = ? AND i.state != 'discarded' "
+                "AND (d.created_at<=? OR json_extract(d.result_json, '$._reconciliation.next_at') IS NULL "
+                "OR json_extract(d.result_json, '$._reconciliation.next_at')<=?) "
+                "ORDER BY CASE WHEN d.created_at<=? THEN 0 ELSE 1 END, d.updated_at, d.rowid LIMIT ?",
+                (*channel_params, RECONCILIATION_PENDING, now - 86400, now, now - 86400,
+                 max(1, min(int(limit), 100))),
             ).fetchall()
             return [dict(row) for row in rows]
 
@@ -3872,7 +3880,7 @@ class NotificationCenter:
         key = self._call_problem_key(row)
         previous = self._connection.execute("SELECT last_attempt_at,last_delivery_id FROM call_problem_budgets WHERE scope_key=?", (key,)).fetchone()
         from .incident_call_chain import continuation, metadata, intended
-        if continuation(self, row, previous):
+        if continuation(self, row, previous, now):
             self._connection.execute('UPDATE call_problem_budgets SET last_delivery_id=? WHERE scope_key=?', (row['id'],key))
             self._audit(str(row['incident_id']), 'call_chain_continued', 'policy', {'delivery_id':row['id']})
             return True
