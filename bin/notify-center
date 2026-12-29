@@ -21,6 +21,7 @@ from notification_center.health_session_lifecycle import HealthSessionArchiver
 from notification_center.incident_progress import IncidentProgressReader
 from notification_center.http_api import DeliveryWorker, android_phone_from_environment, call_adapters_from_environment, gptadmin_agent_jobs_from_environment, matrix_call_from_environment, message_adapters_from_environment, run_http, telegram_action_codec_from_environment, telegram_from_environment, telegram_interactions_from_environment
 from notification_center.herder_action_owner import HerderActionOwner
+from notification_center import web_push
 from notification_center.task_decision_service import BoardTaskDecisionVerifier
 
 
@@ -50,6 +51,10 @@ def worker_iteration(worker: DeliveryWorker, channel_group: str, max_workers: in
     inflight.difference_update(future for future in tuple(inflight) if future.done())
     capacity = max_workers - len(inflight)
     if capacity > 0:
+        if channel_group == 'message' and web_push.setting('KEY') and not any(getattr(f, 'push_task', False) for f in inflight):
+            future = executor.submit(web_push.drain, worker._center)
+            future.push_task = True
+            inflight.add(future)
         if (channel_group == "agent" and (completion_future is None or completion_future.done())
                 and (worker._center.due_human_completions(limit=1)
                      or worker._center.due_human_completion_cards(limit=1))):

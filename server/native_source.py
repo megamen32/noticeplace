@@ -17,8 +17,9 @@ incident_model_policy incident_progress incident_session_policy incident_skills 
 landing maintenance_expiry mesh_core mesh_store notification_mute_policy
 operator_consumer_policy operator_instructions prelaunch_receipt progress_receipts question_phone retention runtime_lease
 selected_card source_context source_gate task_decision_service task_decision_view task_decisions
-telegram_cleanup telegram_format telegram_interactions voice_recipient watchdog'''.split()
+telegram_cleanup telegram_format telegram_interactions voice_recipient watchdog web_push push_console'''.split()
 INPUTS = (
+    *(f'notification_center/push/{name}' for name in ('index.html', 'sw.js', 'manifest.webmanifest', '192.png', '512.png')),
     'VERSION', 'LICENSE', 'server/COPYING.API', 'server/native_source.py',
     'bin/noticeplace-runtime', 'deploy/container/Dockerfile.runtime',
     'deploy/container/README.runtime.md', 'deploy/container/runtime_healthcheck.py',

@@ -362,6 +362,10 @@ class NotificationCenter:
             self._connection.executescript(
                 """
                 PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS push_subscriptions (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, endpoint TEXT NOT NULL,
+                    keys_json TEXT NOT NULL, created_at REAL NOT NULL, UNIQUE(owner,endpoint)
+                );
                 CREATE TABLE IF NOT EXISTS runtime_leases (
                     name TEXT PRIMARY KEY,
                     holder TEXT NOT NULL,
@@ -2884,6 +2888,9 @@ class NotificationCenter:
             ingress.update({"project": project, "profile_id": consumer_id, "severity": str(event["severity"]), "event_type": event_type, "producer": producer, "plugin": plugin, "correlation_id": correlation_id, "parent_incident_id": parent_incident_id, "parent_event_id": parent_event_id})
             self._audit(incident_id, "event_ingress", "producer", ingress)
             notifications_muted = self._notification_scope_muted(project, recipient, dedup_key)
+            if not notifications_muted:
+                from .web_push import schedule
+                schedule(self, incident_id, now)
             self._bind_telegram_family(incident_id, event, now)
             rule_autostart = self._notification_rule_auto_ai_enabled(incident_id, event)
             review_required = (rule_autostart and scope.get('automatic_health_diagnosis', True) is not False
@@ -3426,6 +3433,8 @@ class NotificationCenter:
                 and self.original_telegram_card(incident_id, include_private=True) is not None)
 
     def _quiet_delivery_reason(self, incident_id: str, channel: str, target: Mapping[str, Any] | None) -> str | None:
+        if channel == 'web.push':
+            return None
         # Apply the same contract to every transport and to pre-upgrade queues.
         # Agent work is internal; ordinary business notifications keep their policy.
         if channel.startswith('gptadmin.agent:'):
@@ -3707,7 +3716,7 @@ class NotificationCenter:
         """
         now = time.time() if now_epoch is None else now_epoch
         channel_filters = {
-            None: "1 = 1",
+            None: "d.channel != 'web.push'",
             "message": "(d.channel IN ('telegram.main', 'telegram.message', 'telegram.edit') OR d.channel LIKE 'telegram.consumer:%' OR d.channel LIKE '%.message')",
             "call": "d.channel LIKE '%.call'",
             "agent": "d.channel LIKE 'gptadmin.agent:%'",
@@ -4283,7 +4292,7 @@ class NotificationCenter:
                 self._connection.execute("UPDATE human_request_completions SET state='cancelled',reason='Связанный инцидент закрыт',updated_at=? "
                                          "WHERE request_id IN (SELECT request_id FROM human_requests WHERE incident_id=?) AND state IN ('pending','retryable')",
                                          (now, incident_id))
-                self._connection.execute("UPDATE deliveries SET status = 'cancelled', updated_at = ? WHERE incident_id = ? AND status IN ('queued', 'claimed') AND NOT " + _SESSION_NOTICE_SQL, (now, incident_id))
+                self._connection.execute("UPDATE deliveries SET status = 'cancelled', updated_at = ? WHERE incident_id = ? AND status IN ('queued', 'claimed') AND NOT (channel='web.push' AND json_extract(target_json,'$.state')='resolved') AND NOT " + _SESSION_NOTICE_SQL, (now, incident_id))
                 self._connection.execute(
                     "UPDATE deliveries SET status = 'cancelled', updated_at = ? WHERE incident_id = ? "
                     "AND status IN ('queued', 'claimed') AND json_type(target_json, '$.health_outcome') = 'object' "
@@ -4294,6 +4303,8 @@ class NotificationCenter:
                 self._connection.execute("UPDATE incidents SET state = ?, snoozed_until = ?, updated_at = ? WHERE id = ?", (state, snoozed_until, now, incident_id))
             self._audit(incident_id, f"incident_{state}", actor, {"snoozed_until": snoozed_until})
             if state == 'resolved':
+                from .web_push import schedule
+                schedule(self, incident_id, now, resolved=True)
                 from .telegram_cleanup import enabled
                 if enabled(self, incident['project']) and self.original_telegram_card(incident_id):
                     self.queue_incident_card_refresh(incident_id, now)

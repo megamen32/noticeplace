@@ -16,6 +16,7 @@ from typing import Any
 from .admin import AdminConfigStore, ROUTE_SEVERITIES
 from .core import SEVERITIES, ValidationError
 from .incident_card import CARD_SETTINGS
+from . import push_console
 
 LOGGER = logging.getLogger(__name__)
 
@@ -76,6 +77,8 @@ def build_admin_handler(store: AdminConfigStore, csrf_secret: str) -> type[BaseH
             if not self._authorized():
                 self._deny()
                 return
+            if self.path.startswith('/admin/push/'):
+                return push_console.serve(self, store, _csrf(csrf_secret))
             parsed = urllib.parse.urlsplit(self.path)
             if parsed.path not in ("/", "/admin", "/admin/"):
                 self._reply(HTTPStatus.NOT_FOUND, _page("Not found", "Unknown admin path."))
@@ -95,7 +98,17 @@ def build_admin_handler(store: AdminConfigStore, csrf_secret: str) -> type[BaseH
             query = params.get("history", [""])[-1][:128]
             self._reply(HTTPStatus.OK, _dashboard(store.snapshot(query), _csrf(csrf_secret)))
 
+        def do_DELETE(self) -> None:
+            self._push()
+
+        def _push(self) -> None:
+            if not self._authorized() or not _valid_csrf(csrf_secret, self.headers.get('X-CSRF', '')):
+                return self._deny()
+            push_console.serve(self, store, '')
+
         def do_POST(self) -> None:
+            if self.path.startswith('/admin/push/'):
+                return self._push()
             if not self._authorized():
                 self._deny()
                 return
@@ -752,7 +765,7 @@ function addStep() {
 document.getElementById('add-adapter-step').onclick = addStep;
 </script>"""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NoticePlace Admin</title><style>{_ADMIN_CSS}</style></head><body><header class="topbar"><span class="brand">NoticePlace <small>admin console</small></span><span class="shield">Protected operator route</span></header><main>
-<div class="page-head"><h1>NoticePlace</h1><p>Producer scopes, delivery chains, and Telegram topics. Delivery credentials remain server-only.</p></div>
+<div class="page-head"><h1>NoticePlace</h1><a href="/admin/push/">Уведомления на этом устройстве</a><p>Producer scopes, delivery chains, and Telegram topics. Delivery credentials remain server-only.</p></div>
 {health_dashboard}
 <section class="card" id="telegram-cleanup"><div class="card-head"><h2>Удаление закрытых Telegram-карточек</h2><p class="hint">По умолчанию выключено для каждого проекта. После подтверждённого восстановления карточка удаляется из Telegram; история и результаты остаются в Notice Place. Общая карточка сохраняется, пока есть открытая проблема или вопрос. Включение также уберёт до 100 недавних закрытых карточек проекта. Сообщения старше 48 часов и неподтверждённые удаления сохраняются.</p></div>{cleanup_forms}</section>
 <section class="card" id="add-producer"><div class="card-head"><h2>Add producer</h2></div><form class="card-form" method="post" action="/admin/projects"><input type="hidden" name="csrf" value="{html.escape(csrf)}"><input required name="project" pattern="[A-Za-z0-9._-]+" placeholder="my-service"><select name="max_severity">{options}</select><button>Create one-time token</button></form></section>
