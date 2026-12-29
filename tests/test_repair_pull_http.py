@@ -204,3 +204,96 @@ def test_no_statement_runs_outside_the_store_lock(api):
         center._connection.set_trace_callback(None)
     assert status == 200, answer
     assert unlocked == []
+
+
+def diagnosed(call, key='k1', **report):
+    job = call('/v1/repair-jobs/claim', {'request_key': key})[1]['job']
+    path = f"/v1/repair-jobs/{job['job_id']}"
+    body = {'request_key': key, 'outcome': 'needs_owner', 'summary': 'Причина найдена',
+            'options': [{'id': 'restart', 'title': 'Перезапустить'}], **report}
+    return path, body
+
+
+@pytest.mark.parametrize('count', [1, 2, 4])
+def test_every_reported_option_becomes_a_button(api, count):
+    from notification_center.health_workflow import TelegramHealthPlanCodec, health_plan_keyboard
+    center, call, _ = api
+    inc = incident(center)
+    options = [{'id': f'way-{n}', 'title': f'Способ {n}'} for n in range(count)]
+    path, body = diagnosed(call, options=options)
+    assert call(path + '/report', body)[0] == 200
+    plans = center.latest_health_plans(inc)
+    rows = health_plan_keyboard(TelegramHealthPlanCodec('fixture-secret-long-enough'), inc, plans)['inline_keyboard']
+    assert [row[0]['text'] for row in rows] == [o['title'] for o in options]
+
+
+def test_longest_report_stays_readable_json(api):
+    center, call, _ = api
+    incident(center)
+    options = [{'id': f'way-{n}', 'title': '"' * 180} for n in range(4)]
+    path, body = diagnosed(call, options=options, summary='"' * 500)
+    assert call(path + '/report', body)[0] == 200
+    rows = center._connection.execute('SELECT result_json FROM deliveries WHERE id=?', (path.rsplit('/', 1)[1],)).fetchall()
+    assert json.loads(rows[0][0])['report']['summary'] == '"' * 500
+
+
+def test_longest_repair_report_stays_readable_json(api):
+    center, call, _ = api
+    inc = incident(center)
+    path, body = diagnosed(call)
+    call(path + '/report', body)
+    center.select_health_plan(inc, 'owner-choice', 'restart', 'owner')
+    path, body = diagnosed(call, 'k2', outcome='not_done', summary='"' * 500,
+                           options=[{'id': f'way-{n}', 'title': '"' * 180} for n in range(4)])
+    assert call(path + '/report', body)[0] == 200
+    row = center._connection.execute('SELECT result_json FROM deliveries WHERE id=?', (path.rsplit('/', 1)[1],)).fetchone()
+    assert json.loads(row[0])['report']['summary'] == '"' * 500
+
+
+@pytest.mark.parametrize('by_clock', [False, True])
+def test_report_cut_off_before_it_took_effect_is_finished_later(api, monkeypatch, by_clock):
+    from notification_center import repair_pull_store as store
+    center, call, _ = api
+    inc = incident(center)
+    path, body = diagnosed(call)
+    real = store._apply
+    with monkeypatch.context() as broken:
+        broken.setattr(store, '_apply', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('power cut')))
+        try:
+            call(path + '/report', body)
+        except Exception:
+            pass
+    assert not center.latest_health_plans(inc)
+    assert store._apply is real
+    if by_clock:
+        assert store.finish_cut_off_reports(center, time.time()) == 0
+        assert store.finish_cut_off_reports(center, time.time() + 61) == 1
+        assert store.finish_cut_off_reports(center, time.time() + 122) == 0
+    else:
+        status, answer = call(path + '/report', body)
+        assert status == 200 and answer['effect'] == 'plans', answer
+    assert [p['plan_id'] for p in center.latest_health_plans(inc)] == ['restart']
+    assert call(path + '/report', body)[1]['effect'] == 'plans'
+
+
+def test_late_report_of_a_started_session_still_counts(api):
+    from notification_center.repair_pull_store import expire_leases
+    center, call, _ = api
+    inc = incident(center)
+    path, body = diagnosed(call, outcome='done', options=[], summary='Починил')
+    assert call(path + '/heartbeat', {'request_key': 'k1', 'session': SESSION})[0] == 200
+    expire_leases(center, time.time() + 7200)
+    status, answer = call(path + '/report', body)
+    assert status == 200, answer
+    assert center.get_incident(inc)['lifecycle']['verification_state'] == 'due'
+
+
+def test_worker_gets_the_newest_owner_replies(api):
+    center, call, _ = api
+    inc = incident(center)
+    path, _ = diagnosed(call)
+    with center._lock, center._connection:
+        for n in range(25):
+            center._audit(inc, 'telegram_reply_recorded', 'owner', {'text': f'ответ {n}'})
+    replies = call(path + '/heartbeat', {'request_key': 'k1'})[1]['operator_replies']
+    assert [r['text'] for r in replies] == [f'ответ {n}' for n in range(5, 25)]

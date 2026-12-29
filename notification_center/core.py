@@ -4118,7 +4118,8 @@ class NotificationCenter:
                                 and isinstance(bounded_result, Mapping)
                                 and bounded_result.get('route_id') in LOOP_ROUTES)
             result_json = json.dumps(dict(bounded_result), ensure_ascii=False, sort_keys=True) if isinstance(bounded_result, Mapping) else None
-            if result_json is not None and not direct_diagnosis:
+            pulled_report = isinstance(bounded_result, Mapping) and bounded_result.get('route_id') in LOOP_ROUTES
+            if result_json is not None and not direct_diagnosis and not pulled_report:
                 result_json = result_json[:4000]
             if str(row["status"]) == "cancelled":
                 return
@@ -5357,7 +5358,7 @@ class NotificationCenter:
                     # scheduling a second "plans_ready" card here would undo
                     # the repair-first contract.
                     return {"accepted": True, "resolved": False, "health_workflow": True, "repair_first": True}
-                status = "plans_ready" if job_name == "health-diagnosis" and len(self.latest_health_plans(incident_id)) == 3 else "unknown"
+                status = "plans_ready" if job_name == "health-diagnosis" and self.latest_health_plans(incident_id) else "unknown"
                 self.schedule_health_outcome(incident_id, status, f"agent-result:{delivery_id}")
         return {"accepted": True, "resolved": False, "health_workflow": False}
 
@@ -6811,20 +6812,20 @@ class NotificationCenter:
                     if audit_item["type"] != "health.plans_attached" or not isinstance(audit_item["payload"], Mapping):
                         continue
                     raw_plans = audit_item["payload"].get("plans")
-                    if not isinstance(raw_plans, list) or len(raw_plans) != 3:
+                    if not isinstance(raw_plans, list) or not 1 <= len(raw_plans) <= 4:
                         break
                     projected_plans = [
                         {
                             "plan_id": str(plan.get("plan_id") or plan.get("id") or "").strip()[:64],
                             "title": str(plan.get("title") or plan.get("plan_id") or plan.get("id") or "").strip()[:128],
                         }
-                        for plan in raw_plans[:3]
+                        for plan in raw_plans
                         if isinstance(plan, Mapping)
                     ]
                     if (
-                        len(projected_plans) == 3
+                        len(projected_plans) == len(raw_plans)
                         and all(plan["plan_id"] and plan["title"] for plan in projected_plans)
-                        and len({plan["plan_id"] for plan in projected_plans}) == 3
+                        and len({plan["plan_id"] for plan in projected_plans}) == len(raw_plans)
                     ):
                         health_plans = projected_plans
                     break
@@ -7138,7 +7139,7 @@ class NotificationCenter:
                             "summary": self._health_text(plan.get("summary") or "", 256),
                             "step": self._health_text(plan.get("step") or "", 64),
                         }
-                        for plan in plans[:3]
+                        for plan in plans[:4]
                         if isinstance(plan, Mapping)
                     ]
                 if isinstance(payload.get("health_context"), dict):
@@ -7368,8 +7369,8 @@ class NotificationCenter:
                               json_valid(COALESCE(d.result_json, '{{}}')) = 0
                               OR NOT (
                               COALESCE(CAST(json_extract(d.result_json, '$.message_id') AS INTEGER), 0) > 0
-                              AND COALESCE(CAST(json_extract(d.result_json, '$.health_button_count') AS INTEGER), 0) = 3
-                              AND COALESCE(CAST(json_extract(d.result_json, '$.health_signed_callback_count') AS INTEGER), 0) = 3
+                              AND COALESCE(CAST(json_extract(d.result_json, '$.health_button_count') AS INTEGER), 0) BETWEEN 1 AND 4
+                              AND COALESCE(CAST(json_extract(d.result_json, '$.health_signed_callback_count') AS INTEGER), 0) BETWEEN 1 AND 4
                               )
                           )
                           AND NOT EXISTS (
@@ -7378,8 +7379,8 @@ class NotificationCenter:
                                 AND edit.channel = 'telegram.edit'
                                 AND edit.status IN ('sent', 'superseded')
                                 AND json_valid(COALESCE(edit.result_json, '{{}}')) = 1
-                                AND COALESCE(CAST(json_extract(edit.result_json, '$.health_button_count') AS INTEGER), 0) = 3
-                                AND COALESCE(CAST(json_extract(edit.result_json, '$.health_signed_callback_count') AS INTEGER), 0) = 3
+                                AND COALESCE(CAST(json_extract(edit.result_json, '$.health_button_count') AS INTEGER), 0) BETWEEN 1 AND 4
+                                AND COALESCE(CAST(json_extract(edit.result_json, '$.health_signed_callback_count') AS INTEGER), 0) BETWEEN 1 AND 4
                           )
                         GROUP BY d.incident_id
                     ) AS reconciliation"""
@@ -7391,7 +7392,7 @@ class NotificationCenter:
                 }
                 # The aggregate SQL above covers lifecycle collisions.  A
                 # sent card is only safe when its receipt proves the exact
-                # latest three-plan bundle; otherwise re-enabling Health
+                # latest plan bundle; otherwise re-enabling Health
                 # could expose a stale or non-actionable card.
                 sent_rows = self._connection.execute(
                     """SELECT d.incident_id, d.id, d.result_json
@@ -7802,12 +7803,13 @@ class NotificationCenter:
             return False
         if not attached_plan_ids:
             return result.get("ai_button_count") == 1 and result.get("ai_signed_callback_count") == 1
-        if result.get("health_button_count") != 3 or result.get("health_signed_callback_count") != 3:
+        if any(result.get(field) != len(attached_plan_ids)
+               for field in ("health_button_count", "health_signed_callback_count")):
             return False
         sent_plan_ids = result.get("health_plan_ids")
         if not isinstance(sent_plan_ids, list):
             return False
-        return tuple(str(plan_id).strip() for plan_id in sent_plan_ids) == attached_plan_ids and len(set(attached_plan_ids)) == 3
+        return tuple(str(plan_id).strip() for plan_id in sent_plan_ids) == attached_plan_ids and len(set(attached_plan_ids)) == len(attached_plan_ids)
 
     @staticmethod
     def _health_message_migration_target(row: Mapping[str, Any]) -> dict[str, Any] | None:

@@ -113,7 +113,7 @@ def incident_model_state(center: Any) -> dict[str, Any]:
     """Return the display-safe model state for the operator console."""
     return {'value': '', 'label': 'Выбирается в Herder', 'route': '', 'effective': '',
             'default': '', 'stored': None, 'stored_recognized': False,
-            'stored_error': MODEL_IN_HERDER, 'migration_pending': False,
+            'stored_error': '', 'managed_elsewhere': MODEL_IN_HERDER, 'migration_pending': False,
             'migration_message': '', 'options': [], 'available': False}
 
 def model_route_text(value: Any) -> str:

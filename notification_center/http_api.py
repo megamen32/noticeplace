@@ -236,7 +236,7 @@ def telegram_inline_keyboard(action_codec: TelegramActionCodec, incident: dict[s
 
 
 def _health_plans_ready(payload: Mapping[str, Any]) -> bool:
-    """Require the exact three validated plans before a health card can send."""
+    """Require the validated plans before a health card can send."""
     try:
         validate_health_plans(payload.get("health_plans"))
     except ValidationError:
@@ -634,7 +634,7 @@ class TelegramSender:
         if isinstance(health_plans, list):
             receipt["health_plan_ids"] = [
                 str(plan.get("plan_id") or "").strip()
-                for plan in health_plans[:3]
+                for plan in health_plans[:4]
                 if isinstance(plan, dict) and str(plan.get("plan_id") or "").strip()
             ]
             buttons = [

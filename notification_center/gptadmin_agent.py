@@ -125,7 +125,7 @@ def _agent_job_event(job_id: str, payload: Mapping[str, Any], delivery_key: str 
             bounded_health["plans"] = [
                 {key: _safe_health_ref(plan.get(key), 64 if key in {"plan_id", "step"} else 256)
                  for key in ("plan_id", "title", "summary", "step")}
-                for plan in plans[:3] if isinstance(plan, dict)
+                for plan in plans[:4] if isinstance(plan, dict)
             ]
         selection = payload.get("health_selection")
         if isinstance(selection, Mapping):

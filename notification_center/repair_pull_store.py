@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import secrets
 import time
 from typing import Any, Mapping
 
 from . import repair_pull as rule
+
+_LOG = logging.getLogger(__name__)
 
 _SCHEMA = (
     '''CREATE TABLE IF NOT EXISTS repair_worker_tokens (
@@ -22,7 +25,7 @@ _SCHEMA = (
     '''CREATE TABLE IF NOT EXISTS repair_pull_leases (
         delivery_id TEXT PRIMARY KEY, worker TEXT NOT NULL, request_key TEXT NOT NULL,
         lease_until REAL NOT NULL, expiries INTEGER NOT NULL DEFAULT 0, session_json TEXT,
-        report_json TEXT, updated_at REAL NOT NULL)''',
+        report_json TEXT, applied_at REAL, updated_at REAL NOT NULL)''',
     '''CREATE TABLE IF NOT EXISTS repair_pull_claims (
         worker TEXT NOT NULL, request_key TEXT NOT NULL, delivery_id TEXT NOT NULL,
         created_at REAL NOT NULL, PRIMARY KEY (worker, request_key))''',
@@ -178,6 +181,17 @@ def _held(center, worker, job_id: str, key: str):
     return row, lease
 
 
+def _running(db, row, lease, now: float) -> None:
+    """Let a holder with a session go on after a missed heartbeat: it may well have worked.
+
+    Nobody else got the job, so a late answer is better than a lost repair.
+    """
+    if row['status'] == 'failed' and row['last_error'] == rule.DID_NOT_FINISH and lease['session_json']:
+        db.execute("UPDATE deliveries SET status='sending', last_error=NULL, updated_at=? WHERE id=?", (now, row['id']))
+    elif row['status'] != 'sending':
+        raise LeaseLost('the job is no longer running')
+
+
 def heartbeat(center, worker, job_id: str, body: Mapping[str, Any], now: float | None = None) -> dict[str, Any]:
     key, seconds = rule.request_key(body), rule.lease_seconds(body)
     link = rule.session(body.get('session'))
@@ -185,20 +199,19 @@ def heartbeat(center, worker, job_id: str, body: Mapping[str, Any], now: float |
     db = center._connection
     with center._lock, db:
         row, lease = _held(center, worker, job_id, key)
-        if row['status'] != 'sending':
-            raise LeaseLost('the job is no longer running')
+        _running(db, row, lease, now)
         db.execute('UPDATE repair_pull_leases SET lease_until=?, updated_at=? WHERE delivery_id=?',
                    (max(lease['lease_until'], now + seconds), now, job_id))
     if link and not lease['session_json']:
         _link_session(center, row, link)
     with center._lock:
         replies = db.execute('''SELECT payload_json, created_at FROM audit_events WHERE incident_id=?
-            AND type='telegram_reply_recorded' AND created_at>=? ORDER BY created_at LIMIT 20''',
+            AND type='telegram_reply_recorded' AND created_at>=? ORDER BY created_at DESC, rowid DESC LIMIT 20''',
             (row['incident_id'], row['claimed_at'] or 0)).fetchall()
         lease_until = _lease(db, job_id)['lease_until']
     return {'job_id': job_id, 'lease_until': lease_until,
             'operator_replies': [{'text': json.loads(r['payload_json']).get('text', ''), 'at': r['created_at']}
-                                 for r in replies]}
+                                 for r in reversed(replies)]}
 
 
 def _link_session(center, row, link: Mapping[str, str]) -> None:
@@ -223,36 +236,60 @@ def report(center, worker, job_id: str, body: Mapping[str, Any], now: float | No
     stored = json.dumps({k: v for k, v in parsed.items() if k != 'session'}, sort_keys=True, ensure_ascii=False)
     with center._lock, db:
         row, lease = _held(center, worker, job_id, key)
-        if lease['report_json'] is not None:
-            if lease['report_json'] != stored:
-                raise LeaseLost('a different report was already recorded')
-            return {'job_id': job_id, 'recorded': True, 'idempotent': True,
-                    'incident_state': center.get_incident(row['incident_id'])['state']}
-        if row['status'] != 'sending':
-            raise LeaseLost('the job is no longer running')
-    if parsed['session'] and not lease['session_json']:
-        _link_session(center, row, parsed['session'])
-        with center._lock:
-            lease = _lease(db, job_id)
-    job_kind = rule.kind(row['channel'], row['delivery_key'])
-    effect = rule.report_effect(job_kind, parsed)
-    if effect == 'finish' and not lease['session_json']:
-        raise rule.Invalid('done needs the session link (heartbeat or report session)')
-    with center._lock, db:
-        db.execute('UPDATE repair_pull_leases SET report_json=?, updated_at=? WHERE delivery_id=?', (stored, now, job_id))
-    receipt = {'route_id': rule.ROUTE_ID, 'worker': worker['worker'], 'report': json.loads(stored),
-               'status': 'succeeded' if parsed['outcome'] != 'not_done' else 'failed',
-               'result': {'summary': parsed['summary'], 'next_steps': [o['title'] for o in parsed['options']]}}
-    if lease['session_json']:
-        link = json.loads(lease['session_json'])
-        receipt['agent_receipt'] = {'session_id': link['id'], 'harness': link['harness'], 'project': row['project']}
-    center.complete_delivery(job_id, 'failed' if effect == 'stop' else 'sent',
-                             None if effect != 'stop' else 'Ремонт не завершён: ' + parsed['summary'][:200],
-                             claimed_at=row['claimed_at'], attempt=row['attempt'], result=receipt,
-                             schedule_failure_neighbours=False)
-    _apply(center, row, effect, parsed, json.loads(lease['session_json'] or 'null'), worker)
-    return {'job_id': job_id, 'recorded': True, 'effect': effect,
+        repeated = lease['report_json'] is not None
+        if repeated and lease['report_json'] != stored:
+            raise LeaseLost('a different report was already recorded')
+        if not repeated:
+            _running(db, row, lease, now)
+    effect = rule.report_effect(rule.kind(row['channel'], row['delivery_key']), parsed)
+    if not repeated:
+        if parsed['session'] and not lease['session_json']:
+            _link_session(center, row, parsed['session'])
+        elif effect == 'finish' and not lease['session_json']:
+            raise rule.Invalid('done needs the session link (heartbeat or report session)')
+        with center._lock, db:
+            db.execute('UPDATE repair_pull_leases SET report_json=?, updated_at=? WHERE delivery_id=?', (stored, now, job_id))
+    if lease['applied_at'] is None:
+        _carry_out(center, job_id, now)
+    return {'job_id': job_id, 'recorded': True, 'effect': effect, **({'idempotent': True} if repeated else {}),
             'incident_state': center.get_incident(row['incident_id'])['state']}
+
+
+def _carry_out(center, job_id: str, now: float) -> None:
+    """Do what a stored report asks for. Safe to repeat after a cut-off."""
+    db = center._connection
+    with center._lock:
+        row, lease = _delivery(db, job_id), _lease(db, job_id)
+    parsed, link = json.loads(lease['report_json']), json.loads(lease['session_json'] or 'null')
+    effect = rule.report_effect(rule.kind(row['channel'], row['delivery_key']), parsed)
+    if row['status'] == 'sending':
+        receipt = {'route_id': rule.ROUTE_ID, 'worker': lease['worker'], 'report': parsed,
+                   'status': 'succeeded' if parsed['outcome'] != 'not_done' else 'failed',
+                   'result': {'summary': parsed['summary'], 'next_steps': [o['title'] for o in parsed['options']]}}
+        if link:
+            receipt['agent_receipt'] = {'session_id': link['id'], 'harness': link['harness'], 'project': row['project']}
+        center.complete_delivery(job_id, 'failed' if effect == 'stop' else 'sent',
+                                 None if effect != 'stop' else 'Ремонт не завершён: ' + parsed['summary'][:200],
+                                 claimed_at=row['claimed_at'], attempt=row['attempt'], result=receipt,
+                                 schedule_failure_neighbours=False)
+    _apply(center, row, effect, parsed, link, lease['worker'])
+    with center._lock, db:
+        db.execute('UPDATE repair_pull_leases SET applied_at=? WHERE delivery_id=?', (now, job_id))
+
+
+def finish_cut_off_reports(center, now: float) -> int:
+    """A stored report whose effect is still missing after a minute is carried out here."""
+    db = center._connection
+    with center._lock, db:
+        ensure_schema(db)
+        jobs = [row['delivery_id'] for row in db.execute('''SELECT delivery_id FROM repair_pull_leases
+            WHERE report_json IS NOT NULL AND applied_at IS NULL AND updated_at<=? LIMIT 20''', (now - 60,))]
+    for job_id in jobs:
+        try:
+            _carry_out(center, job_id, now)
+        except Exception as error:
+            _LOG.warning('repair report not carried out (%s)', type(error).__name__)
+    return len(jobs)
 
 
 def _apply(center, row, effect: str, parsed, link, worker) -> None:
@@ -268,7 +305,7 @@ def _apply(center, row, effect: str, parsed, link, worker) -> None:
         try:
             finish(center, None, incident_id, f"repair-pull:{row['id']}:finish",
                    {'attempt_id': row['id'], 'session_id': link['id'], 'harness': link['harness'],
-                    'evidence_refs': [parsed['summary']]}, executor='repair-worker:' + worker['worker'])
+                    'evidence_refs': [parsed['summary']]}, executor='repair-worker:' + worker)
         except ValidationError as error:
             if 'health source incident' not in str(error):
                 raise
@@ -313,7 +350,7 @@ class LeaseClock:
         self._center = center
 
     def run_once(self, limit: int = 2) -> int:
-        return expire_leases(self._center)
+        return expire_leases(self._center) + finish_cut_off_reports(self._center, time.time())
 
 
 def main(argv=None) -> int:
