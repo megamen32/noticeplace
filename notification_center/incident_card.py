@@ -9,6 +9,7 @@ from typing import Any, Mapping
 
 from .health_workflow import sanitize_bounded_text
 from .human_request_original import truncate_utf16
+from .off_watch import NOTE, is_off_watch
 
 CARD_SETTINGS = {
     'telegram_card_edit_interval_seconds': ('15', 'Обновление карточки: минимальная пауза (сек.)'),
@@ -114,6 +115,8 @@ def render(payload: Mapping[str, Any], codec: Any = None) -> tuple[str, dict[str
             explanation = 'Информационное уведомление о работе сессии. Текущее состояние сессии не указано.'
         if identity_url:
             explanation += ' Подробности доступны по ссылке на сессию.'
+    elif is_off_watch(incident):
+        explanation = NOTE + '. Работа не проверялась.'
     elif state == 'resolved':
         explanation = ('Сигнал ещё активен. Прежний этап закрыт; восстановление не подтверждено.' if status == 'phase_changed'
                        else 'Мониторинг подтвердил восстановление. Инцидент закрыт; действий от вас не требуется.')

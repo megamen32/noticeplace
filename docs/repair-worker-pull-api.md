@@ -50,3 +50,10 @@ once. Otherwise (second expiry, or a session was started) the job ends with
 
 Errors: `400` body, `401` token, `403` project not listed, `404` job,
 `409` this request does not hold the lease or the job is no longer running.
+
+## Taking a thing off watch
+
+When the owner decides to stop watching something, its source stops measuring it, so no source check can ever close the
+incident. First remove it from the source, then end the incident:
+`python3 -m notification_center.off_watch --incident <id> --actor owner:<where they said it>`. The card says that it was
+taken off watch; nothing claims a recovery.
