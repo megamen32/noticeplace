@@ -9,7 +9,7 @@ import pytest
 
 from notification_center.gptadmin_agent import DirectHealthDiagnosisAdapter
 from notification_center.http_api import DeliveryWorker
-from notification_center.repair_loop import herder_open, transition
+from notification_center.repair_loop import claim_allowed, herder_open, transition
 
 
 @pytest.fixture
@@ -146,6 +146,23 @@ def test_capacity(loop):
                 center._schedule_delivery(incident, 'gptadmin.agent:health-diagnosis', key, time.time())
     claimed = center.claim_due_deliveries(channel_group='agent')
     assert len(claimed) == len({row['incident_id'] for row in claimed}) == 2
+
+
+def test_source_continuation_waits_for_pending_delivery(loop):
+    case, _, _ = loop
+    center = case.center
+    now = time.time()
+    with center._connection:
+        previous = center._schedule_delivery(
+            case.inc, 'gptadmin.agent:health-remediation', 'previous', now)
+        center._connection.execute(
+            "UPDATE deliveries SET status='reconciliation_pending' WHERE id=?", (previous,))
+        continuation = center._schedule_delivery(
+            case.inc, 'gptadmin.agent:health-diagnosis', 'source-check:attempt', now)
+        row = center._connection.execute(
+            'SELECT * FROM deliveries WHERE id=?', (continuation,)).fetchone()
+
+    assert not claim_allowed(center, row, now)
 
 
 def test_timeout_without_finish(loop):

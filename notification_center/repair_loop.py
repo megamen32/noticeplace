@@ -72,7 +72,7 @@ def claim_allowed(center, row, now):
         AND d.created_at>? AND i.state NOT IN ('resolved','discarded')''', (incident, row['id'], since)).fetchone()
     continuation = ':source-check:' in row['delivery_key']
     if same and continuation:
-        return not db.execute("SELECT 1 FROM deliveries WHERE incident_id=? AND id<>? AND channel LIKE 'gptadmin.agent:%' AND status IN ('claimed','sending') AND created_at>?", (incident, row['id'], since)).fetchone()
+        return not db.execute("SELECT 1 FROM deliveries WHERE incident_id=? AND id<>? AND channel LIKE 'gptadmin.agent:%' AND status IN ('claimed','sending','reconciliation_pending') AND created_at>?", (incident, row['id'], since)).fetchone()
     return not same and active < capacity
 
 
