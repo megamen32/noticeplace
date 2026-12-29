@@ -114,3 +114,23 @@ def test_full_preview_never_applies_storm_purge_even_if_dry_run_false():
     result = RetentionWorker(db).run_batch(now=NOW, dry_run=False)
     assert result.deleted >= 1
     assert db.execute("SELECT count(*) FROM audit_events WHERE id='audit-open'").fetchone()[0] == 0
+
+
+def test_full_preview_reports_storm_purge_eligibility_without_double_counting():
+    db = database()
+    add_incident(db, "resolved", "resolved")
+    add_incident(db, "storm-open", "open", audit_type="delivery_reconciliation_pending")
+    add_incident(db, "storm-resolved", "resolved", audit_type="delivery_reconciliation_pending")
+    add_incident(db, "protected", "open")
+    db.commit()
+    before = list(db.iterdump())
+    worker = RetentionWorker(db, batch_size=1)
+
+    full = worker.run_batch(now=NOW, full_preview=True)
+    assert (full.eligible, full.protected, full.deleted) == (3, 1, 0)
+    assert list(db.iterdump()) == before
+
+    # Every reported eligible row follows the existing bounded apply paths.
+    deleted = sum(worker.run_batch(now=NOW, dry_run=False).deleted for _ in range(8))
+    assert deleted == full.eligible
+    assert db.execute("SELECT id FROM audit_events").fetchall() == [("audit-protected",)]
