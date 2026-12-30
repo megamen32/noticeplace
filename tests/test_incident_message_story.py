@@ -104,3 +104,10 @@ def test_the_first_line_is_the_state():
         ({'kind': 'notification'}, False, False, ''),
     ]:
         assert headline({**base, **changes}, AT + 9000, asks=asks, working=working) == expected
+
+
+def test_the_brief_asks_the_owner_only_about_what_cannot_be_undone():
+    from notification_center import repair_pull
+    text = repair_pull.prompt('diagnosis', {'project': 'demo', 'title': 'Disk full'})
+    assert 'Never ask the owner about a step that can be undone' in text
+    assert 'only for deletion, spending, a key change, a message to people' in text
