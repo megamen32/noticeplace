@@ -1,5 +1,6 @@
 """Notice Place keeps a dated copy of herder's bans; the direct way asks it before every start."""
 import json
+import sqlite3
 import threading
 import time
 import urllib.request
@@ -52,10 +53,27 @@ def test_the_account_of_a_start_is_herder_s():
 
 def test_an_account_named_inside_a_model_id_through_its_provider():
     value = settings()
-    value.update(accounts={'glm-max': {}}, accountProviders={'glm-max': {'zai': 'zai-team'}},
-                 accountPlaces={'glm/glm-max': ['glm-box'], **value['accountPlaces']}, projects={'glm-only': {'exceptAccounts': ['glm/glm-max']}})
-    verdict = bans.check(copy_of(value), 'glm-only', 'glm-box', 'zai-team/glm-max/glm-5')
-    assert (verdict['verdict'], verdict['account']) == ('refused', 'glm/glm-max')
+    value.update(accounts={'glm-max': {}, 'glm-pro': {'zai': 'key-name'}},
+                 accountProviders={'glm-max': {'zai': 'zai-team'}, 'glm-pro': {'zai': 'zai-coding-plan'}},
+                 accountPlaces={'glm/other': ['glm-box'], **value['accountPlaces']}, projects={'glm-only': {'exceptAccounts': ['glm/glm-max', 'glm/glm-pro']}})
+    copy = copy_of(value)
+    assert copy['view']['accounts'] == {'glm-max': [], 'glm-pro': ['zai']}  # an account stays when a provider names it
+    assert (bans.check(copy, 'glm-only', 'glm-box', 'zai-team/glm-max/glm-5')['account'],
+            bans.check(copy, 'glm-only', 'glm-box', 'zai/glm-pro/glm-5')['account']) == ('glm/glm-max', 'glm/glm-pro')
+    for model in ('zai/glm-max/glm-5', 'glm-max/glm-5', 'zai-team/glm-max'):  # another provider, or too short to name one
+        assert bans.check(copy, 'glm-only', 'glm-box', model) == {'verdict': 'allowed', 'account': 'glm/other', 'reason': None, 'allowed': []}, model
+
+
+def test_an_account_the_copy_cannot_name_is_doubtful_where_account_rules_are():
+    copy = copy_of(settings())
+    for project in ('video_watching', 'no-maha'):
+        for instance, model in (('new-box', 'some/model'), ('oc', None), ('oc', 'zai/glm')):
+            verdict = bans.check(copy, project, instance, model)
+            assert (verdict['verdict'], verdict['account'], verdict['allowed']) == ('unknown', None, []), (project, instance, model)
+            assert verdict['reason'] == (f"account_unknown: the copy of herder's bans does not name the account of {instance}"
+                                         + ('' if model is None else f'/{model}') + '; ask the owner')
+    for instance, model in (('new-box', 'some/model'), ('oc', 'zai/glm')):  # a project without account rules takes it
+        assert bans.check(copy, 'free', instance, model)['verdict'] == 'allowed', (instance, model)
 
 
 def test_only_accounts_limit_their_own_service():
@@ -120,11 +138,13 @@ def test_a_project_the_copy_does_not_know_asks_the_owner_on_a_doubtful_account()
 
 def test_an_empty_or_malformed_list_is_no_copy():
     real = {'free': {'folder': '/srv/free'}}
+    broken = [{'projects': real, 'places': {'Claude Opus': place}} for place in (  # a field that is not a line
+        {'instance': False, 'model': 'opus'}, {'instance': 'claude-code', 'model': 0}, {'instance': []})]
     for value in (None, {}, {'projects': {}}, {'projects': []}, {'projects': 'x'}, 'bans', [], {'projects': {'a': 'x'}},
                   {'accountPlaces': 'gpt/maha'}, {'projects': {**real, 'a': {'exceptAccounts': 'gpt/maha'}}},
                   {'projects': real, 'places': {'P': 'x'}}, {'projects': real, 'accountPlaces': {'gpt/maha': 'codex'}},
                   {'projects': real, 'off': 'Dot'}, {'projects': real, 'accounts': {'maha': ['pool', 7]}},
-                  {'projects': {f'p{i}': {} for i in range(6000)}}):
+                  {'projects': {f'p{i}': {} for i in range(6000)}}, *broken):
         assert bans.normalize(value) is None, value
     assert bans.check({'view': None, 'source': 'x', 'fetched_at': 1}, 'p', 'codex', None)['verdict'] == 'unknown'
 
@@ -135,7 +155,7 @@ def test_a_project_that_works_without_a_model_refuses_its_place():
         verdict = bans.check(copy, 'video_watching', 'claude-code', model)
         assert (verdict['verdict'], verdict['reason']) == ('refused', f'model_not_allowed: project video_watching works without Claude {model.capitalize()}')
     unnamed = bans.check(copy, 'video_watching', 'claude-code', None)
-    assert (unnamed['verdict'], unnamed['reason']) == ('unknown', 'model_unknown: project video_watching works without Claude; name the model')
+    assert (unnamed['verdict'], unnamed['reason']) == ('unknown', 'model_unknown: claude-code without a model may be Claude Haiku, Claude Opus; name the model')
     for instance, model in (('claude-code', 'opus'), ('codex', None), ('sol-box', 'opencodex/gpt-6.2-sol-high')):
         assert bans.check(copy, 'free', instance, model)['verdict'] == 'allowed', (instance, model)  # a known project without bans
     value = settings()
@@ -145,13 +165,46 @@ def test_a_project_that_works_without_a_model_refuses_its_place():
         assert (off['verdict'], off['reason']) == ('refused', 'model_off: GPT Sol is switched off in herder'), project
 
 
+def test_a_start_without_a_model_is_doubtful_where_a_limited_place_may_be():
+    value = settings()
+    value['off'] = ['Claude Opus']
+    copy = copy_of(value)
+    for project in ('free', 'shiny', 'video_watching'):  # a switched-off place, whoever the project is
+        verdict = bans.check(copy, project, 'claude-code', None)
+        assert verdict['verdict'] == 'unknown' and verdict['reason'].startswith('model_unknown: claude-code without a model may be'), project
+    assert bans.check(copy, 'free', 'claude-code', None)['reason'] == 'model_unknown: claude-code without a model may be Claude Opus; name the model'
+    assert bans.check(copy, 'free', 'claude-code', 'sonnet')['verdict'] == 'allowed'
+    assert bans.check(copy, 'free', 'codex', None)['verdict'] == 'allowed'  # a whole place needs no model
+    stranger = bans.check(copy_of(settings()), 'shiny', 'claude-code', None)  # a place some project works without
+    assert (stranger['verdict'], stranger['reason']) == ('unknown', 'model_unknown: claude-code without a model may be Claude Haiku, Claude Opus; name the model')
+    assert bans.check(copy_of(settings()), 'shiny', 'claude-code', 'sonnet')['verdict'] == 'allowed'
+
+
+def test_a_mail_of_members_is_a_place_at_each_member():
+    value = settings()
+    value['projects'].update(dots={'without': ['Dot']})
+    copy = copy_of(value)
+    assert copy['view']['places']['ChatGPT Dot'] == {'members': ['maha-dot', 'sol-box']}
+    for instance in ('maha-dot', 'sol-box'):
+        verdict = bans.check(copy, 'dots', instance, None)
+        assert (verdict['verdict'], verdict['reason']) == ('refused', 'model_not_allowed: project dots works without ChatGPT Dot'), instance
+    assert bans.check(copy, 'shiny', 'maha-dot', None)['reason'] == "project_unknown: shiny is not in the copy of herder's bans; model_not_allowed: project dots works without ChatGPT Dot"
+    assert bans.check(copy, 'dots', 'sol-box', 'opencodex/gpt-6.2-sol-high')['verdict'] == 'allowed'  # a model of its own is not the mail
+    assert bans.brief(copy, 'dots')['doubtful']['places'] == ['ChatGPT Dot']
+    value['off'] = ['ChatGPT Dot']
+    for project in ('dots', 'free', 'shiny'):
+        verdict = bans.check(copy_of(value), project, 'maha-dot', None)
+        assert (verdict['verdict'], verdict['reason']) == ('refused', 'model_off: ChatGPT Dot is switched off in herder'), project
+
+
 def test_the_copy_keeps_the_bans_and_nothing_else():
     view = bans.normalize(settings())
     assert sorted(view) == ['accountPlaces', 'accountProviders', 'accounts', 'off', 'places', 'projects']
     assert view['accounts'] == {'maha': ['pool'], 'pro100': ['pool']}  # providers only, never the names of keys
-    assert view['places'] == {'Claude Haiku': {'instance': 'claude-code', 'model': 'haiku'},
+    assert view['places'] == {'ChatGPT Dot': {'members': ['maha-dot', 'sol-box']},
+                              'Claude Haiku': {'instance': 'claude-code', 'model': 'haiku'},
                               'Claude Opus': {'instance': 'claude-code', 'model': 'opus'},
-                              'GPT Sol': {'instance': 'sol-box', 'model': 'opencodex/gpt-6.2-sol-high'}}  # a mail place has no instance
+                              'GPT Sol': {'instance': 'sol-box', 'model': 'opencodex/gpt-6.2-sol-high'}}
     assert view['projects']['video_watching'] == {'without': ['Claude'], 'onlyAccounts': [], 'exceptAccounts': ['gpt/maha'], 'parts': ['film_tools']}
     assert bans.normalize(view) == view  # a copy normalizes to itself
     assert 'key-name' not in json.dumps(view) and 'the owner' not in json.dumps(view)
@@ -238,6 +291,19 @@ def test_a_claim_without_a_job_still_keeps_the_live_list(api):  # noqa: F811
     assert store.load(center)['view']['projects']['no-maha']['exceptAccounts'] == ['gpt/maha']
 
 
+def test_a_refused_heartbeat_changes_no_copy(api):  # noqa: F811
+    center, call, _ = api
+    incident(center)
+    claimed = call('/v1/repair-jobs/claim', {'request_key': 'k1', 'bans': settings(test={'exceptAccounts': ['gpt/maha']})})[1]
+    before = store.load(center)
+    fresh = settings(test={'without': ['Claude']})
+    for status, path, body in ((409, heartbeat_path(claimed), {'request_key': 'another-key', 'bans': fresh}),
+                               (404, '/v1/repair-jobs/none/heartbeat', {'request_key': 'k1', 'bans': fresh})):
+        assert call(path, body)[0] == status and store.load(center) == before, (status, path)
+    status, beaten = call(heartbeat_path(claimed), {'request_key': 'k1', 'bans': fresh})
+    assert status == 200 and store.load(center)['view']['projects']['test']['without'] == ['Claude']
+
+
 def get_health(center):
     server = ThreadingHTTPServer(('127.0.0.1', 0), build_handler(center, 'health', 'mcp'))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -283,3 +349,17 @@ def test_the_command_line_shows_the_copy_or_refreshes_it_by_hand(api, capsys, mo
     NotificationCenter(tmp_path / 'fresh.db', {})
     monkeypatch.setenv('NOTIFY_CENTER_DB', str(tmp_path / 'fresh.db'))
     assert store.main([]) == 0 and json.loads(capsys.readouterr().out) == {'copy': False}  # herder optional: no table yet
+
+
+def test_the_command_line_reads_a_mesh_store_through_its_socket(api, monkeypatch):  # noqa: F811
+    center, _, _ = api
+    file = center._connection.execute('PRAGMA database_list').fetchone()[2]
+    opened = []
+
+    def connect(path, readonly):
+        opened.append((path, readonly))
+        return sqlite3.connect(f'file:{file}?mode=ro', uri=True)
+    monkeypatch.setenv('NOTIFY_CENTER_DB', 'mesh:/run/noticeplace-mesh/sql.sock')
+    monkeypatch.setattr('notification_center.mesh_store.connect', connect)
+    assert store.main([]) == 0
+    assert opened == [('mesh:/run/noticeplace-mesh/sql.sock', True)]

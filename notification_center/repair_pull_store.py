@@ -245,13 +245,13 @@ def heartbeat(center, worker, job_id: str, body: Mapping[str, Any], now: float |
     key, seconds = rule.request_key(body), rule.lease_seconds(body)
     link = rule.session(body.get('session'))
     now = time.time() if now is None else now
-    bans.keep(center, body, worker['worker'], now)  # herder's live list, when the call carries one
     db = center._connection
     with center._lock, db:
         row, lease = _held(center, worker, job_id, key)
         _running(db, row, lease, now)
         db.execute('UPDATE repair_pull_leases SET lease_until=?, updated_at=? WHERE delivery_id=?',
                    (max(lease['lease_until'], now + seconds), now, job_id))
+    bans.keep(center, body, worker['worker'], now)  # herder's live list, when the call carries one; a refused call keeps nothing
     if link and not lease['session_json']:
         _link_session(center, row, link)
     with center._lock:

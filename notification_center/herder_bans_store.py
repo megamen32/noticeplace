@@ -79,6 +79,16 @@ def _shown(copy, now: float | None = None) -> dict[str, Any]:
     return {'copy': False} if copy is None else {'copy': True, **rule.dated(copy, now), 'view': copy['view']}
 
 
+def _open(path: str):
+    """The store as it is, to read only: a mesh store through its socket, a file as a file."""
+    if path.startswith('mesh:'):
+        from .mesh_store import connect
+        return connect(path, readonly=True)
+    db = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)
+    db.row_factory = sqlite3.Row
+    return db
+
+
 def main(argv=None) -> int:
     """Show the dated copy; with --worker-models keep that file as the copy by hand."""
     import argparse
@@ -89,8 +99,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     path = os.environ.get('NOTIFY_CENTER_DB', './var/notify-center.sqlite3')
     if not args.worker_models:
-        db = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)
-        db.row_factory = sqlite3.Row
+        db = _open(path)
         try:
             copy = _kept(db)
         finally:

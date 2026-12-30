@@ -63,8 +63,10 @@ Notice Place does not need Agent Herder. When the worker is herder, every `claim
 `heartbeat` body may carry `"bans": <herder's worker-models settings>`: which accounts
 and models each project forbids. Notice Place keeps the whole list as one dated copy
 (`herder_bans_copy`). This is the regular refresh: herder's live list whenever it answers.
-A list that is empty, unreadable in any part or over 128 000 bytes is ignored (never a
-`400`) and the old copy stays: an empty list never reads as "no bans".
+A list that is empty or unreadable in any part is ignored (never a `400`) and the old copy
+stays: an empty list never reads as "no bans". The whole body is limited to 128 000 bytes
+like every call of this API: a `bans` that would make the body larger is left out of the
+call, since a larger body is refused as a whole and its heartbeat does not extend the lease.
 
 - The claim answer's `job.bans` and the heartbeat answer's `bans` are the copy as far
   as the job's project goes: `{known, project, source, fetched_at, fetched, age_seconds,
@@ -79,17 +81,19 @@ A list that is empty, unreadable in any part or over 128 000 bytes is ignored (n
   - `refused`: `account_not_allowed` (a project without the maha account, say),
     `model_not_allowed` or `model_off`; `allowed` names what the project takes instead.
   - `unknown`: nothing certain. No copy at all (`no_copy`), a project the copy does not
-    know (`project_unknown` with `refused_by`, or `account_unknown`), a model not named
-    where the project has `without` rules (`model_unknown`), or a `start` that makes no
+    know (`project_unknown` with `refused_by`), an account the copy cannot name where a
+    rule names accounts (`account_unknown`), a start without a model where it may be a
+    place a rule names or a switched-off one (`model_unknown`), or a `start` that makes no
     sense (`start_invalid`).
 
 On `unknown` the worker starts nothing on a doubtful account and reports `needs_owner`,
 as for any other question to the owner. A `start` never fails the heartbeat: the lease
-goes on as before.
+goes on as before. A call that is refused (wrong `request_key`, unknown job) keeps no copy.
 
-By hand: `python3 -m notification_center.herder_bans_store` prints the dated copy
-(exit 1 when there is none); `--worker-models <file|->` keeps herder's `worker-models.json`
-as the copy. `/health` shows `herder_bans`: `{copy: false}` or `{copy, source, fetched_at,
+By hand: `python3 -m notification_center.herder_bans_store` prints the dated copy;
+`--worker-models <file|->` keeps herder's `worker-models.json` as the copy (exit 1 when
+that file holds no list; the copy is then unchanged). `/health` shows `herder_bans`:
+`{copy: false}` or `{copy, source, fetched_at,
 fetched, age_seconds, projects: {<project>: {without, exceptAccounts, onlyAccounts}}}`;
 it never changes the health status. The copy names accounts and providers, never keys.
 

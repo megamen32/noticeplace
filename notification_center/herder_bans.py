@@ -12,8 +12,9 @@ import re
 import time
 from typing import Any, Mapping
 
-MAX_BYTES = 128_000  # the body limit of the pull API
+MAX_BYTES = 128_000  # the body limit of the pull API; a larger list reaches normalize only by hand
 RULES = ('without', 'onlyAccounts', 'exceptAccounts')
+ACCOUNT_RULES = ('onlyAccounts', 'exceptAccounts')
 _INSTANCE = re.compile(r'[A-Za-z0-9._:-]{1,128}')
 _MODEL = re.compile(r'[A-Za-z0-9._/:-]{1,200}')
 _PROJECT = re.compile(r'[A-Za-z0-9._-]{1,128}')
@@ -76,14 +77,26 @@ def _project(raw: Any) -> dict[str, list[str]]:
     return {key: _names(raw.get(key)) for key in RULES} | {'parts': _names(raw.get('parts'))}
 
 
-def _place(raw: Any) -> dict[str, str] | None:
-    """A named place where a session can start; a mail of members is not one."""
+def _field(raw: Mapping[str, Any], key: str) -> str | None:
+    """A line a place may leave out; one it gives that cannot be read makes the list unreadable."""
+    value = raw.get(key)
+    if value is None:
+        return None
+    found = _line(value)
+    if found is None:
+        raise _Unreadable
+    return found
+
+
+def _place(raw: Any) -> dict[str, Any] | None:
+    """A named place where a session starts: at an instance, or as a member of a mail. Herder keeps one of the two."""
     if not isinstance(raw, Mapping):
         raise _Unreadable
-    instance, model = _line(raw.get('instance')), _line(raw.get('model'))
-    if (raw.get('instance') and instance is None) or (raw.get('model') and model is None):
-        raise _Unreadable
-    return {'instance': instance, **({'model': model} if model else {})} if instance else None
+    instance, model = _field(raw, 'instance'), _field(raw, 'model')
+    if instance:
+        return {'instance': instance, **({'model': model} if model else {})}
+    members = _names(raw.get('members'))
+    return {'members': members} if members else None
 
 
 def _providers(raw: Any) -> list[str]:
@@ -108,7 +121,7 @@ def _view(value: Any) -> dict[str, Any]:
         'projects': _by_name(_pairs(value.get('projects')), _project),
         'places': _by_name(_pairs(value.get('places')), _place),
         'accountPlaces': _by_name(_pairs(value.get('accountPlaces')), lambda places: _names(places) or None),
-        'accounts': _by_name(_pairs(value.get('accounts')), lambda providers: _providers(providers) or None),
+        'accounts': _by_name(_pairs(value.get('accounts')), _providers),  # kept empty: a provider may still name the account
         'accountProviders': _by_name(_pairs(value.get('accountProviders')), _account_providers),
         'off': _names(value.get('off')),
     }
@@ -133,8 +146,13 @@ def begins(whole: str, part: str) -> bool:
     return whole.startswith(part) and (len(whole) == len(part) or whole[len(part)] == '/')
 
 
-def _at(place: Mapping[str, str]) -> str:
+def _at(place: Mapping[str, Any]) -> str:
     return f"{place['instance']}/{place['model']}" if place.get('model') else place['instance']
+
+
+def _there(place: Mapping[str, Any], where: str) -> bool:
+    """Whether a session at `where` is this named place: under its instance, or exactly one member of its mail."""
+    return where in place['members'] if 'members' in place else begins(where, _at(place))
 
 
 def _service(account: str) -> str:
@@ -156,9 +174,9 @@ def account(view: Mapping[str, Any], instance: str, model: str | None) -> str | 
 
 
 def _named(view: Mapping[str, Any], model: str | None) -> str | None:
-    """The account a model id names in its second part (`pool/maha/gpt-6`): herder's pick::named."""
+    """The account a model id names in its second part (`pool/maha/gpt-6`); herder's pick::named."""
     parts = (model or '').split('/', 2)
-    if len(parts) < 2 or parts[1] not in view['accounts']:
+    if len(parts) < 3 or parts[1] not in view['accounts']:
         return None
     if parts[0] in view['accounts'][parts[1]] or parts[0] in view['accountProviders'].get(parts[1], {}).values():
         return parts[1]
@@ -176,7 +194,7 @@ def _permits(rules: Mapping[str, Any], name: str) -> bool:
 def _without(view, rules, place: str) -> str | None:
     """The named place of the session that the project works without."""
     for name in sorted(view['places']):
-        if begins(place, _at(view['places'][name])) and any(part.lower() in name.lower() for part in rules['without']):
+        if _there(view['places'][name], place) and any(part.lower() in name.lower() for part in rules['without']):
             return name
     return None
 
@@ -202,15 +220,23 @@ def owners(view: Mapping[str, Any], project: str) -> list[str]:
     return sorted(topic for topic, rules in view['projects'].items() if topic == project or project in rules['parts'])
 
 
+def _limited(view: Mapping[str, Any], rules: list[Mapping[str, Any]], instance: str) -> list[str]:
+    """The named places this instance serves that the rules work without, or that are switched off."""
+    without = {part.lower() for rule in rules for part in rule['without']}
+    return sorted(name for name, place in view['places'].items()
+                  if 'instance' in place and begins(_at(place), instance)
+                  and (name in view['off'] or any(part in name.lower() for part in without)))
+
+
 def check(copy: Mapping[str, Any] | None, project: str, instance: str, model: str | None) -> dict[str, Any]:
-    """May the direct way start this session? A copy counts as herder counts it; no copy starts nothing."""
+    """May the direct way start this session? A copy counts as herder counts it; what it cannot name starts nothing."""
     place = f'{instance}/{model}' if model else instance
     if not copy or not copy.get('view'):
         return {'verdict': 'unknown', 'account': None, 'allowed': [],
                 'reason': f"no_copy: Notice Place has no copy of herder's bans; ask the owner before a start on {place}"}
     view = copy['view']
     found = account(view, instance, model)
-    off = next((name for name in sorted(view['places']) if name in view['off'] and begins(place, _at(view['places'][name]))), None)
+    off = next((name for name in sorted(view['places']) if name in view['off'] and _there(view['places'][name], place)), None)
     if off:
         return {'verdict': 'refused', 'account': found, 'allowed': [], 'reason': f'model_off: {off} is switched off in herder'}
     known = owners(view, project)
@@ -219,19 +245,23 @@ def check(copy: Mapping[str, Any] | None, project: str, instance: str, model: st
             refused = refusal(view, topic, instance, model)
             if refused:
                 return refused
-        if not model and any(view['projects'][topic]['without'] for topic in known):
-            without = ', '.join(sorted({part for topic in known for part in view['projects'][topic]['without']}))
-            return {'verdict': 'unknown', 'account': found, 'allowed': [],
-                    'reason': f'model_unknown: project {project} works without {without}; name the model'}
-        return {'verdict': 'allowed', 'account': found, 'reason': None, 'allowed': []}
-    # A project the copy does not know: doubtful when any project refuses this session, or the account is unknown.
-    by = sorted(topic for topic in view['projects'] if refusal(view, topic, instance, model))
-    if by:
-        return {'verdict': 'unknown', 'account': found, 'allowed': [], 'refused_by': by,
-                'reason': f"project_unknown: {project} is not in the copy of herder's bans; {refusal(view, by[0], instance, model)['reason']}"}
-    if found is None:
+    else:
+        # A project the copy does not know: doubtful when any project refuses this session.
+        by = sorted(topic for topic in view['projects'] if refusal(view, topic, instance, model))
+        if by:
+            return {'verdict': 'unknown', 'account': found, 'allowed': [], 'refused_by': by,
+                    'reason': f"project_unknown: {project} is not in the copy of herder's bans; {refusal(view, by[0], instance, model)['reason']}"}
+    rules = [view['projects'][topic] for topic in known or sorted(view['projects'])]
+    limited = _limited(view, rules, instance) if not model else []
+    if limited:  # the start may be a place the rules name
+        return {'verdict': 'unknown', 'account': found, 'allowed': [],
+                'reason': f'model_unknown: {instance} without a model may be {", ".join(limited)}; name the model'}
+    if found is None and (not known or any(rule[key] for rule in rules for key in ACCOUNT_RULES)):
+        # The session may run on an account a rule refuses: the copy cannot tell.
         return {'verdict': 'unknown', 'account': None, 'allowed': [], 'refused_by': [],
-                'reason': f"account_unknown: {project} is not in the copy of herder's bans and the copy does not know the account of {place}"}
+                'reason': (f"account_unknown: the copy of herder's bans does not name the account of {place}; ask the owner"
+                           if known else
+                           f"account_unknown: {project} is not in the copy of herder's bans and the copy does not know the account of {place}")}
     return {'verdict': 'allowed', 'account': found, 'reason': None, 'allowed': []}
 
 
