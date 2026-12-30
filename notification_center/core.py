@@ -5796,7 +5796,7 @@ class NotificationCenter:
         """Persist a bounded health update in the existing event and audit tables."""
         return self._record_health_event(incident_id, idempotency_key, event_type, payload, actor, useful=payload.get("useful_progress") if isinstance(payload, Mapping) else None)
 
-    def record_health_plan_selection(self, incident_id: str, plan_id: str, actor: str, idempotency_key: str, *, trusted: bool = False, trusted_source: str | None = None) -> dict[str, Any]:
+    def record_health_plan_selection(self, incident_id: str, plan_id: str, actor: str, idempotency_key: str, *, trusted: bool = False) -> dict[str, Any]:
         """Persist one choice and queue one bounded remediation request."""
         with self._lock:
             safe_plan = self._health_text(plan_id, 64)
@@ -5829,13 +5829,12 @@ class NotificationCenter:
                     )
                     if selection.rowcount != 1:
                         raise ValidationError("health plan selection requires an active incident")
-                    selection_source = trusted_source if trusted_source in {'telegram_button', 'owner_token'} else ('telegram_button' if trusted else None)
                     result = self._record_health_event(
                         incident_id,
                         idempotency_key,
                         HEALTH_UPDATE_EVENT_TYPES["plan_selection"],
                         {"plan_id": safe_plan, "actor": actor,
-                          "trusted_source": selection_source,
+                         "trusted_source": "telegram_button" if trusted else None,
                          "execution": plan_details["execution"]},
                         actor,
                         useful=True,
@@ -5888,9 +5887,9 @@ class NotificationCenter:
             result["remediation_delivery_id"] = remediation_delivery_id
             return result
 
-    def select_health_plan(self, incident_id: str, idempotency_key: str, plan_id: str, actor: str, *, trusted: bool = False, trusted_source: str | None = None) -> dict[str, Any]:
+    def select_health_plan(self, incident_id: str, idempotency_key: str, plan_id: str, actor: str, *, trusted: bool = False) -> dict[str, Any]:
         """Alias for canonical idempotency-key-first callers."""
-        return self.record_health_plan_selection(incident_id, plan_id, actor, idempotency_key, trusted=trusted, trusted_source=trusted_source)
+        return self.record_health_plan_selection(incident_id, plan_id, actor, idempotency_key, trusted=trusted)
 
     def record_health_progress(self, incident_id: str, *args: Any, receipt_token: str | None = None,
                                receipt_version: str = "") -> dict[str, Any]:

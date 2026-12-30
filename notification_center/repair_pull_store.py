@@ -391,7 +391,7 @@ def _validate_off_watch(center, row) -> None:
     selected = center.latest_health_selection(row['incident_id']) or {}
     plan_id = str(selected.get('plan_id') or '')
     expected = str(row['delivery_key'].rsplit(':plan:', 1)[-1])
-    if selected.get('trusted_source') not in {'telegram_button', 'owner_token'}:
+    if selected.get('trusted_source') != 'telegram_button':
         raise rule.Invalid('off_watch requires an owner-selected plan')
     if not plan_id or plan_id != expected:
         raise rule.Invalid('off_watch requires the selected repair plan')

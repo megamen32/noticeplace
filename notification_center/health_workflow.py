@@ -527,10 +527,9 @@ class HealthWorkflow:
             actor=actor,
         )
 
-    def select_plan(self, incident_id: str, idempotency_key: str, plan_id: str, actor: str, *, trusted_source: str | None = None) -> dict[str, Any]:
+    def select_plan(self, incident_id: str, idempotency_key: str, plan_id: str, actor: str) -> dict[str, Any]:
         safe_plan_id = _safe_plan_id(plan_id)
-        return self._center.select_health_plan(incident_id, idempotency_key, safe_plan_id, actor,
-                                              trusted_source=trusted_source)
+        return self._center.select_health_plan(incident_id, idempotency_key, safe_plan_id, actor)
 
     def select_plan_from_callback(self, callback_data: str, actor: str) -> dict[str, Any]:
         if self._codec is None:
