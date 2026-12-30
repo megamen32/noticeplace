@@ -147,6 +147,13 @@ def test_an_answer_is_judged_by_its_content(expected, body, right):
     assert right_answer(expected, body) is right
 
 
+@pytest.mark.parametrize('broken', [b'RIFF', b'RIFF\x04\x00\x00\x00JUNK'])
+def test_a_broken_recording_does_not_stop_the_watch(tmp_path, broken):
+    sound = tmp_path / 'probe.wav'
+    sound.write_bytes(broken)
+    assert probe({'url': 'http://127.0.0.1:9/', 'upload': str(sound), 'answer': {'words': ['a']}}) is False
+
+
 def test_partial_failure_is_seen_only_with_a_longer_memory():
     def misses(last, results):
         history = {}

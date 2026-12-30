@@ -115,7 +115,8 @@ def probe(target):
             return response.status == target.get('status', 200) < 400
         finally:
             conn.close()
-    except (OSError, http.client.HTTPException, ValueError, LookupError, TypeError, AttributeError):
+    except (OSError, http.client.HTTPException, ValueError, LookupError, TypeError, AttributeError,
+            EOFError, wave.Error):
         return False
 
 
