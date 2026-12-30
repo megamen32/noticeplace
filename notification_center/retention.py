@@ -10,7 +10,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import time
 from typing import Any
-from .open_incidents import incident_end, is_one_time_notice
+from .open_incidents import (
+    SOURCE_RETIRED_AFTER, SOURCE_RETIRED_NOTE, incident_end, is_one_time_notice, source_retired,
+)
 from .reconciliation_policy import RECONCILIATION_TTL_SECONDS
 
 DEFAULT_RETENTION_DAYS = 7
@@ -212,16 +214,50 @@ _AGENT_ACTIVE = (
     "AND d.status IN ('queued','claimed','sending','reconciliation_pending') AND d.created_at>?))")
 
 
+def _source_last_activity(connection: Any, project: str, source_id: str,
+                          lifecycle_columns: set[str], has_audit: bool) -> float | None:
+    fields = ["max(COALESCE(i.last_signal_at,i.created_at))"]
+    if 'latest_observed_at' in lifecycle_columns:
+        fields.append("max(l.latest_observed_at)")
+    if 'last_check_at' in lifecycle_columns:
+        fields.append("max(l.last_check_at)")
+    if 'last_check_receipt_json' in lifecycle_columns:
+        fields.append("max(CASE WHEN json_valid(l.last_check_receipt_json) "
+                      "THEN json_extract(l.last_check_receipt_json,'$.result.observed_at') END)")
+    row = connection.execute(
+        "SELECT " + ",".join(fields) + " FROM incident_lifecycle l "
+        "JOIN incidents i ON i.id=l.incident_id WHERE i.project=? AND l.source_id=?",
+        (project, source_id)).fetchone()
+    values = [float(value) for value in row if value is not None]
+    if has_audit:
+        checked = connection.execute(
+            "SELECT max(a.created_at) FROM audit_events a "
+            "JOIN incident_lifecycle l ON l.incident_id=a.incident_id "
+            "JOIN incidents i ON i.id=l.incident_id "
+            "WHERE a.type='health.source_check' AND i.project=? AND l.source_id=?",
+            (project, source_id)).fetchone()[0]
+        if checked is not None:
+            values.append(float(checked))
+    return max(values) if values else None
+
+
 def close_silent_incidents(connection: Any, *, now: float | None = None, batch_size: int = 100) -> int:
     """Close one bounded page of stale incidents without scheduling deliveries."""
     moment = time.time() if now is None else float(now)
     job_floor = moment - RECONCILIATION_TTL_SECONDS
     cursor_row = connection.execute("SELECT value FROM runtime_settings WHERE key='incident_silence_cursor'").fetchone()
     cursor = str(cursor_row[0]) if cursor_row else ''
+    incident_columns = {row[1] for row in connection.execute("PRAGMA table_info(incidents)")}
+    lifecycle_columns = {row[1] for row in connection.execute("PRAGMA table_info(incident_lifecycle)")}
+    source_select = ", l.source_id AS source_id" if 'source_id' in lifecycle_columns else ", NULL AS source_id"
+    lifecycle_join = " LEFT JOIN incident_lifecycle l ON l.incident_id=i.id" if 'source_id' in lifecycle_columns else ""
+    dedup_select = ", i.dedup_key AS dedup_key" if 'dedup_key' in incident_columns else ", NULL AS dedup_key"
     rows = connection.execute(
-        "SELECT i.id,i.kind,i.severity,i.state,i.created_at,i.updated_at,i.last_signal_at,i.project,i.event_type,"
-        f"CASE WHEN {_AGENT_ACTIVE} THEN 1 ELSE 0 END AS agent_running "
-        "FROM incidents i WHERE i.id>? AND i.state IN ('open','acknowledged','snoozed') "
+        "SELECT i.id,i.kind,i.severity,i.state,i.created_at,i.updated_at,i.last_signal_at,i.project,i.event_type"
+        + dedup_select + source_select +
+        f", CASE WHEN {_AGENT_ACTIVE} THEN 1 ELSE 0 END AS agent_running "
+        "FROM incidents i" + lifecycle_join +
+        " WHERE i.id>? AND i.state IN ('open','acknowledged','snoozed') "
         "ORDER BY i.id LIMIT ?", (job_floor, cursor, max(1, min(int(batch_size), 1000)))
     ).fetchall()
     if not rows:
@@ -231,14 +267,13 @@ def close_silent_incidents(connection: Any, *, now: float | None = None, batch_s
         return 0
     ended = []
     tables = {row[0] for row in connection.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('human_requests','question_phone_calls')")}
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        "AND name IN ('human_requests','question_phone_calls','audit_events')")}
     columns = {
         table: {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
         for table in tables
     }
     protected = [
-        "COALESCE(i.event_type, '') = 'health.source_silent'",
-        "EXISTS (SELECT 1 FROM incident_lifecycle l WHERE l.incident_id=i.id)",
         "EXISTS (SELECT 1 FROM deliveries d WHERE d.incident_id=i.id AND d.channel LIKE 'gptadmin.agent:%' "
         "AND d.status IN ('queued','claimed','sending','reconciliation_pending'))",
     ]
@@ -253,23 +288,63 @@ def close_silent_incidents(connection: Any, *, now: float | None = None, batch_s
             protected.append("EXISTS (SELECT 1 FROM question_phone_calls c "
                              "JOIN human_requests h ON h.request_id=c.request_id WHERE h.incident_id=i.id "
                              "AND lower(COALESCE(c.state,'')) NOT IN ('sent','failed','cancelled','resolved'))")
-    protected_sql = ' OR '.join(protected)
+    protected_retire_sql = ' OR '.join(protected)
+    protected_sql = ' OR '.join(protected + [
+        "COALESCE(i.event_type, '') = 'health.source_silent'",
+        "EXISTS (SELECT 1 FROM incident_lifecycle l WHERE l.incident_id=i.id)",
+    ])
+    activity_cache = {}
+    cutoff = moment - SOURCE_RETIRED_AFTER
     for row in rows:
         row = dict(row)
         if is_one_time_notice(row['event_type'], row['severity']):
             row['kind'] = 'notice'
-        if incident_end(row, now=moment) == 'затихло':
-            ended.append(row)
+        source_id = str(row.get('source_id') or '')
+        dedup_key = str(row.get('dedup_key') or '')
+        if not source_id and dedup_key.startswith('source-check-silent:'):
+            source_id = dedup_key.removeprefix('source-check-silent:')
+        retired = False
+        if source_id:
+            cache_key = (str(row['project']), source_id)
+            if cache_key not in activity_cache:
+                activity_cache[cache_key] = _source_last_activity(
+                    connection, cache_key[0], source_id, lifecycle_columns, 'audit_events' in tables)
+            retired = source_retired(activity_cache[cache_key], moment)
+        if retired:
+            if not row['agent_running']:
+                ended.append((row, True, source_id))
+        elif incident_end(row, now=moment) == 'затихло':
+            ended.append((row, False, None))
     closed = 0
+    guard_fields = ["COALESCE(si.last_signal_at,si.created_at)>?"]
+    if 'latest_observed_at' in lifecycle_columns:
+        guard_fields.append("(sl.latest_observed_at IS NOT NULL AND sl.latest_observed_at>?)")
+    if 'last_check_at' in lifecycle_columns:
+        guard_fields.append("(sl.last_check_at IS NOT NULL AND sl.last_check_at>?)")
+    if 'last_check_receipt_json' in lifecycle_columns:
+        guard_fields.append("(CASE WHEN json_valid(sl.last_check_receipt_json) "
+                            "THEN json_extract(sl.last_check_receipt_json,'$.result.observed_at') END)>?")
+    retire_guard = (
+        "EXISTS (SELECT 1 FROM incident_lifecycle sl JOIN incidents si ON si.id=sl.incident_id "
+        "WHERE si.project=? AND sl.source_id=? AND (" + ' OR '.join(guard_fields) + "))")
     with connection:
-        for row in ended:
-            # Repeat the silence conditions here: a signal or an agent job that
-            # arrived after the read keeps the incident open.
-            result = connection.execute(
-                "UPDATE incidents AS i SET state='closed_silent',resolved_at=?,updated_at=? WHERE i.id=? "
-                "AND i.state IN ('open','acknowledged','snoozed') "
-                "AND i.updated_at IS ? AND i.last_signal_at IS ? "
-                f"AND NOT ({protected_sql})",
+        for row, retired, source_id in ended:
+            # Repeat the silence conditions here: a signal, check answer or an
+            # agent job that arrived after the read keeps the incident open.
+            if retired:
+                result = connection.execute(
+                    "UPDATE incidents AS i SET state='closed_silent',resolved_at=?,updated_at=?,operator_note=? "
+                    "WHERE i.id=? AND i.state IN ('open','acknowledged','snoozed') "
+                    "AND i.updated_at IS ? AND i.last_signal_at IS ? "
+                    f"AND NOT ({protected_retire_sql}) AND NOT {retire_guard}",
+                    (moment, moment, SOURCE_RETIRED_NOTE, row['id'], row['updated_at'],
+                     row['last_signal_at'], row['project'], source_id, *([cutoff] * len(guard_fields))))
+            else:
+                result = connection.execute(
+                    "UPDATE incidents AS i SET state='closed_silent',resolved_at=?,updated_at=? WHERE i.id=? "
+                    "AND i.state IN ('open','acknowledged','snoozed') "
+                    "AND i.updated_at IS ? AND i.last_signal_at IS ? "
+                    f"AND NOT ({protected_sql})",
                     (moment, moment, row['id'], row['updated_at'], row['last_signal_at']))
             if result.rowcount == 1:
                 closed += 1

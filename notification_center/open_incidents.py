@@ -9,6 +9,8 @@ from typing import Any, Mapping, Sequence
 DAY = 86400.0
 DEFAULT_INCIDENT_SILENCE = 7 * DAY
 DEFAULT_NOTICE_LIFETIME = DAY
+SOURCE_RETIRED_AFTER = 14 * DAY
+SOURCE_RETIRED_NOTE = "Источник больше не работает, проверить некому"
 SEVERITY_SILENCE_SECONDS = {
     "debug": DAY, "info": DAY, "notice": DAY,
     "important": 3 * DAY, "critical": 14 * DAY, "emergency": 14 * DAY,
@@ -18,6 +20,14 @@ SEVERITY_SILENCE_SECONDS = {
 def incident_silence_seconds(severity: Any) -> float:
     """Return the age after which an unowned incident may close silently."""
     return SEVERITY_SILENCE_SECONDS.get(str(severity or "").lower(), DAY)
+
+
+def source_retired(last_activity: Any, now: float) -> bool:
+    """A source with no event and no check answer for 14 days is gone."""
+    try:
+        return last_activity is not None and float(now) - float(last_activity) >= SOURCE_RETIRED_AFTER
+    except (TypeError, ValueError):
+        return False
 
 
 def incident_end(incident: Mapping[str, Any], *, now: float,

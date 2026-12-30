@@ -335,7 +335,7 @@ def initialize(center):
         for name in ('continuation_json', 'last_check_receipt_json', 'completion_id'):
             if name not in columns:
                 center._connection.execute('ALTER TABLE incident_lifecycle ADD COLUMN ' + name + ' TEXT')
-        for name in ('verification_requested_at', 'verification_deadline'):
+        for name in ('verification_requested_at', 'verification_deadline', 'last_check_at'):
             if name not in columns:
                 center._connection.execute('ALTER TABLE incident_lifecycle ADD COLUMN ' + name + ' REAL')
         # A sustained recovery is counted per episode: the streak of healthy
@@ -904,12 +904,12 @@ def _accept_check(center, token, incident_id, key, body, row, encoded):
     pending = state != 'healthy' or not confirmed
     next_state = RECOVERY_VERIFICATION_STATE if (state == 'healthy' and pending) else state
     center._connection.execute("""UPDATE incident_lifecycle SET verification_state=?,verification_due=?,
-      request_id=?,continuation_json=?,last_check_receipt_json=?,
+      request_id=?,continuation_json=?,last_check_receipt_json=?,last_check_at=?,
       verification_requested_at=?,verification_deadline=? WHERE incident_id=?""",
       (next_state,now+60 if pending else None,
        'check_' + uuid.uuid4().hex if pending else row['request_id'],
        json.dumps(continuation,sort_keys=True) if continuation else None,
-       json.dumps(receipt,sort_keys=True),now if pending else row['verification_requested_at'],
+       json.dumps(receipt,sort_keys=True),now,now if pending else row['verification_requested_at'],
        now+60+VERIFICATION_TTL_SECONDS if pending else row['verification_deadline'],incident_id))
     center._connection.execute('INSERT INTO incident_check_receipts VALUES (?,?,?,?)',(key,row['request_id'],encoded,json.dumps(result,sort_keys=True)))
     if previous_receipt.get('result', {}).get('observed_state') != state:
