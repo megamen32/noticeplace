@@ -114,4 +114,5 @@ It needs no SSO and gives none: a herder session opens in the browser with herde
 
 In a private chat every incident message has the button «Открыть инцидент», and the owner's menu button
 «Уведомления» opens the list. Both are Telegram `web_app` buttons, so the bot needs nothing from BotFather. A group
-gets no such button: Telegram refuses the message with it.
+gets no such button: Telegram refuses the message with it. The message button needs
+`TELEGRAM_CALLBACK_SECRET`; the menu button is set for the owner's chat listed in `UNIVERSAL_INBOX_TELEGRAM_CHAT_IDS`.
