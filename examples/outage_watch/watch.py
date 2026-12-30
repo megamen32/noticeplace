@@ -1,16 +1,19 @@
 """Run with PYTHONPATH=python python3 examples/outage_watch/watch.py config.json [more.json]."""
 import http.client
+import io
 import json
 import math
 import os
+import random
 import ssl
 import sys
 import time
 import uuid
+import wave
 from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from notify_center_client import NotificationCenterClient, NotificationCenterError, SourceVerifier, VerificationPending
 
@@ -47,8 +50,21 @@ def right_answer(expected, body):
     raise ValueError('unknown expectation')
 
 
+def new_recording(sound, silence):
+    """The same words with a little silence behind them: a file seen before is answered from a cache."""
+    if not sound.startswith(b'RIFF'):
+        return sound
+    out = io.BytesIO()
+    with wave.open(io.BytesIO(sound)) as old, wave.open(out, 'wb') as new:
+        new.setparams(old.getparams())
+        new.writeframes(old.readframes(old.getnframes()) + bytes(silence*old.getsampwidth()*old.getnchannels()))
+    return out.getvalue()
+
+
 def question(target):
-    """Content type and body of the real request: JSON, or a file upload with its fields."""
+    """Content type and body of the real request: JSON, a form, or a file upload with its fields."""
+    if 'form' in target:
+        return 'application/x-www-form-urlencoded', urlencode(target['form']).encode()
     if 'upload' not in target:
         return 'application/json', json.dumps(target['ask'], ensure_ascii=False).encode()
     edge = uuid.uuid4().hex
@@ -57,7 +73,7 @@ def question(target):
     head = (f'--{edge}\r\nContent-Disposition: form-data; name="file"; filename="probe.wav"\r\n'
             'Content-Type: audio/wav\r\n\r\n')
     return (f'multipart/form-data; boundary={edge}',
-            (fields+head).encode()+Path(target['upload']).read_bytes()+f'\r\n--{edge}--\r\n'.encode())
+            (fields+head).encode()+new_recording(Path(target['upload']).read_bytes(), random.randrange(1, 24000))+f'\r\n--{edge}--\r\n'.encode())
 
 
 def answers(target):
