@@ -3581,6 +3581,7 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                             raise AuthorizationError("executor credentials cannot schedule legacy remediation for a source-managed incident")
                     key = self.headers.get("Idempotency-Key") or ""
                     actor = str(body.get("actor") or "api")
+                    scope = center._token_scope(token)
                     owner_token = bool(scope.get("owner_token") is True or scope.get("owner_authorized") is True
                                        or scope.get("role") == "owner")
                     if action == "work-finished":
