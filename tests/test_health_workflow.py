@@ -648,7 +648,7 @@ class HealthWorkflowTests(unittest.TestCase):
         edit = next(payload for method, payload in calls if method == "editMessageText")
         self.assertIn("✅ Выбран путь: Проверить", edit["text"])
         buttons = [button for row in json.loads(edit["reply_markup"])["inline_keyboard"] for button in row]
-        self.assertEqual(["Observe", "Repair", "✅ Verify", "Прочитал", "Исправить через ИИ", "Отключить такие уведомления", "⚖ Изменить важность", "Настроить это уведомление"], [button["text"] for button in buttons if "text" in button])
+        self.assertEqual(["Observe", "Repair", "✅ Verify", "Прочитал", "Исправить через ИИ", "Отключить такие уведомления", "⚖ Изменить важность", "Открыть инцидент", "Настроить это уведомление"], [button["text"] for button in buttons if "text" in button])
 
         duplicate = self.center.select_health_plan(self.created["incident_id"], "cb-1", "verify", "telegram:42")
         self.assertTrue(duplicate["idempotent"])

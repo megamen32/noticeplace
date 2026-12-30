@@ -87,6 +87,7 @@ function showList(rows) {
   page.replaceChildren(el('h1', rows.length ? 'Сейчас не работает' : 'Всё работает'));
   if (!rows.length) page.append(el('p', 'Открытых критических инцидентов нет.', 'hint'));
   for (const row of rows) page.append(button(row.title + '\n' + row.state, () => load(row.id), true));
+  page.append(button('Весь журнал и настройки (нужен пароль)', () => outside('https://notify.bezrabotnyi.com/admin/#/incidents'), true));
 }
 
 function showIncident(incident, note) {

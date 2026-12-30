@@ -56,7 +56,7 @@ class AgentHerderChoiceTests(unittest.TestCase):
         # mute, severity and settings controls follow the choice rows.
         self.assertEqual(
             [["Inspect failed unit"], ["Correlate failure timing"], ["Assess recurrence risk"],
-             ["Отключить такие уведомления"], ["⚖ Изменить важность"], ["Настроить это уведомление"]],
+             ["Отключить такие уведомления"], ["⚖ Изменить важность"], ["Открыть инцидент"], ["Настроить это уведомление"]],
             [[button["text"] for button in row] for row in keyboard["inline_keyboard"]],
         )
         callback_data = keyboard["inline_keyboard"][1][0]["callback_data"]
@@ -109,7 +109,7 @@ class AgentHerderChoiceTests(unittest.TestCase):
         marked = [row[0]["text"] for row in keyboard["inline_keyboard"]]
         self.assertTrue(any(t.startswith("✅") and "Correlate failure timing" in t for t in marked), marked)
         # Choice rows keep signed callbacks and the three notification controls.
-        self.assertEqual(6, len(marked))
+        self.assertEqual(7, len(marked))
 
     def test_choice_event_rejects_authority_goal_data(self) -> None:
         with self.assertRaises(ValidationError):

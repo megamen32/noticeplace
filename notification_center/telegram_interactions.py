@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping
 
 from .core import NotificationCenter, ValidationError
 from .health_workflow import TelegramHealthPlanCodec, health_plan_keyboard, plan_from_token
+from . import mini_app
 from .incident_card import controls as incident_controls
 from .selected_card import apply_selected_card, apply_selection_receipt, canonical_choice_ref
 
@@ -295,9 +296,10 @@ def agent_herder_choice_callback(url: str, token: str, request_id: str, choice_i
 
 def telegram_api(token: str, method: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Call one Bot API method without logging request bodies or the token."""
+    from .mini_app import private_only
     request = urllib.request.Request(
         f"https://api.telegram.org/bot{token}/{method}",
-        data=urllib.parse.urlencode(payload).encode(),
+        data=urllib.parse.urlencode(private_only(payload)).encode(),
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=10) as response:
@@ -470,7 +472,7 @@ class TelegramInteractionPoller:
 
     def _register_owner_menu_button(self, chat_id: str) -> None:
         """Configure only the private owner scope admitted by command registration."""
-        desired = {"type": "web_app", "text": "Уведомления", "web_app": {"url": NOTIFICATIONS_URL}}
+        desired = {"type": "web_app", "text": "Уведомления", "web_app": {"url": mini_app.URL}}
         current = self._api("getChatMenuButton", {"chat_id": chat_id})
         if current.get("result") != desired:
             self._api("setChatMenuButton", {

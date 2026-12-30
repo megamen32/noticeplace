@@ -10,8 +10,8 @@ from urllib.parse import urlencode
 import pytest
 
 from notification_center.incident_card import controls
-from notification_center.mini_app import allowed_users, link, signed_user, view
-from notification_center.telegram_interactions import TelegramActionCodec
+from notification_center.mini_app import allowed_users, link, private_only, signed_user, view
+from notification_center.telegram_interactions import TelegramActionCodec, telegram_api
 from test_repair_pull_http import SESSION, api, diagnosed, incident  # noqa: F401  (fixture)
 
 TOKEN, OWNER = '42:bot-token', 777
@@ -44,15 +44,30 @@ def test_groups_are_not_users():
     assert allowed_users({'TELEGRAM_CHAT_ID': '-100123'}) == set()
 
 
-def test_a_message_links_to_its_incident_once_the_bot_has_the_page(monkeypatch):
-    env = {'NOTIFY_MINI_APP_LINK': 'https://t.me/SomeBot?startapp='}
-    assert link(INC, env) == 'https://t.me/SomeBot?startapp=' + INC
-    assert link('other', env) == link(INC, {}) == ''
+def test_a_message_opens_its_incident_inside_telegram():
+    assert link(INC) == 'https://notify.bezrabotnyi.com/mini/?id=' + INC
+    assert link('other') == ''
     row = {'id': INC, 'state': 'resolved', 'severity': 'critical'}
-    urls = lambda: [b.get('url') for line in controls(TelegramActionCodec('s' * 16), row) for b in line]
-    assert 'https://t.me/SomeBot?startapp=' + INC not in urls()
-    monkeypatch.setenv('NOTIFY_MINI_APP_LINK', env['NOTIFY_MINI_APP_LINK'])
-    assert urls()[0] == 'https://t.me/SomeBot?startapp=' + INC
+    buttons = [b for line in controls(TelegramActionCodec('s' * 16), row) for b in line]
+    assert {'text': 'Открыть инцидент', 'web_app': {'url': link(INC)}} in buttons
+
+
+def test_a_group_gets_no_mini_app_button_which_telegram_would_refuse(monkeypatch):
+    keyboard = {'inline_keyboard': [[{'text': 'a', 'web_app': {'url': 'https://x'}}], [{'text': 'b', 'url': 'https://y'}]]}
+    fields = {'chat_id': '-100123', 'reply_markup': json.dumps(keyboard)}
+    assert json.loads(private_only(fields)['reply_markup']) == {'inline_keyboard': [[{'text': 'b', 'url': 'https://y'}]]}
+    assert private_only({**fields, 'chat_id': '777'}) == {**fields, 'chat_id': '777'}
+    assert private_only({'chat_id': '-1', 'text': 't'}) == {'chat_id': '-1', 'text': 't'}
+    sent = []
+
+    class Reply:
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def read(self): return b'{"ok": true}'
+
+    monkeypatch.setattr(urllib.request, 'urlopen', lambda request, timeout: sent.append(request.data) or Reply())
+    telegram_api('1:t', 'sendMessage', fields)
+    assert b'web_app' not in sent[0] and b'https%3A%2F%2Fy' in sent[0]
 
 
 @pytest.mark.parametrize('state, chosen, asks, shown', [
