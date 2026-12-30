@@ -160,7 +160,8 @@ def prompt(job_kind: str, facts: Mapping[str, Any], *, plan: Mapping[str, Any] |
         evidence = '; '.join(str(e) for e in (continuation or {}).get('evidence_refs', []))
         return (head + f"\nYour previous repair finished, but the source check still fails: {evidence or 'unknown'}. "
                 "Continue in the same session and fix the cause." + tail)
-    return (head + "\nInvestigate the cause. Report options the owner can choose between; if you fixed it "
-            "safely already, report done." + tail)
+    return (head + "\nInvestigate the cause and repair it. Never ask the owner about a step that can be undone: do it "
+            "and report done. Report options only for deletion, spending, a key change, a message to people, "
+            "stopping a shared service or ending the monitoring." + tail)
 
 DID_NOT_FINISH = 'Ремонт не завершился: исполнитель перестал отвечать. Повторный запуск не выполнялся.'
