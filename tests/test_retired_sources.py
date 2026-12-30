@@ -1,7 +1,7 @@
 from unittest.mock import patch
 
 from notification_center.core import NotificationCenter
-from notification_center.incident_lifecycle import maintain_silent_sources
+from notification_center.source_silence import maintain_silent_sources
 from notification_center.open_incidents import source_retired
 from notification_center.retention import close_silent_incidents
 
@@ -120,3 +120,26 @@ def test_open_repair_and_call_keep_retired_source_alarm_open(tmp_path):
                     "VALUES ('q','a','queued',?,?)", (BASE, BASE))
         assert close_silent_incidents(center._connection, now=BASE + 15 * DAY) == 0
         assert center.get_incident(incident)['state'] == 'open'
+
+
+def test_unfinished_incident_call_keeps_retired_source_alarm_open(tmp_path):
+    center = make_center(tmp_path)
+    with patch('notification_center.core.time.time', return_value=BASE):
+        incident = center.create_event('source', 'event:1', health_event())['incident_id']
+    with center._connection:
+        center._schedule_delivery(incident, 'matrix.call', 'room', BASE)
+        center._connection.execute("UPDATE deliveries SET status='reconciliation_pending' WHERE channel='matrix.call'")
+    assert close_silent_incidents(center._connection, now=BASE + 15 * DAY) == 0
+    assert center.get_incident(incident)['state'] == 'open'
+
+
+def test_unreadable_measurement_time_does_not_stop_maintenance(tmp_path):
+    center = make_center(tmp_path)
+    with patch('notification_center.core.time.time', return_value=BASE):
+        incident = center.create_event('source', 'event:1', health_event())['incident_id']
+    life = center.get_incident(incident)['lifecycle']
+    with patch('notification_center.core.time.time', return_value=BASE + 100):
+        center.record_source_check('source', incident, 'answer:1', dict(
+            request_id=life['request_id'], generation=life['generation'],
+            observed_state='unknown', observed_at='garbage'))
+    assert close_silent_incidents(center._connection, now=BASE + 15 * DAY) == 1

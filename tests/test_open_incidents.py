@@ -1,4 +1,14 @@
-import sqlite3
+def _real_store(tmp_path, rows):
+    """The real schema: a hand-made copy of it hid a missing column once."""
+    from notification_center.core import NotificationCenter
+    center = NotificationCenter(tmp_path / 'db', {'p': dict(project='demo', max_severity='emergency')},
+                                default_quiet_hours=[])
+    with center._connection:
+        center._connection.executemany(
+            "INSERT INTO incidents(id,project,recipient,kind,severity,title,body,dedup_key,state,occurrences,"
+            "created_at,updated_at,event_type) VALUES (?,'demo','me','incident',?,'t','',?,'open',1,1,1,?)",
+            ((name, severity, name, event_type) for name, severity, event_type in rows))
+    return center
 
 
 def test_owner_week_projects_whole_week_aggregates():
@@ -21,7 +31,7 @@ from notification_center.open_incidents import incident_end, project_open_incide
 from notification_center.retention import close_silent_incidents
 
 
-def test_silence_closes_old_incident_but_never_emergency_or_running_agent():
+def test_silence_closes_old_incident_but_never_a_running_agent():
     old = {"state": "open", "severity": "critical", "updated_at": 10, "kind": "incident"}
     assert incident_end(old, now=10 + 14 * 86400) == "затихло"
     assert incident_end({**old, "severity": "emergency"}, now=10 + 14 * 86400) == "затихло"
@@ -49,40 +59,19 @@ def test_dashboard_groups_similar_open_incidents_without_losing_timeline():
     assert view["folded_count"] == 1
 
 
-def test_closure_is_bounded_and_does_not_touch_delivery_rows():
-    db = sqlite3.connect(":memory:")
-    db.row_factory = sqlite3.Row
-    db.executescript("""
-      CREATE TABLE incidents(id TEXT,kind TEXT,severity TEXT,state TEXT,created_at REAL,updated_at REAL,project TEXT,resolved_at REAL,event_type TEXT,last_signal_at REAL);
-      CREATE TABLE incident_lifecycle(incident_id TEXT,attempt_state TEXT,session_id TEXT);
-      CREATE TABLE runtime_settings(key TEXT PRIMARY KEY,value TEXT,updated_at REAL);
-      CREATE TABLE deliveries(id TEXT,incident_id TEXT,channel TEXT,status TEXT,created_at REAL,updated_at REAL,last_error TEXT);
-      INSERT INTO deliveries(id) VALUES ('preserve-me');
-    """)
-    db.executemany("INSERT INTO incidents VALUES (?,?,?,?,?,?,?,NULL,NULL,NULL)",
-                   ((str(i), "incident", "emergency" if i < 10 else "critical", "open", 1, 1, "demo")
-                    for i in range(30000)))
-    db.execute("INSERT INTO incident_lifecycle VALUES ('10','running','session-10')")
-    assert close_silent_incidents(db, now=1 + 15 * 86400, batch_size=100) <= 100
-    assert db.execute("SELECT count(*) FROM incidents WHERE state='closed_silent'").fetchone()[0] == 99
-    assert db.execute("SELECT count(*) FROM deliveries").fetchone()[0] == 1
-    for _ in range(299):
+def test_closure_is_bounded_and_does_not_touch_delivery_rows(tmp_path):
+    center = _real_store(tmp_path, ((f'{i:05d}', 'emergency' if i < 10 else 'critical', None) for i in range(3000)))
+    db = center._connection
+    with db:
+        db.execute("INSERT INTO incident_lifecycle(incident_id,generation,source_principal,metadata_json,group_key,"
+                   "source_id,attempt_state,session_id) VALUES ('00010',1,'p','{}','g','','running','session-10')")
+        db.execute("INSERT INTO deliveries(id,incident_id,channel,status,delivery_key,due_at,attempt,created_at,updated_at) "
+                   "VALUES ('d','00011','telegram.message','sent','d',1,1,1,1)")
+    assert close_silent_incidents(db, now=1 + 15 * 86400, batch_size=100) == 99
+    for _ in range(29):
         close_silent_incidents(db, now=1 + 15 * 86400, batch_size=100)
-    assert db.execute("SELECT count(*) FROM incidents WHERE state='open'").fetchone()[0] == 1
-
-
-def test_one_time_notice_matches_whole_name_parts_and_never_critical():
-    from notification_center.open_incidents import is_one_time_notice
-    assert is_one_time_notice('user.ban', 'notice')
-    assert is_one_time_notice('daily-report', 'important')
-    assert is_one_time_notice('chat:message', 'info')
-    assert is_one_time_notice('Weekly_Notice', 'notice')
-    assert not is_one_time_notice('urban.traffic', 'notice')
-    assert not is_one_time_notice('message_delivery_failed', 'important')
-    assert not is_one_time_notice('reporting_lag', 'notice')
-    assert not is_one_time_notice('user.ban', 'critical')
-    assert not is_one_time_notice('daily-report', 'emergency')
-    assert not is_one_time_notice('', 'notice')
+    assert [r[0] for r in db.execute("SELECT id FROM incidents WHERE state='open'")] == ['00010']
+    assert db.execute("SELECT status FROM deliveries").fetchone()[0] == 'sent'
 
 
 def test_old_critical_moves_to_folded_part_as_long_quiet():
@@ -133,17 +122,8 @@ def test_dashboard_folds_long_quiet_critical_with_plain_note():
     assert 'Диск полон' in folded and 'давно не повторялось' in folded
 
 
-def test_critical_one_time_name_uses_critical_age_not_notice_age():
-    db = sqlite3.connect(":memory:")
-    db.row_factory = sqlite3.Row
-    db.executescript("""
-      CREATE TABLE incidents(id TEXT,kind TEXT,severity TEXT,state TEXT,created_at REAL,updated_at REAL,project TEXT,resolved_at REAL,event_type TEXT,last_signal_at REAL);
-      CREATE TABLE incident_lifecycle(incident_id TEXT,attempt_state TEXT,session_id TEXT);
-      CREATE TABLE runtime_settings(key TEXT PRIMARY KEY,value TEXT,updated_at REAL);
-      CREATE TABLE deliveries(id TEXT,incident_id TEXT,channel TEXT,status TEXT,created_at REAL,updated_at REAL,last_error TEXT);
-      INSERT INTO incidents VALUES ('c','incident','critical','open',1,1,'demo',NULL,'user.ban',NULL);
-      INSERT INTO incidents VALUES ('u','incident','notice','open',1,1,'demo',NULL,'urban.traffic',NULL);
-      INSERT INTO incidents VALUES ('n','incident','notice','open',1,1,'demo',NULL,'user.ban',NULL);
-    """)
+def test_age_limit_follows_severity_whatever_the_event_is_called(tmp_path):
+    db = _real_store(tmp_path, [('c', 'critical', 'user.ban'), ('u', 'notice', 'urban.traffic'),
+                                ('n', 'notice', 'user.ban')])._connection
     assert close_silent_incidents(db, now=1 + 2 * 86400) == 2
     assert [r[0] for r in db.execute("SELECT id FROM incidents WHERE state='closed_silent' ORDER BY id")] == ['n', 'u']
