@@ -104,3 +104,14 @@ it never imports the center, uses its SQLite database, or posts to
 `/v1/events`.
 
 Deployment examples and the watchdog gate are in [`deploy/`](../deploy/).
+
+## The incident page inside Telegram (mini app)
+
+`/mini/` shows one incident with its state, its steps, the question of the repair agent and its options, or the list
+of open critical incidents. `POST /mini/api` answers only a request signed by Telegram for this bot (`tgWebAppData`,
+checked with `TELEGRAM_BOT_TOKEN`, at most 24 hours old) and only a user of `TELEGRAM_CALLBACK_ALLOWED_USER_IDS`.
+It needs no SSO and gives none: a herder session opens in the browser with herder's own sign-in.
+
+Messages carry the button «Открыть инцидент» once the bot has a main mini app (BotFather, address
+`https://notify.bezrabotnyi.com/mini/`) and `NOTIFY_MINI_APP_LINK=https://t.me/<bot>?startapp=` is set. Without the
+setting nothing changes; removing it is the way back.

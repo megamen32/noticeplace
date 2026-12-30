@@ -21,7 +21,7 @@ COPY notification_center/__init__.py notification_center/admin.py notification_c
      notification_center/incident_card.py notification_center/incident_classifier.py notification_center/incident_lifecycle.py notification_center/source_silence.py \
      notification_center/call_outcomes.py notification_center/fenced_call_client.py notification_center/open_incidents.py \
      notification_center/progress_receipts.py notification_center/reconciliation_policy.py notification_center/repair_loop.py \
-     notification_center/incident_model_policy.py notification_center/off_watch.py notification_center/incident_story.py notification_center/repair_batch.py notification_center/repair_pull.py notification_center/repair_pull_http.py notification_center/repair_pull_store.py notification_center/incident_session_policy.py \
+     notification_center/incident_model_policy.py notification_center/off_watch.py notification_center/incident_story.py notification_center/mini_app.py notification_center/repair_batch.py notification_center/repair_pull.py notification_center/repair_pull_http.py notification_center/repair_pull_store.py notification_center/incident_session_policy.py \
      notification_center/incident_skills.py notification_center/instructions.py notification_center/landing.py \
      notification_center/maintenance_clock.py notification_center/maintenance_expiry.py notification_center/mesh_core.py notification_center/phone_line.py \
      notification_center/mesh_store.py notification_center/notification_mute_policy.py notification_center/operator_consumer_policy.py \
@@ -30,10 +30,11 @@ COPY notification_center/__init__.py notification_center/admin.py notification_c
      notification_center/source_gate.py notification_center/startup_watermark.py notification_center/task_decision_service.py notification_center/task_decision_view.py \
      notification_center/task_decisions.py notification_center/telegram_cleanup.py notification_center/telegram_format.py \
      notification_center/telegram_interactions.py notification_center/voice_recipient.py notification_center/watchdog.py ./notification_center/
+COPY notification_center/mini/index.html ./notification_center/mini/
 COPY mcp/__init__.py mcp/ask_human_mcp.py mcp/notify_mcp.py ./mcp/
 COPY deploy/container/Dockerfile deploy/container/README.md deploy/container/compose.yaml deploy/container/healthcheck.py ./deploy/container/
 RUN tar --sort=name --mtime=@0 --owner=0 --group=0 -czf source.tar.gz \
-    VERSION LICENSE server/COPYING.API bin/noticeplace-api notification_center/*.py mcp/*.py deploy/container/* \
+    VERSION LICENSE server/COPYING.API bin/noticeplace-api notification_center/*.py notification_center/mini/* mcp/*.py deploy/container/* \
     && cp deploy/container/healthcheck.py healthcheck.py
 RUN test -n "$SOURCE_REVISION" && printf '%s\n' "$SOURCE_REVISION" > /app/.source-revision
 USER 65532:65532

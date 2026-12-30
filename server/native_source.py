@@ -15,11 +15,12 @@ herder_human_completion historical_discard history_compaction http_api human_req
 human_request_progress incident_call_chain call_outcomes incident_card incident_story incident_classifier incident_lifecycle source_silence repair_loop
 off_watch repair_batch repair_pull repair_pull_http repair_pull_store
 incident_model_policy incident_session_policy incident_skills open_incidents instructions
-landing maintenance_clock maintenance_expiry mesh_core mesh_store notification_mute_policy phone_line reconciliation_policy
+landing mini_app maintenance_clock maintenance_expiry mesh_core mesh_store notification_mute_policy phone_line reconciliation_policy
 operator_consumer_policy operator_instructions prelaunch_receipt progress_receipts question_phone retention runtime_lease
 selected_card source_context source_gate startup_watermark task_decision_service task_decision_view task_decisions
 telegram_cleanup telegram_format telegram_interactions voice_recipient watchdog web_push push_console'''.split()
 INPUTS = (
+    'notification_center/mini/index.html',
     *(f'notification_center/push/{name}' for name in ('index.html', 'sw.js', 'manifest.webmanifest', '192.png', '512.png')),
     'VERSION', 'LICENSE', 'server/COPYING.API', 'server/native_source.py',
     'bin/noticeplace-runtime', 'deploy/container/Dockerfile.runtime', 'deploy/container/requirements-web-push.txt',

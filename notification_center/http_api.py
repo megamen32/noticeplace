@@ -3108,6 +3108,17 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
             if self.path.startswith('/v1/push/'):
                 return self._push()
             parsed_path = urllib.parse.urlparse(self.path)
+            if parsed_path.path == '/mini/':
+                from . import mini_app
+                page = mini_app.PAGE.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                for name, value in (('Content-Type', 'text/html; charset=utf-8'), ('Content-Length', str(len(page))),
+                                    ('Cache-Control', 'no-cache'), ('Content-Security-Policy', mini_app.CSP),
+                                    ('X-Content-Type-Options', 'nosniff')):
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(page)
+                return
             if (passive or observer) and self.path not in {'/health', '/v1/instructions', '/source.tar.gz'}:
                 self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {'error': 'passive_not_authoritative'})
                 return
@@ -3322,6 +3333,11 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                 self._reply(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
             try:
+                if self.path == '/mini/api':
+                    from . import mini_app
+                    status, said = mini_app.answer(center, self.headers.get('Authorization', ''), _json_body(self))
+                    self._reply(HTTPStatus(status), said)
+                    return
                 if self.path == "/mcp":
                     token = _bearer(self)
                     if not secrets.compare_digest(token, configured_mcp_token):
