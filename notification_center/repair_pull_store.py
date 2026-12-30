@@ -14,6 +14,8 @@ import secrets
 import time
 from typing import Any, Mapping
 
+from . import herder_bans as bans_rule
+from . import herder_bans_store as bans
 from . import repair_batch as batch
 from . import repair_pull as rule
 from .incident_story import clip
@@ -32,6 +34,7 @@ _SCHEMA = (
         worker TEXT NOT NULL, request_key TEXT NOT NULL, delivery_id TEXT NOT NULL,
         created_at REAL NOT NULL, PRIMARY KEY (worker, request_key))''',
     batch.SCHEMA,
+    bans.SCHEMA,
 )
 
 
@@ -132,12 +135,14 @@ def _job(center, row, lease) -> dict[str, Any]:
         job['also'] = [{k: f[k] for k in ('id', 'title', 'severity', 'source_id', 'host_id') if k in f} for f in others]
     job['prompt'] = (rule.prompt(job_kind, facts, plan=plan, diagnosis=diagnosis, continuation=continuation)
                      + batch.brief(others))
+    job['bans'] = bans.brief(db, row['project'])  # the dated copy as far as this project goes
     return job
 
 
 def claim(center, worker: Mapping[str, Any], body: Mapping[str, Any], now: float | None = None) -> dict[str, Any] | None:
     key, seconds = rule.request_key(body), rule.lease_seconds(body)
     now = time.time() if now is None else now
+    bans.keep(center, body, worker['worker'], now)  # herder's live list, when the call carries one
     expire_leases(center, now)
     from .repair_loop import claim_allowed
     db = center._connection
@@ -240,6 +245,7 @@ def heartbeat(center, worker, job_id: str, body: Mapping[str, Any], now: float |
     key, seconds = rule.request_key(body), rule.lease_seconds(body)
     link = rule.session(body.get('session'))
     now = time.time() if now is None else now
+    bans.keep(center, body, worker['worker'], now)  # herder's live list, when the call carries one
     db = center._connection
     with center._lock, db:
         row, lease = _held(center, worker, job_id, key)
@@ -253,9 +259,14 @@ def heartbeat(center, worker, job_id: str, body: Mapping[str, Any], now: float |
             AND type='telegram_reply_recorded' AND created_at>=? ORDER BY created_at DESC, rowid DESC LIMIT 20''',
             (row['incident_id'], row['claimed_at'] or 0)).fetchall()
         lease_until = _lease(db, job_id)['lease_until']
-    return {'job_id': job_id, 'lease_until': lease_until,
-            'operator_replies': [{'text': json.loads(r['payload_json']).get('text', ''), 'at': r['created_at']}
-                                 for r in reversed(replies)]}
+        copy = bans.current(db)
+    answer = {'job_id': job_id, 'lease_until': lease_until,
+              'operator_replies': [{'text': json.loads(r['payload_json']).get('text', ''), 'at': r['created_at']}
+                                   for r in reversed(replies)],
+              'bans': bans_rule.brief(copy, row['project'], now)}
+    if 'start' in body:  # the direct way asks before every start
+        answer['start'] = bans_rule.ask(copy, body.get('start'), row['project'])
+    return answer
 
 
 def _link_session(center, row, link: Mapping[str, str]) -> None:

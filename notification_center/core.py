@@ -7339,13 +7339,16 @@ class NotificationCenter:
         counts = {}
         storage_probe = "unavailable"
         from .call_outcomes import call_health
+        from .herder_bans_store import health as herder_bans_health
         voice = {'calls': {}, 'calls_ok': False}
+        herder_bans = None
         acquired = self._lock.acquire(timeout=0.25)
         try:
             if acquired:
                 self._verify_health_sqlite_identity()
                 counts = self._service_delivery_counts(self._connection)
                 voice = call_health(self._connection)
+                herder_bans = herder_bans_health(self._connection)
                 self._verify_health_sqlite_identity()
                 if self._store_transport is not None:
                     active_store = _store_observation(True, None)
@@ -7370,6 +7373,7 @@ class NotificationCenter:
         return {
             'schema': 'notify.health.v1', 'service': 'notification-center',
             **voice, 'phone_line': phone_line_health(self),
+            'herder_bans': herder_bans,
             'status': 'ok' if service_ready and not attention else 'degraded',
             'service_ready': service_ready, 'storage_ready': storage_ready,
             'dispatcher_ready': dispatcher_ready,
