@@ -520,8 +520,7 @@ class ReadyBindingTests(unittest.TestCase):
                          'the historical incident card must never be recreated')
         self.assertTrue(all(str(body['message_id'])=='42' for method,body in self.telegram if method=='editMessageText'))
         labels=[b['text'] for row in json.loads(self.telegram[-1][1]['reply_markup'])['inline_keyboard'] for b in row]
-        self.assertIn('Отключить такие уведомления',labels)
-        self.assertIn('✅ Починить',labels);self.assertIn('Наблюдать',labels)
+        self.assertEqual(['✅ ИИ запущен','Настроить это уведомление'],labels)  # nothing is left to choose
         self.assertIn('✅ Ответ: О сайте',self.telegram[-1][1]['text'])
         self.assertIn('Мониторинг подтвердил восстановление. Инцидент закрыт; действий от вас не требуется.',self.telegram[-1][1]['text'])
 
@@ -627,7 +626,7 @@ class ReadyBindingTests(unittest.TestCase):
         self.assertEqual('editMessageText',method);self.assertEqual('42',body['message_id'])
         self.assertIn('Проверка важного сервиса',body['text']);self.assertIn('Мониторинг подтвердил восстановление. Инцидент закрыт; действий от вас не требуется.',body['text'])
         labels=[b['text'] for row in json.loads(body['reply_markup'])['inline_keyboard'] for b in row]
-        self.assertIn('✅ Подробно',labels);self.assertIn('Неважно',labels);self.assertIn('Отключить такие уведомления',labels)
+        self.assertEqual(['Настроить это уведомление'],labels);self.assertIn('✅ Ответ: Подробно',body['text'])
         self.assertNotIn('Принял, запускаю',body['text']);self.assertNotIn('Глубокий разбор идёт',body['text'])
 
     def _herder_create(self, request_id: str, message: str, choices: list[dict] | None = None) -> dict:

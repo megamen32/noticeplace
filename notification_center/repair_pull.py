@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping
 
+from .incident_story import clip
+
 DIAGNOSIS = 'gptadmin.agent:health-diagnosis'
 REMEDIATION = 'gptadmin.agent:health-remediation'
 CHANNELS = (DIAGNOSIS, REMEDIATION)
@@ -29,7 +31,7 @@ class Invalid(ValueError):
 
 def _text(value: Any, limit: int) -> str:
     text = ' '.join(str(value or '').split())
-    return text[:limit]
+    return clip(text, limit)
 
 
 def request_key(body: Mapping[str, Any]) -> str:
@@ -64,7 +66,7 @@ def report(body: Mapping[str, Any]) -> dict[str, Any]:
     outcome = body.get('outcome')
     if outcome not in OUTCOMES:
         raise Invalid('outcome must be done, not_done, needs_owner or off_watch')
-    summary = _text(body.get('summary'), 500)
+    summary = _text(body.get('summary'), 900)
     if not summary:
         raise Invalid('summary is required')
     raw = body.get('options') or []
@@ -158,7 +160,8 @@ def prompt(job_kind: str, facts: Mapping[str, Any], *, plan: Mapping[str, Any] |
         evidence = '; '.join(str(e) for e in (continuation or {}).get('evidence_refs', []))
         return (head + f"\nYour previous repair finished, but the source check still fails: {evidence or 'unknown'}. "
                 "Continue in the same session and fix the cause." + tail)
-    return (head + "\nInvestigate the cause. Report options the owner can choose between; if you fixed it "
-            "safely already, report done." + tail)
+    return (head + "\nInvestigate the cause and repair it. Never ask the owner about a step that can be undone: do it "
+            "and report done. Report options only for deletion, spending, a key change, a message to people, "
+            "stopping a shared service or ending the monitoring." + tail)
 
 DID_NOT_FINISH = 'Ремонт не завершился: исполнитель перестал отвечать. Повторный запуск не выполнялся.'

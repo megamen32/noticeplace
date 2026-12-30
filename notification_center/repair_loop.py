@@ -105,7 +105,7 @@ def ask(center, job_id, incident, summary, options):
     from .health_workflow import sanitize_bounded_text
     center._schedule_delivery(incident, 'telegram.main', 'repair.question:' + job_id, time.time(),
                               {'owner_question': True, 'health_outcome': {
-                                  'status': 'plans_ready', 'reason': 'Нужен ваш выбор. ' + summary,
+                                  'status': 'plans_ready', 'reason': summary,
                                   'options': [sanitize_bounded_text(o, 180) for o in options][:4]}})
 
 

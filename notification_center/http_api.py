@@ -615,7 +615,7 @@ class TelegramSender:
         if isinstance(message.get('chat'), dict) and str(message['chat'].get('id')) != str(destination['chat_id']):
             raise RuntimeError('Telegram returned a different chat identity')
         receipt: dict[str, Any] = {
-            "card_projection": projection,
+            "card_projection": None if (payload.get('target') or {}).get('owner_question') else projection,
             "message_id": message_id,
             "chat_id": str(message.get("chat", {}).get("id") or destination["chat_id"]) if isinstance(message.get("chat"), dict) else destination["chat_id"],
         }
@@ -1535,7 +1535,7 @@ class DeliveryWorker:
                     from .incident_card import render, projection_key
                     owner = self._center.get_incident(self._center.telegram_card_owner(str(payload['incident']['id']))) or {}
                     text, keyboard = render(payload, getattr(self._telegram, '_action_codec', None))
-                    card = None if delivery['delivery_key'].endswith(':calls-missed') else (payload.get('target') or {}).get('incident_card')
+                    card = None if delivery['delivery_key'].endswith(':calls-missed') or (payload.get('target') or {}).get('owner_question') else (payload.get('target') or {}).get('incident_card')
                     from .telegram_cleanup import should_delete
                     if card and not should_delete(self._center, payload) and not payload.get('health_plans') and owner.get('telegram_card_projection') == projection_key(text, keyboard):
                         self._center.complete_delivery(delivery['id'], 'sent', claimed_at=delivery.get('claimed_at'), attempt=delivery.get('attempt'),
@@ -3108,6 +3108,17 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
             if self.path.startswith('/v1/push/'):
                 return self._push()
             parsed_path = urllib.parse.urlparse(self.path)
+            if parsed_path.path == '/mini/':
+                from . import mini_app
+                page = mini_app.PAGE.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                for name, value in (('Content-Type', 'text/html; charset=utf-8'), ('Content-Length', str(len(page))),
+                                    ('Cache-Control', 'no-cache'), ('Content-Security-Policy', mini_app.CSP),
+                                    ('X-Content-Type-Options', 'nosniff')):
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(page)
+                return
             if (passive or observer) and self.path not in {'/health', '/v1/instructions', '/source.tar.gz'}:
                 self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {'error': 'passive_not_authoritative'})
                 return
@@ -3322,6 +3333,11 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
                 self._reply(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
             try:
+                if self.path == '/mini/api':
+                    from . import mini_app
+                    status, said = mini_app.answer(center, self.headers.get('Authorization', ''), _json_body(self))
+                    self._reply(HTTPStatus(status), said)
+                    return
                 if self.path == "/mcp":
                     token = _bearer(self)
                     if not secrets.compare_digest(token, configured_mcp_token):

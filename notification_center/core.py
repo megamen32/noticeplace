@@ -3767,7 +3767,7 @@ class NotificationCenter:
             db_now = float(self._connection.execute("SELECT strftime('%s','now')").fetchone()[0])
             stale_before = db_now - self._stale_alarm_seconds()
             rows = self._connection.execute(
-                "SELECT d.*, i.consumer_id FROM deliveries d JOIN incidents i ON i.id = d.incident_id WHERE i.state != 'discarded' AND ((d.status = 'queued' AND d.due_at <= ?) OR (d.status = 'claimed' AND d.claimed_at <= ?)) AND (i.state IN (?, ?) OR (d.channel LIKE 'gptadmin.agent:%' AND i.state='acknowledged') OR " + _SESSION_NOTICE_SQL + ") AND (i.snoozed_until IS NULL OR i.snoozed_until <= ?) AND " + channel_filters[channel_group] + " AND (? IS NULL OR d.id=?) AND (d.channel LIKE 'gptadmin.agent:%' OR NOT EXISTS (SELECT 1 FROM notification_mutes m WHERE m.project = i.project AND m.recipient = i.recipient AND m.unmuted_at IS NULL AND (m.match_mode = 'prefix' AND (substr(COALESCE(i.collapse_key,i.dedup_key),1,length(m.dedup_key)) = m.dedup_key OR substr(i.dedup_key,1,length(m.dedup_key)) = m.dedup_key) OR m.match_mode != 'prefix' AND m.dedup_key IN (i.dedup_key,COALESCE(i.collapse_key,i.dedup_key))))) ORDER BY CASE WHEN json_extract(d.target_json,'$.health_outcome.status') IN ('recovered','resolved','phase_changed') THEN -2 WHEN i.severity='emergency' OR d.channel LIKE '%.call' THEN -1 WHEN d.channel IN ('telegram.main', 'telegram.message', 'telegram.edit') OR d.channel LIKE 'telegram.consumer:%' OR d.channel LIKE '%.message' THEN 0 WHEN d.channel LIKE 'gptadmin.agent:%' THEN 1 ELSE 2 END, d.due_at LIMIT ?",
+                "SELECT d.*, i.consumer_id FROM deliveries d JOIN incidents i ON i.id = d.incident_id WHERE i.state != 'discarded' AND ((d.status = 'queued' AND d.due_at <= ?) OR (d.status = 'claimed' AND d.claimed_at <= ?)) AND (i.state IN (?, ?) OR (d.channel LIKE 'gptadmin.agent:%' AND i.state='acknowledged') OR " + _SESSION_NOTICE_SQL + ") AND (i.snoozed_until IS NULL OR i.snoozed_until <= ?) AND " + channel_filters[channel_group] + " AND (? IS NULL OR d.id=?) AND (d.channel LIKE 'gptadmin.agent:%' OR json_extract(d.target_json,'$.repair_question_clear') IS 1 OR NOT EXISTS (SELECT 1 FROM notification_mutes m WHERE m.project = i.project AND m.recipient = i.recipient AND m.unmuted_at IS NULL AND (m.match_mode = 'prefix' AND (substr(COALESCE(i.collapse_key,i.dedup_key),1,length(m.dedup_key)) = m.dedup_key OR substr(i.dedup_key,1,length(m.dedup_key)) = m.dedup_key) OR m.match_mode != 'prefix' AND m.dedup_key IN (i.dedup_key,COALESCE(i.collapse_key,i.dedup_key))))) ORDER BY CASE WHEN json_extract(d.target_json,'$.health_outcome.status') IN ('recovered','resolved','phase_changed') THEN -2 WHEN i.severity='emergency' OR d.channel LIKE '%.call' THEN -1 WHEN d.channel IN ('telegram.main', 'telegram.message', 'telegram.edit') OR d.channel LIKE 'telegram.consumer:%' OR d.channel LIKE '%.message' THEN 0 WHEN d.channel LIKE 'gptadmin.agent:%' THEN 1 ELSE 2 END, d.due_at LIMIT ?",
                 (now, now - max(1, lease_seconds), *DELIVERABLE_STATES, now, delivery_id, delivery_id, limit),
             ).fetchall()
             result: list[dict[str, Any]] = []
@@ -4379,6 +4379,8 @@ class NotificationCenter:
                     "AND COALESCE(json_extract(target_json, '$.health_outcome.status'), '') NOT IN ('resolved', 'recovered')",
                     (now, incident_id),
                 )
+                from .repair_pull_store import dismiss_repair_questions
+                dismiss_repair_questions(self, incident_id, now)
             else:
                 self._connection.execute("UPDATE incidents SET state = ?, snoozed_until = ?, updated_at = ? WHERE id = ?", (state, snoozed_until, now, incident_id))
             self._audit(incident_id, f"incident_{state}", actor, {"snoozed_until": snoozed_until})
@@ -6632,7 +6634,8 @@ class NotificationCenter:
                 self._connection.execute(
                     "UPDATE deliveries SET status = 'cancelled', last_error = 'notifications disabled by operator', updated_at = ? "
                     f"WHERE incident_id IN (SELECT id FROM incidents WHERE project = ? AND recipient = ? AND {covered}) "
-                    "AND status IN ('queued', 'claimed') AND channel NOT LIKE 'gptadmin.agent:%'",
+                    "AND status IN ('queued', 'claimed') AND channel NOT LIKE 'gptadmin.agent:%' "
+                    'AND target_json NOT LIKE \'%"repair_question_clear": true%\'',
                     (now, project, recipient, *covered_params),
                 )
             else:
@@ -7106,6 +7109,8 @@ class NotificationCenter:
         identity = self.latest_execution_identity(str(incident["id"]))
         if identity is not None:
             payload["execution_identity"] = identity
+        from .incident_story import read as read_story
+        payload['story'] = read_story(self._connection, str(incident['id']))
         confirmed_card = self.original_telegram_card(str(incident["id"]))
         choice_presentation = self._latest_choice_event(str(incident["id"]))
         if choice_presentation is not None:
@@ -7144,7 +7149,8 @@ class NotificationCenter:
                     if confirmed_card is not None and not target.get('owner_question'):
                         target["incident_card"] = confirmed_card
                 if isinstance(target.get("health_outcome"), dict):
-                    payload["health_outcome"] = self._health_value(target["health_outcome"])
+                    from .incident_story import outcome_text
+                    payload["health_outcome"] = {**self._health_value(target["health_outcome"]), **outcome_text(target["health_outcome"])}
                 if isinstance(target.get("health_session"), dict):
                     payload["health_session"] = self._health_value(target["health_session"])
         if confirmed_card is not None and not (payload.get('target') or {}).get('owner_question'):

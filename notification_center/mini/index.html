@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Инцидент</title>
+<style>
+  :root { --bg:#fff; --text:#111; --hint:#6d737b; --card:#f1f2f5; --button:#1f7ae0; --button-text:#fff; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#17212b; --text:#f5f5f5; --hint:#9aa7b4; --card:#22303d; --button:#3390ec; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  main { max-width:640px; margin:auto; padding:20px 16px calc(24px + env(safe-area-inset-bottom)); }
+  h1 { margin:0 0 6px; font-size:22px; line-height:1.25; }
+  h2 { margin:24px 0 8px; font-size:16px; }
+  p { margin:0 0 12px; white-space:pre-line; overflow-wrap:anywhere; }
+  .hint, time { color:var(--hint); }
+  button { display:block; width:100%; min-height:48px; margin:10px 0 0; padding:12px 16px; border:0; border-radius:12px;
+           background:var(--button); color:var(--button-text); font:inherit; font-weight:600; text-align:left; cursor:pointer; }
+  button.quiet { background:var(--card); color:var(--text); font-weight:500; }
+  button:disabled { opacity:.55; }
+  button:focus-visible { outline:3px solid var(--button); outline-offset:2px; }
+  ol { margin:0; padding:0; list-style:none; }
+  li { display:grid; grid-template-columns:auto 1fr; gap:12px; padding:9px 0; border-top:1px solid var(--card); }
+  li time { font-variant-numeric:tabular-nums; }
+</style>
+</head>
+<body>
+<main id="page" aria-live="polite"><p class="hint">Загружаю…</p></main>
+<script>
+'use strict';
+// Telegram puts its signed data after "#"; it may follow a hash of our own.
+const launch = new URLSearchParams(location.hash.slice(location.hash.indexOf('tgWebAppData=')));
+const signed = location.hash.includes('tgWebAppData=') ? launch.get('tgWebAppData') || '' : '';
+const start = new URLSearchParams(signed).get('start_param') || new URLSearchParams(location.search).get('id') || '';
+const page = document.getElementById('page');
+
+function tell(type, data) {
+  const text = JSON.stringify(data || {});
+  if (window.TelegramWebviewProxy) window.TelegramWebviewProxy.postEvent(type, text);
+  else if (window.external && 'notify' in window.external) window.external.notify(JSON.stringify({ eventType: type, eventData: data || {} }));
+  else if (window.parent !== window) window.parent.postMessage(JSON.stringify({ eventType: type, eventData: data || {} }), 'https://web.telegram.org');
+  else return false;
+  return true;
+}
+// Herder opens in the owner's own browser, where they are signed in.
+const outside = url => { if (!tell('web_app_open_link', { url })) window.open(url, '_blank', 'noopener'); };
+
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+function button(text, action, quiet) {
+  const node = el('button', text, quiet ? 'quiet' : '');
+  node.type = 'button';
+  node.onclick = action;
+  return node;
+}
+
+async function ask(body) {
+  const reply = await fetch('/mini/api', { method: 'POST', cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', Authorization: 'tma ' + signed }, body: JSON.stringify(body) });
+  return { status: reply.status, ...(await reply.json().catch(() => ({}))) };
+}
+
+const errors = {
+  0: 'Нет связи с сервером.', 401: 'Откройте эту страницу кнопкой из сообщения бота: Telegram подтвердит, что это вы.',
+  403: 'Эта страница открывается только у владельца.', 404: 'Такого инцидента нет.',
+};
+function failed(status, again) {
+  page.replaceChildren(el('p', errors[status] || 'Не получилось загрузить. Ошибка ' + status + '.'));
+  if (status !== 401 && status !== 403) page.append(button('Повторить', again));
+}
+
+async function load(id) {
+  let said;
+  try { said = await ask(id ? { id } : {}); } catch { said = { status: 0 }; }
+  if (said.incident) return showIncident(said.incident);
+  if (said.incidents) return showList(said.incidents);
+  failed(said.status, () => load(id));
+}
+
+function showList(rows) {
+  page.replaceChildren(el('h1', rows.length ? 'Сейчас не работает' : 'Всё работает'));
+  if (!rows.length) page.append(el('p', 'Открытых критических инцидентов нет.', 'hint'));
+  for (const row of rows) page.append(button(row.title + '\n' + row.state, () => load(row.id), true));
+}
+
+function showIncident(incident, note) {
+  page.replaceChildren(el('h1', incident.state), el('p', incident.title));
+  if (note) page.append(el('p', note, 'hint'));
+  if (incident.question) page.append(el('h2', incident.asks ? 'Что решить' : 'Что нашёл агент'), el('p', incident.question));
+  for (const option of incident.options) {
+    if (!incident.asks) { page.append(el('p', '✅ Вы выбрали: ' + option.title)); continue; }
+    page.append(button(option.title, async event => {
+      page.querySelectorAll('button').forEach(node => { node.disabled = true; });
+      event.currentTarget.textContent = 'Отправляю…';
+      let said;
+      try { said = await ask({ id: incident.id, choose: option.id }); } catch { said = { status: 0 }; }
+      if (said.incident) showIncident(said.incident, said.status === 409 ? 'Выбор уже не нужен: вот что сейчас.' : '');
+      else showIncident(incident, errors[said.status] || 'Выбор не отправлен. Попробуйте ещё раз.');
+    }));
+  }
+  if (incident.session) page.append(button('Открыть работу агента', () => outside(incident.session), incident.asks));
+  if (incident.story.length) {
+    page.append(el('h2', 'Что происходило'));
+    const list = el('ol');
+    for (const line of incident.story) {
+      const [, at, words] = line.match(/^((?:\S+ )?\S+:\S+) (.*)$/) || [, '', line];
+      const row = el('li');
+      row.append(el('time', at), el('span', words));
+      list.append(row);
+    }
+    page.append(list, el('p', 'Время московское.', 'hint'));
+  }
+  if (incident.details) page.append(el('h2', 'Данные проверки'), el('p', incident.details));
+  page.append(button('Все открытые инциденты', () => load(''), true));
+}
+
+tell('web_app_ready');
+tell('web_app_expand');
+if (signed) load(start); else failed(401);
+</script>
+</body>
+</html>
