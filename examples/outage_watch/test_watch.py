@@ -1,12 +1,14 @@
+import io
 import json
 import threading
 import time
+import wave
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
 
 from notification_center.core import NotificationCenter
 from notification_center.http_api import build_handler
-from watch import decision, probe, remember, right_answer, tick
+from watch import decision, new_recording, probe, question, remember, right_answer, tick
 
 import pytest
 
@@ -16,6 +18,37 @@ def serve(handler):
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     return server, thread, 'http://127.0.0.1:%s' % server.server_port
+
+
+def recording(samples):
+    out = io.BytesIO()
+    with wave.open(out, 'wb') as sound:
+        sound.setnchannels(1)
+        sound.setsampwidth(2)
+        sound.setframerate(24000)
+        sound.writeframes(samples)
+    return out.getvalue()
+
+
+def test_every_recording_is_new_but_says_the_same():
+    # Whisper answered a file it had seen from memory in 0.06 s, whatever state the model was in.
+    first, second = (new_recording(recording(b'\x01\x02'*50), silence) for silence in (3, 4))
+    assert first != second
+    with wave.open(io.BytesIO(second)) as sound:
+        assert sound.getframerate() == 24000
+        assert sound.readframes(sound.getnframes()) == b'\x01\x02'*50 + bytes(2*4)
+    assert new_recording(b'OggSsound', 3) == b'OggSsound'
+
+
+def test_an_uploaded_recording_differs_every_time(tmp_path):
+    (tmp_path/'phrase.wav').write_bytes(recording(b'\x01\x02'*50))
+    lengths = {len(question(dict(upload=tmp_path/'phrase.wav'))[1]) for _ in range(20)}
+    assert len(lengths) > 1
+
+
+def test_a_form_question():
+    assert question(dict(form={'text': 'Раз два'})) == (
+        'application/x-www-form-urlencoded', b'text=%D0%A0%D0%B0%D0%B7+%D0%B4%D0%B2%D0%B0')
 
 
 def test_morning(tmp_path):
@@ -154,7 +187,7 @@ def test_a_page_that_opens_does_not_hide_a_dead_model(tmp_path):
     center_server, center_thread, center_url = serve(build_handler(center, 'private', 'fixture-mcp'))
     for name in ('fixture', 'verify', 'key'):
         (tmp_path/name).write_text(name)
-    (tmp_path/'phrase.wav').write_bytes(b'RIFFsound')
+    (tmp_path/'phrase.wav').write_bytes(b'OggSsound')
     embed = dict(url=url+'/v1/embeddings', token_file=tmp_path/'key', ask={'input': 'Привет'}, answer={'dimensions': 2})
     hear = dict(url=url+'/v1/audio/transcriptions', upload=tmp_path/'phrase.wav', ask={'model': 'whisper-1'},
                 answer={'words': ['раз']})
@@ -174,7 +207,7 @@ def test_a_page_that_opens_does_not_hide_a_dead_model(tmp_path):
                                           'Затронуты: Эмбеддинги\nГде живёт: K3s')
         assert row[1] == 'resolved'
         assert asked[-1][:3] == ('/v1/embeddings', 'Bearer key', 'application/json')
-        assert probe(hear) and b'RIFFsound' in asked[-1][3] and b'whisper-1' in asked[-1][3]
+        assert probe(hear) and b'OggSsound' in asked[-1][3] and b'whisper-1' in asked[-1][3]
     finally:
         for running, worker in ((server, thread), (center_server, center_thread)):
             running.shutdown()
