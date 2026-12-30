@@ -49,7 +49,7 @@ def test_silent_source_incident_is_unique_and_closes_after_answer(tmp_path):
                  event_type='health.degraded', source_id='probe', host_id='host',
                  signal_type='disk', correlation_id='disk:1')
     incident_id = center.create_event('source', 'event:1', event)['incident_id']
-    center._connection.execute('UPDATE incident_lifecycle SET verification_due=?', (1.0,))
+    center._connection.execute('UPDATE incident_lifecycle SET verification_due=?,verification_requested_at=?', (1.0, 1.0))
     center._connection.commit()
 
     assert maintain_silent_sources(center, now=1 + 7 * 3600, limit=20)['opened'] == 1

@@ -241,6 +241,8 @@ def close_silent_incidents(connection: Any, *, now: float | None = None, batch_s
         "EXISTS (SELECT 1 FROM incident_lifecycle l WHERE l.incident_id=i.id)",
         "EXISTS (SELECT 1 FROM deliveries d WHERE d.incident_id=i.id AND d.channel LIKE 'gptadmin.agent:%' "
         "AND d.status IN ('queued','claimed','sending','reconciliation_pending'))",
+        "EXISTS (SELECT 1 FROM deliveries d WHERE d.incident_id=i.id AND d.channel='matrix.call' "
+        "AND d.status IN ('queued','claimed','sending','reconciliation_pending'))",
     ]
     if 'human_requests' in tables:
         protected.append("EXISTS (SELECT 1 FROM human_requests h WHERE h.incident_id=i.id "

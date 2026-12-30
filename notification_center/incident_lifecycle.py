@@ -159,7 +159,7 @@ def rearm_unknown(center, row, now):
     center._connection.execute('''UPDATE incident_lifecycle SET generation=generation+1,
       verification_state='unknown',verification_due=?,request_id=?,
       verification_requested_at=?,verification_deadline=? WHERE incident_id=?''',
-      (now, 'check_' + uuid.uuid4().hex, now, now + VERIFICATION_TTL_SECONDS, row['incident_id']))
+      (now, 'check_' + uuid.uuid4().hex, row['verification_requested_at'] or now, now + VERIFICATION_TTL_SECONDS, row['incident_id']))
     return center._connection.execute('SELECT * FROM incident_lifecycle WHERE incident_id=?',
                                       (row['incident_id'],)).fetchone()
 
@@ -215,8 +215,8 @@ def _silent_source_count(center, source_id, project, recipient, now):
     return int(center._connection.execute("""SELECT count(*) FROM incident_lifecycle l
       JOIN incidents i ON i.id=l.incident_id
       WHERE i.project=? AND i.recipient=? AND i.state IN ('open','acknowledged','snoozed')
-        AND l.source_id=? AND l.verification_due IS NOT NULL
-        AND l.verification_due <= ? - ?
+        AND l.source_id=? AND l.verification_requested_at IS NOT NULL
+        AND l.verification_requested_at <= ? - ?
         AND l.verification_state IN ('due','unknown','degraded','recovering')""",
         (project, recipient, source_id, now, SILENT_SOURCE_AFTER_SECONDS)).fetchone()[0])
 
@@ -230,9 +230,9 @@ def maintain_silent_sources(center, *, now=None, limit=100):
         groups = center._connection.execute("""SELECT l.source_id,i.project,i.recipient,count(*) AS alarms
           FROM incident_lifecycle l JOIN incidents i ON i.id=l.incident_id
           WHERE i.state IN ('open','acknowledged','snoozed') AND l.source_id<>''
-            AND l.verification_due IS NOT NULL AND l.verification_due<=?-?
+            AND l.verification_requested_at IS NOT NULL AND l.verification_requested_at<=?-?
             AND l.verification_state IN ('due','unknown','degraded','recovering')
-          GROUP BY l.source_id,i.project,i.recipient ORDER BY min(l.verification_due) LIMIT ?""",
+          GROUP BY l.source_id,i.project,i.recipient ORDER BY min(l.verification_requested_at) LIMIT ?""",
           (now, SILENT_SOURCE_AFTER_SECONDS, limit)).fetchall()
         active = {(str(row['source_id']), str(row['project']), str(row['recipient'])): int(row['alarms']) for row in groups}
         opened = 0
