@@ -1,6 +1,7 @@
-"""Run with PYTHONPATH=python python3 examples/outage_watch/watch.py config.json."""
+"""Run with PYTHONPATH=python python3 examples/outage_watch/watch.py config.json [more.json]."""
 import http.client
 import json
+import math
 import os
 import ssl
 import sys
@@ -23,13 +24,54 @@ def context(ca):
     return ssl.create_default_context(cafile=ca)
 
 
-def connection(url, ca=None):
+def connection(url, ca=None, timeout=3):
     p = urlsplit(url)
     if p.scheme == 'http' and p.hostname == '127.0.0.1':
-        return http.client.HTTPConnection(p.netloc, timeout=3)
+        return http.client.HTTPConnection(p.netloc, timeout=timeout)
     if p.scheme != 'https':
         raise ValueError('HTTPS required')
-    return http.client.HTTPSConnection(p.netloc, timeout=3, context=context(ca))
+    return http.client.HTTPSConnection(p.netloc, timeout=timeout, context=context(ca))
+
+
+def right_answer(expected, body):
+    """Judge what a service answered: a page that opens proves nothing about the model behind it."""
+    if 'dimensions' in expected:
+        vector = json.loads(body)['data'][0]['embedding']
+        return (len(vector) == expected['dimensions'] and all(math.isfinite(x) for x in vector)
+                and any(vector))
+    if 'words' in expected:
+        heard = json.loads(body)['text'].casefold()
+        return all(word.casefold() in heard for word in expected['words'])
+    if 'sound_bytes' in expected:
+        return len(body) >= expected['sound_bytes'] and body.startswith((b'RIFF', b'ID3', b'\xff', b'OggS', b'fLaC'))
+    raise ValueError('unknown expectation')
+
+
+def question(target):
+    """Content type and body of the real request: JSON, or a file upload with its fields."""
+    if 'upload' not in target:
+        return 'application/json', json.dumps(target['ask'], ensure_ascii=False).encode()
+    edge = uuid.uuid4().hex
+    fields = ''.join(f'--{edge}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+                     for name, value in target.get('ask', {}).items())
+    head = (f'--{edge}\r\nContent-Disposition: form-data; name="file"; filename="probe.wav"\r\n'
+            'Content-Type: audio/wav\r\n\r\n')
+    return (f'multipart/form-data; boundary={edge}',
+            (fields+head).encode()+Path(target['upload']).read_bytes()+f'\r\n--{edge}--\r\n'.encode())
+
+
+def answers(target):
+    kind, body = question(target)
+    headers = {'Content-Type': kind}
+    if 'token_file' in target:
+        headers['Authorization'] = 'Bearer ' + secret(target['token_file'])
+    conn = connection(target['url'], target.get('ca_file'), target.get('timeout', 30))
+    try:
+        conn.request('POST', urlsplit(target['url']).path, body, headers)
+        response = conn.getresponse()
+        return response.status == 200 and right_answer(target['answer'], response.read(8*1048576))
+    finally:
+        conn.close()
 
 
 def probe(target):
@@ -37,6 +79,8 @@ def probe(target):
     path = urlsplit(url).path or '/'
     headers = {}
     try:
+        if 'answer' in target:
+            return answers(target)
         if 'node' in target:
             path = path.rstrip('/') + '/api/v1/nodes/' + quote(target['node'], safe='')
             headers['Authorization'] = 'Bearer ' + secret(target['token_file'])
@@ -55,13 +99,18 @@ def probe(target):
             return response.status == target.get('status', 200) < 400
         finally:
             conn.close()
-    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+    except (OSError, http.client.HTTPException, ValueError, LookupError, TypeError, AttributeError):
         return False
 
 
 def sample(targets):
     with ThreadPoolExecutor(max_workers=5) as pool:
         return [name for name, ok in zip(targets, pool.map(probe, targets.values())) if not ok]
+
+
+def remember(history, targets, bad, last):
+    """The latest results of every target, 1 for a miss, the newest at the end."""
+    return {name: (history.get(name, []) + [int(name in bad)])[-last:] for name in targets}
 
 
 def decision(targets, failed):
@@ -105,9 +154,11 @@ def tick(cfg, directory, telegram_base='https://api.telegram.org'):
     state = json.loads(path.read_text()) if path.exists() else {}
     targets = cfg['targets']
     bad = sample(targets)
-    counts = {n: min(3, state.get('counts', {}).get(n, 0)+1) for n in bad}
-    state['counts'] = counts
-    failed = [n for n in bad if counts[n] == 3]
+    # Three misses among the last three by default; a longer memory also sees a
+    # service that answers only some of its requests.
+    state['history'] = remember(state.get('history', {}), targets, bad, cfg.get('last', 3))
+    state.pop('counts', None)
+    failed = [n for n, results in state['history'].items() if sum(results) >= 3]
     alarm = decision(targets, failed)
     group = cfg['group']
     base = cfg['center'].rstrip('/')
@@ -128,7 +179,7 @@ def tick(cfg, directory, telegram_base='https://api.telegram.org'):
     except errors:
         available = False
 
-    if not bad:
+    if not bad and not alarm:
         state.pop('severity', None)
     if available and alarm and state.get('severity') not in (alarm[0], 'emergency'):
         key = uuid.uuid4().hex
@@ -137,7 +188,7 @@ def tick(cfg, directory, telegram_base='https://api.telegram.org'):
         try:
             client = NotificationCenterClient(base+'/v1/events', secret(cfg['token_file']), request_timeout=3)
             receipt = client.emit(project=cfg['project'], severity=alarm[0], title=alarm[1],
-                body='Затронуты: '+', '.join(failed), dedup_key=group, source_id=group,
+                body='\n'.join(filter(None, ['Затронуты: '+', '.join(failed), cfg.get('about')])), dedup_key=group, source_id=group,
                 host_id=group, signal_type='availability', problem_type='outage', correlation_id=group,
                 observed_at=time.time(), event_type='health.degraded', idempotency_key=key)
             state.update(event_status='sent', incident=receipt['incident_id'])
@@ -160,12 +211,20 @@ def tick(cfg, directory, telegram_base='https://api.telegram.org'):
     save(path, state)
 
 
+def run(configs):
+    """Every config is a source of its own: one incident each, and one repair."""
+    due = [0.0] * len(configs)
+    while True:
+        for number, config in enumerate(configs):
+            if time.monotonic() >= due[number]:
+                due[number] = time.monotonic() + config.get('every', 30)
+                tick(config, Path(config['state_dir']))
+        time.sleep(max(0.1, min(due) - time.monotonic()))
+
+
 if __name__ == '__main__':
     os.umask(0o077)
-    config = json.loads(Path(sys.argv[1]).read_text())
-    for ca in {t.get('ca_file') for t in config['targets'].values()}:
+    loaded = [json.loads(Path(name).read_text()) for name in sys.argv[1:]]
+    for ca in {t.get('ca_file') for config in loaded for t in config['targets'].values()}:
         context(ca)
-    while True:
-        start = time.monotonic()
-        tick(config, Path(config['state_dir']))
-        time.sleep(max(0, start+30-time.monotonic()))
+    run(loaded)

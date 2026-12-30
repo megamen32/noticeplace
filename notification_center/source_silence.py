@@ -6,21 +6,26 @@ import time
 import uuid
 from typing import Mapping
 
+from .open_incidents import SOURCE_RETIRED_AFTER
+
 SILENT_SOURCE_AFTER_SECONDS = 6 * 3600
 EVENT_TYPE = 'health.source_silent'
 KEY_PREFIX = 'source-check-silent:'
 Group = tuple[str, str, str]  # source, project, recipient
 
 # Asking a source again moves the due time, so silence is counted from the last
-# thing the source itself said: a check answer or a signal of the incident.
-_WAITING = """SELECT l.source_id,i.project,i.recipient,count(*) FROM incident_lifecycle l
-  JOIN incidents i ON i.id=l.incident_id
-  WHERE i.state IN ('open','acknowledged','snoozed') AND l.source_id<>''
-    AND l.verification_state IN ('due','unknown','degraded','recovering')
-    AND l.verification_due<=:now
-    AND max(COALESCE(l.last_check_at,0),COALESCE(i.last_signal_at,i.created_at,0))<=:silent_since
-  GROUP BY l.source_id,i.project,i.recipient"""
-_ALERTS = """SELECT id,project,recipient,dedup_key FROM incidents
+# thing the source itself said about any of its incidents, closed ones included:
+# a check answer or a signal. A source silent for two weeks is retired instead.
+_WAITING = """SELECT w.source_id,w.project,w.recipient,w.alarms FROM (
+    SELECT l.source_id,i.project,i.recipient,count(*) AS alarms FROM incident_lifecycle l
+      JOIN incidents i ON i.id=l.incident_id
+      WHERE i.state IN ('open','acknowledged','snoozed') AND l.source_id<>''
+        AND l.verification_state IN ('due','unknown','degraded','recovering') AND l.verification_due<=?
+      GROUP BY l.source_id,i.project,i.recipient) w
+  WHERE (SELECT max(max(COALESCE(s.last_check_at,0),COALESCE(si.last_signal_at,si.created_at,0)))
+      FROM incident_lifecycle s JOIN incidents si ON si.id=s.incident_id
+      WHERE s.source_id=w.source_id AND si.project=w.project) BETWEEN ? AND ?"""
+_ALERTS = """SELECT id,project,recipient,dedup_key,event_type,producer FROM incidents
   WHERE event_type='health.source_silent' AND producer='noticeplace'
     AND state IN ('open','acknowledged','snoozed')"""
 
@@ -40,13 +45,15 @@ def silence_plan(waiting: Mapping[Group, int], alerts: Mapping[Group, str]) -> S
         closes=tuple(incident for group, incident in alerts.items() if group not in waiting))
 
 
-def silent_source_of(dedup_key: object) -> str:
-    key = str(dedup_key or '')
-    return key.removeprefix(KEY_PREFIX) if key.startswith(KEY_PREFIX) else ''
+def silent_source_of(incident: Mapping[str, object]) -> str:
+    """The source a silence alarm is about; anyone may use such a key, only we use the type."""
+    if incident['event_type'] != EVENT_TYPE or incident['producer'] != 'noticeplace':
+        return ''
+    return str(incident['dedup_key'] or '').removeprefix(KEY_PREFIX)
 
 
 def _open_alerts(center) -> dict[Group, str]:
-    return {(silent_source_of(row['dedup_key']), str(row['project']), str(row['recipient'])): str(row['id'])
+    return {(silent_source_of(row), str(row['project']), str(row['recipient'])): str(row['id'])
             for row in center._connection.execute(_ALERTS)}
 
 
@@ -55,7 +62,7 @@ def maintain_silent_sources(center, *, now=None) -> dict[str, int]:
     now = time.time() if now is None else float(now)
     with center._lock, center._connection:
         waiting = {(str(row[0]), str(row[1]), str(row[2])): int(row[3]) for row in center._connection.execute(
-            _WAITING, dict(now=now, silent_since=now - SILENT_SOURCE_AFTER_SECONDS))}
+            _WAITING, (now, now - SOURCE_RETIRED_AFTER, now - SILENT_SOURCE_AFTER_SECONDS))}
         plan = silence_plan(waiting, _open_alerts(center))
         for (source, project, recipient), count in plan.opens:
             incident_id = 'inc_' + uuid.uuid4().hex

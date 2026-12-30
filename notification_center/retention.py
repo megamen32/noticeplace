@@ -216,13 +216,13 @@ _CHECKED = (
     "OR EXISTS (SELECT 1 FROM incident_lifecycle l WHERE l.incident_id=i.id)")
 _SOURCE_SPOKE = (
     "EXISTS (SELECT 1 FROM incident_lifecycle sl JOIN incidents si ON si.id=sl.incident_id "
-    "WHERE si.project=:project AND sl.source_id=:source AND (COALESCE(si.last_signal_at,si.created_at)>:cutoff "
-    "OR sl.latest_observed_at>:cutoff OR sl.last_check_at>:cutoff))")
+    "WHERE si.project=? AND sl.source_id=? "
+    "AND max(COALESCE(si.last_signal_at,si.created_at,0),COALESCE(sl.latest_observed_at,0),COALESCE(sl.last_check_at,0))>?)")
 
 
 def _ending(row: dict[str, Any], now: float) -> tuple[str, str]:
     """Return why an incident may end (``source``, ``age`` or nothing) and its source."""
-    alarm_about = silent_source_of(row['dedup_key'])
+    alarm_about = silent_source_of(row)
     source = str(row['source_id'] or '') or alarm_about
     if row['agent_running']:
         return '', source
@@ -239,7 +239,7 @@ def close_silent_incidents(connection: Any, *, now: float | None = None, batch_s
     cursor = str(cursor_row[0]) if cursor_row else ''
     rows = connection.execute(
         "SELECT i.id,i.kind,i.severity,i.state,i.created_at,i.updated_at,i.last_signal_at,i.project,"
-        f"i.dedup_key,l.source_id,CASE WHEN {_AGENT_ACTIVE} THEN 1 ELSE 0 END AS agent_running "
+        f"i.dedup_key,i.event_type,i.producer,l.source_id,CASE WHEN {_AGENT_ACTIVE} THEN 1 ELSE 0 END AS agent_running "
         "FROM incidents i LEFT JOIN incident_lifecycle l ON l.incident_id=i.id WHERE i.id>? AND i.state IN ('open','acknowledged','snoozed') "
         "ORDER BY i.id LIMIT ?", (job_floor, cursor, max(1, min(int(batch_size), 1000)))
     ).fetchall()
@@ -256,15 +256,18 @@ def close_silent_incidents(connection: Any, *, now: float | None = None, batch_s
                 continue
             # The conditions stand in the statement itself: a signal, an answer
             # or a job that arrived after the read keeps the incident open.
-            guard = f"NOT {_SOURCE_SPOKE}" if reason == 'source' else f"NOT ({_CHECKED})"
+            if reason == 'source':
+                guard, wanted = f"NOT {_SOURCE_SPOKE}", (row['project'], source, moment - SOURCE_RETIRED_AFTER)
+            else:
+                guard, wanted = f"NOT ({_CHECKED})", ()
+            # Positional parameters only: the mesh store passes them on as a list.
             result = connection.execute(
-                "UPDATE incidents AS i SET state='closed_silent',resolved_at=:now,updated_at=:now,"
-                "operator_note=COALESCE(:note,operator_note) WHERE i.id=:id "
-                "AND i.state IN ('open','acknowledged','snoozed') "
-                f"AND i.updated_at IS :updated AND i.last_signal_at IS :signal AND NOT ({_HELD}) AND {guard}",
-                {'now': moment, 'id': row['id'], 'updated': row['updated_at'], 'signal': row['last_signal_at'],
-                 'note': SOURCE_RETIRED_NOTE if reason == 'source' else None, 'project': row['project'],
-                 'source': source, 'cutoff': moment - SOURCE_RETIRED_AFTER})
+                "UPDATE incidents AS i SET state='closed_silent',resolved_at=?,updated_at=?,"
+                "operator_note=COALESCE(?,operator_note) WHERE i.id=? "
+                "AND i.state IN ('open','acknowledged','snoozed') AND i.updated_at IS ? AND i.last_signal_at IS ? "
+                f"AND NOT ({_HELD}) AND NOT {_AGENT_ACTIVE} AND {guard}",
+                (moment, moment, SOURCE_RETIRED_NOTE if reason == 'source' else None, row['id'],
+                 row['updated_at'], row['last_signal_at'], job_floor, *wanted))
             if result.rowcount == 1:
                 closed += 1
                 connection.execute(

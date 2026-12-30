@@ -146,3 +146,64 @@ def test_upgrade_counts_earlier_answers_before_calling_a_source_silent(tmp_path)
     center = _silence_center(tmp_path)
     assert maintain_silent_sources(center, now=base + 8 * 3600)['opened'] == 0
     assert maintain_silent_sources(center, now=base + 14 * 3600)['opened'] == 1
+
+
+def test_a_word_about_one_incident_shows_the_source_is_alive(tmp_path):
+    from unittest.mock import patch
+    from notification_center.source_silence import maintain_silent_sources
+    base = 1_800_000_000
+    center = _silence_center(tmp_path)
+    for moment, name in ((base, 'old'), (base + 8 * 3600, 'fresh')):
+        with patch('notification_center.core.time.time', return_value=moment):
+            center.create_event('source', f'event:{name}', {
+                **_silence_event('probe'), 'dedup_key': name, 'correlation_id': name, 'signal_type': name})
+    assert maintain_silent_sources(center, now=base + 9 * 3600)['opened'] == 0
+    assert maintain_silent_sources(center, now=base + 15 * 3600)['opened'] == 1
+
+
+def test_a_retired_source_gets_no_new_silence_alarm(tmp_path):
+    from unittest.mock import patch
+    from notification_center.source_silence import maintain_silent_sources
+    base = 1_800_000_000
+    center = _silence_center(tmp_path)
+    with patch('notification_center.core.time.time', return_value=base):
+        center.create_event('source', 'event:1', _silence_event('probe'))
+    assert maintain_silent_sources(center, now=base + 15 * 86400)['opened'] == 0
+
+
+def test_a_foreign_incident_with_the_alarm_key_is_an_ordinary_one(tmp_path):
+    db = _silence_center(tmp_path)._connection
+    with db:
+        db.execute("INSERT INTO incidents(id,project,recipient,kind,severity,title,body,dedup_key,state,occurrences,"
+                   "created_at,updated_at) VALUES ('i','demo','me','incident','critical','t','',"
+                   "'source-check-silent:probe','open',1,1,1)")
+    assert close_silent_incidents(db, now=2) == 0
+
+
+def test_mesh_store_gets_positional_parameters(tmp_path):
+    """The mesh adapter turns parameters into a list, so a mapping would lose its values."""
+    from notification_center.source_silence import maintain_silent_sources
+    center = _silence_center(tmp_path)
+    real, seen = center._connection, []
+
+    class Mesh:
+        def execute(self, sql, parameters=()):
+            seen.append(type(parameters))
+            return real.execute(sql, list(parameters))
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def __enter__(self):
+            return real.__enter__()
+
+        def __exit__(self, *error):
+            return real.__exit__(*error)
+
+    with real:
+        real.execute("INSERT INTO incidents(id,project,recipient,kind,severity,title,body,dedup_key,state,occurrences,"
+                     "created_at,updated_at) VALUES ('i','demo','me','incident','notice','t','','k','open',1,1,1)")
+    center._connection = Mesh()
+    maintain_silent_sources(center, now=1 + 2 * 86400)
+    assert close_silent_incidents(center._connection, now=1 + 2 * 86400) == 1
+    assert dict not in seen
