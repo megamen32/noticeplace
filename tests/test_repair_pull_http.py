@@ -117,6 +117,148 @@ def test_full_loop_over_http(api):
     assert center.get_incident(inc)['state'] == 'resolved'
 
 
+def test_owner_off_watch_report_closes_without_source_check_or_failure(api):
+    center, call, _ = api
+    inc = incident(center)
+    path, body = diagnosed(call, options=[{'id': 'retire', 'title': 'Снять с наблюдения', 'off_watch': True}], session=SESSION)
+    assert call(path + '/report', body)[0] == 200
+    center._connection.execute(
+        "UPDATE deliveries SET status='sent', result_json=? WHERE incident_id=? AND delivery_key LIKE ?",
+        (json.dumps({'chat_id': 'chat-1', 'message_id': 7}), inc, '%:repair.question:%'),
+    )
+    center.select_health_plan(inc, 'owner-choice', 'retire', 'telegram:42', trusted=True)
+    repair = call('/v1/repair-jobs/claim', {'request_key': 'off-1'})[1]['job']
+    status, answer = call(f"/v1/repair-jobs/{repair['job_id']}/report", {
+        'request_key': 'off-1', 'outcome': 'off_watch', 'summary': 'Хост снят с наблюдения',
+    })
+    assert status == 200, answer
+    current = center.get_incident(inc)
+    assert current['state'] == 'resolved'
+    assert current['operator_note'] == 'Снято с наблюдения по решению владельца'
+    assert center._connection.execute(
+        "SELECT count(*) FROM deliveries WHERE incident_id=? AND delivery_key LIKE '%:source-check:%'", (inc,)
+    ).fetchone()[0] == 0
+    assert center._connection.execute(
+        "SELECT count(*) FROM deliveries WHERE incident_id=? AND delivery_key LIKE '%:repair.limit'", (inc,)
+    ).fetchone()[0] == 0
+    question_job_id = path.rsplit('/', 1)[1]
+    question = center._connection.execute(
+        "SELECT status FROM deliveries WHERE incident_id=? AND delivery_key LIKE ?", (inc, '%:repair.question:' + question_job_id)
+    ).fetchone()
+    assert question['status'] == 'cancelled'
+    clear = center._connection.execute(
+        "SELECT * FROM deliveries WHERE incident_id=? AND delivery_key LIKE ?", (inc, '%:repair.question.clear:' + repair['job_id'])
+    ).fetchone()
+    assert clear is not None
+    from notification_center.incident_card import render
+    from notification_center.health_workflow import TelegramHealthPlanCodec
+    keyboard = render(center.delivery_payload(clear), TelegramHealthPlanCodec('fixture-secret-long-enough'))[1]
+    assert not any('Снять с наблюдения' in button.get('text', '') for row in keyboard['inline_keyboard'] for button in row)
+
+
+def test_off_watch_without_owner_selection_is_invalid(api):
+    center, call, _ = api
+    inc = incident(center)
+    path, body = diagnosed(call, options=[{'id': 'retire', 'title': 'Снять с наблюдения'}], session=SESSION)
+    assert call(path + '/report', body)[0] == 200
+    center.select_health_plan(inc, 'not-owner-choice', 'retire', 'worker')
+    repair = call('/v1/repair-jobs/claim', {'request_key': 'off-2'})[1]['job']
+    status, answer = call(f"/v1/repair-jobs/{repair['job_id']}/report", {
+        'request_key': 'off-2', 'outcome': 'off_watch', 'summary': 'Хост снят с наблюдения',
+    })
+    assert status == 400
+    assert 'owner' in answer['error']
+    assert center.get_incident(inc)['state'] == 'open'
+
+
+def test_off_watch_requires_the_selected_plan_flag(api):
+    center, call, _ = api
+    inc = incident(center)
+    path, body = diagnosed(call, options=[{'id': 'retire', 'title': 'Снять с наблюдения'}], session=SESSION)
+    assert call(path + '/report', body)[0] == 200
+    center.select_health_plan(inc, 'owner-choice', 'retire', 'telegram:42', trusted=True)
+    repair = call('/v1/repair-jobs/claim', {'request_key': 'off-flag'})[1]['job']
+    status, answer = call(f"/v1/repair-jobs/{repair['job_id']}/report", {
+        'request_key': 'off-flag', 'outcome': 'off_watch', 'summary': 'Хост снят с наблюдения',
+    })
+    assert status == 400 and 'off_watch' in answer['error']
+    assert center.get_incident(inc)['state'] == 'open'
+
+
+def test_off_watch_rejects_client_actor_without_trusted_selection_source(api):
+    center, call, _ = api
+    inc = incident(center)
+    path, body = diagnosed(call, options=[{'id': 'retire', 'title': 'Снять с наблюдения', 'off_watch': True}], session=SESSION)
+    assert call(path + '/report', body)[0] == 200
+    center.select_health_plan(inc, 'client-choice', 'retire', 'telegram:42')
+    repair = call('/v1/repair-jobs/claim', {'request_key': 'off-source'})[1]['job']
+    status, answer = call(f"/v1/repair-jobs/{repair['job_id']}/report", {
+        'request_key': 'off-source', 'outcome': 'off_watch', 'summary': 'Хост снят с наблюдения',
+    })
+    assert status == 400 and 'owner' in answer['error']
+    assert center.get_incident(inc)['state'] == 'open'
+
+
+def test_off_watch_mass_report_without_covers_all_releases_other_incident(api):
+    center, call, _ = api
+    lead = incident(center, key='mass-lead')
+    other = incident(center, key='mass-other')
+    path, body = diagnosed(call, options=[{'id': 'retire', 'title': 'Снять с наблюдения', 'off_watch': True}], session=SESSION)
+    assert call(path + '/report', body)[0] == 200
+    center.select_health_plan(lead, 'owner-choice', 'retire', 'telegram:42', trusted=True)
+    from notification_center import repair_batch as batch
+    lead_delivery = center._connection.execute("SELECT * FROM deliveries WHERE incident_id=? AND channel=?", (lead, DIAGNOSIS)).fetchone()
+    other_delivery = center._connection.execute("SELECT * FROM deliveries WHERE incident_id=? AND channel=?", (other, DIAGNOSIS)).fetchone()
+    with center._connection:
+        batch.join(center._connection, lead, [other_delivery], time.time())
+    repair = call('/v1/repair-jobs/claim', {'request_key': 'mass-off'})[1]['job']
+    status, answer = call(f"/v1/repair-jobs/{repair['job_id']}/report", {
+        'request_key': 'mass-off', 'outcome': 'off_watch', 'summary': 'Снят только ведущий хост',
+    })
+    assert status == 200, answer
+    assert center.get_incident(lead)['state'] == 'resolved'
+    assert center.get_incident(other)['state'] == 'open'
+
+
+def test_release_left_behind_keeps_group_for_unapplied_report(api):
+    center, _, _ = api
+    lead = incident(center, key='cutoff-lead')
+    other = incident(center, key='cutoff-other')
+    from notification_center import repair_batch as batch
+    from notification_center.repair_pull_store import ensure_schema
+    lead_delivery = center._connection.execute("SELECT * FROM deliveries WHERE incident_id=? AND channel=?", (lead, DIAGNOSIS)).fetchone()
+    other_delivery = center._connection.execute("SELECT * FROM deliveries WHERE incident_id=? AND channel=?", (other, DIAGNOSIS)).fetchone()
+    with center._connection:
+        ensure_schema(center._connection)
+        batch.join(center._connection, lead, [other_delivery], time.time())
+        center._connection.execute("UPDATE incidents SET state='resolved' WHERE id=?", (lead,))
+        center._connection.execute(
+            "INSERT INTO repair_pull_leases(delivery_id,worker,request_key,lease_until,expiries,report_json,updated_at) VALUES(?,?,?,?,?,?,?)",
+            (lead_delivery['id'], 'worker', 'cutoff', 0, 0, json.dumps({'outcome': 'off_watch'}), 0),
+        )
+        batch.release_left_behind(center._connection, time.time())
+    assert center._connection.execute("SELECT 1 FROM repair_pull_members WHERE lead_incident=?", (lead,)).fetchone()
+
+
+def test_sending_repair_question_clears_after_receipt(api):
+    center, call, _ = api
+    inc = incident(center, key='sending-question')
+    path, body = diagnosed(call, options=[{'id': 'retire', 'title': 'Снять с наблюдения', 'off_watch': True}], session=SESSION)
+    assert call(path + '/report', body)[0] == 200
+    center.select_health_plan(inc, 'owner-choice', 'retire', 'telegram:42', trusted=True)
+    repair = call('/v1/repair-jobs/claim', {'request_key': 'sending-off'})[1]['job']
+    question = center._connection.execute("SELECT * FROM deliveries WHERE incident_id=? AND delivery_key LIKE '%:repair.question:%'", (inc,)).fetchone()
+    with center._connection:
+        center._connection.execute("UPDATE deliveries SET status='sending', claimed_at=1, attempt=1 WHERE id=?", (question['id'],))
+    from notification_center.repair_pull_store import _dismiss_repair_question
+    _dismiss_repair_question(center, inc, repair['job_id'], time.time())
+    center.complete_delivery(question['id'], 'reconciliation_pending', claimed_at=1, attempt=1,
+                             result={'status': 'unknown'})
+    center.complete_delivery(question['id'], 'sent', reconciliation=True,
+                             result={'chat_id': 'chat-1', 'message_id': 9})
+    assert center._connection.execute("SELECT 1 FROM deliveries WHERE delivery_key LIKE ?", (f"%:repair.question.clear:{repair['job_id']}",)).fetchone()
+
+
 def test_same_request_key_returns_the_same_job(api):
     center, call, _ = api
     incident(center, key='a')

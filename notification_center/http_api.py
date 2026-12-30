@@ -560,7 +560,7 @@ class TelegramSender:
             health_keyboard = health_plan_keyboard_cards(TelegramHealthPlanCodec(self._action_codec.secret), incident['id'],
                 health_plans, selected_plan_id=str(selected.get('plan_id') or '') or None)
             action_keyboard['inline_keyboard'] = health_keyboard['inline_keyboard'] + action_keyboard['inline_keyboard']
-        if payload.get('plain_after_refusal'):
+        if payload.get('plain_after_refusal') or (payload.get('target') or {}).get('repair_question_clear'):
             action_keyboard = {'inline_keyboard': []}
         projection = projection_key(text, action_keyboard)
         request_data = {**destination, 'text': telegram_html(text), 'parse_mode': 'HTML', 'disable_web_page_preview': 'true',

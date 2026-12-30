@@ -13,7 +13,7 @@ DIAGNOSIS = 'gptadmin.agent:health-diagnosis'
 REMEDIATION = 'gptadmin.agent:health-remediation'
 CHANNELS = (DIAGNOSIS, REMEDIATION)
 ROUTE_ID = 'noticeplace-repair-pull'
-OUTCOMES = ('done', 'not_done', 'needs_owner')
+OUTCOMES = ('done', 'not_done', 'needs_owner', 'off_watch')
 LEASE_DEFAULT, LEASE_MIN, LEASE_MAX = 600, 60, 3600
 MAX_OPTIONS = 4
 
@@ -63,7 +63,7 @@ def session(value: Any) -> dict[str, str] | None:
 def report(body: Mapping[str, Any]) -> dict[str, Any]:
     outcome = body.get('outcome')
     if outcome not in OUTCOMES:
-        raise Invalid('outcome must be done, not_done or needs_owner')
+        raise Invalid('outcome must be done, not_done, needs_owner or off_watch')
     summary = _text(body.get('summary'), 500)
     if not summary:
         raise Invalid('summary is required')
@@ -77,10 +77,18 @@ def report(body: Mapping[str, Any]) -> dict[str, Any]:
         ident, title = str(item.get('id') or ''), _text(item.get('title'), 180)
         if not _OPTION_ID.fullmatch(ident) or not title:
             raise Invalid('option id must be a short lowercase slug and title is required')
-        options.append({'id': ident, 'title': title})
+        option = {'id': ident, 'title': title}
+        if 'off_watch' in item:
+            if type(item['off_watch']) is not bool:
+                raise Invalid('option off_watch must be boolean')
+            option['off_watch'] = item['off_watch']
+        options.append(option)
     if len({o['id'] for o in options}) != len(options):
         raise Invalid('option ids must be unique')
-    return {'outcome': outcome, 'summary': summary, 'options': options,
+    covers_all = body.get('covers_all', False)
+    if type(covers_all) is not bool:
+        raise Invalid('covers_all must be boolean')
+    return {'outcome': outcome, 'summary': summary, 'options': options, 'covers_all': covers_all,
             'session': session(body.get('session'))}
 
 
@@ -99,11 +107,19 @@ def report_effect(job_kind: str, parsed: Mapping[str, Any]) -> str:
     'done' never resolves the incident; only the source check does.
     """
     outcome, options = parsed['outcome'], parsed['options']
+    if outcome == 'off_watch':
+        if job_kind != 'repair':
+            raise Invalid('off_watch is only valid for a repair job')
+        return 'off_watch'
     if job_kind == 'diagnosis' and options and outcome != 'not_done':
         return 'plans'
     if outcome == 'done':
         return 'finish'
     return 'stop'
+
+
+def plan_allows_off_watch(options: list[Mapping[str, Any]], plan_id: str) -> bool:
+    return any(option.get('id') == plan_id and option.get('off_watch') is True for option in options)
 
 
 def expiry(lease: Mapping[str, Any], now: float) -> str | None:
