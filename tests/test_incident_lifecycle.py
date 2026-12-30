@@ -817,6 +817,11 @@ class LifecycleTests(unittest.TestCase):
             'verification_sources': ['views-coverage-watchdog'],
             'verification_consumer_ids': ['autotelegramviews+views-coverage-watchdog'],
         }
+        # The same grant must also hand the check to the verifier when it asks.
+        # Otherwise the source has a check function and the incident never closes.
+        due = self.center.source_checks_page(
+            'legacy-consumer-verifier', 'autotelegramviews', 'views-coverage-watchdog')
+        self.assertEqual([incident], [row['incident_id'] for row in due['requests']])
         result = self.center.resolve_event(
             'legacy-consumer-verifier', 'builtin-profile-recovery-resolve', {
                 **event,
