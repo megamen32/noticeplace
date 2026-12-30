@@ -31,13 +31,13 @@ def _send(incident: dict) -> tuple[dict, TelegramActionCodec]:
 
 
 class TelegramResolvedCardMenuTests(unittest.TestCase):
-    def test_resolved_card_keeps_only_the_link_to_its_rule(self) -> None:
+    def test_resolved_card_keeps_only_its_two_links(self) -> None:
         form, codec = _send({"state": "resolved", "title": "Сервис восстановлен",
                              "body": "Проверка подтвердила восстановление."})
         keyboard = json.loads(form["reply_markup"][0])["inline_keyboard"]
         buttons = [button for row in keyboard for button in row]
         decoded = [codec.decode(button.get("callback_data", "")) for button in buttons]
-        self.assertEqual([None], decoded)  # the rule page also mutes; nothing here is left to choose
+        self.assertEqual([None, None], decoded)  # the rule page also mutes; nothing here is left to choose
         self.assertIn("https://notify.bezrabotnyi.com/admin/#/notification-rule/" + INCIDENT_ID,
                       [button.get("url") for button in buttons])
 
