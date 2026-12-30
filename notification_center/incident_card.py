@@ -169,7 +169,7 @@ def render(payload: Mapping[str, Any], codec: Any = None) -> tuple[str, dict[str
         for q in [payload.get('human_question'), *(payload.get('human_questions') or [])]))
     progress = payload.get('native_progress')
     working = isinstance(progress, Mapping) and progress.get('status') in {'running', 'busy', 'working'}
-    first = headline(incident, now, asks=asks, working=working) if len(members) < 2 else ''
+    first = headline(incident, now, asks=asks, working=working, phase=status == 'phase_changed') if len(members) < 2 else ''
     text = (first + '\n' if first else '') + 'Сервис: ' + service + '\n\n' + title
     if outcome.get('options'):
         text += '\n\n' + clip(sanitize_bounded_text(outcome['reason'], 4000), 1000)

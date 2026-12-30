@@ -4,7 +4,9 @@ import json
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
-from notification_center.incident_story import MAX_LINES, clip, headline, story
+from notification_center.incident_card import render
+from notification_center.incident_story import MAX_LINES, _named, clip, headline, story
+from notification_center.mini_app import view
 from test_owner_question_and_false_alarm import _sender, _telegram, questions
 from test_repair_pull_http import SESSION, api, diagnosed, incident  # noqa: F401  (fixture)
 
@@ -111,3 +113,40 @@ def test_the_brief_asks_the_owner_only_about_what_cannot_be_undone():
     text = repair_pull.prompt('diagnosis', {'project': 'demo', 'title': 'Disk full'})
     assert 'Never ask the owner about a step that can be undone' in text
     assert 'only for deletion, spending, a key change, a message to people' in text
+
+
+def resolve(center, inc, event_type):
+    with center._lock, center._connection:
+        center._connection.execute(
+            'INSERT INTO resolution_events(idempotency_key,event_id,project,recipient,dedup_key,payload_json,incident_id,created_at)'
+            " VALUES ('k','e','test','health','probe',?,?,?)", (json.dumps({'event_type': event_type}), inc, AT))
+        center._transition(inc, 'resolved', 'producer')
+
+
+def test_a_signal_that_only_changed_its_level_is_not_told_as_recovered(api):
+    center, _, inc, _ = asked(api)
+    resolve(center, inc, 'health.phase_changed')
+    text, _ = render(center.incident_card_payload(inc))
+    assert text.startswith('↕ Уровень сигнала изменился в ')
+    assert 'нова работает' not in text
+    assert view(center.incident_card_payload(inc), [], None, '', AT)['state'].startswith('↕ ')
+
+
+def test_a_choice_is_told_by_the_title_it_had_then():
+    plans = lambda title: [{'plan_id': 'repair', 'title': title}]
+    chosen = {'type': 'health.plan_selected', 'plan_id': 'repair'}
+    events = [{'at': 4, **chosen}, {'at': 3, 'type': 'health.plans_attached', 'plans': plans('Новый')},
+              {'at': 2, **chosen}, {'at': 1, 'type': 'health.plans_attached', 'plans': plans('Старый')}]
+    assert [e['title'] for e in _named(events) if e['type'] == chosen['type']] == ['Старый', 'Новый']
+
+
+def test_a_muted_source_still_loses_the_buttons_of_its_question(api):
+    center, _, inc, question = asked(api)
+    with center._lock, center._connection:
+        center._connection.execute('UPDATE deliveries SET status="sent",result_json=? WHERE id=?',
+                                   (json.dumps({'chat_id': '-1001', 'message_id': 18}), question['id']))
+    center.apply_telegram_action(inc, 'mute', 'telegram:1')
+    center._transition(inc, 'resolved', 'source:watchdog')
+    clears = lambda rows: [r for r in rows if json.loads(r['target_json'] or '{}').get('repair_question_clear')]
+    center.apply_telegram_action(inc, 'mute', 'telegram:1')  # a second mute cancels only what is new to the reader
+    assert len(clears(center.claim_due_deliveries(limit=20, channel_group='message'))) == 1

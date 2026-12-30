@@ -58,7 +58,8 @@ def view(payload: Mapping[str, Any], plans: list[Mapping[str, Any]], selection: 
     session = payload.get('ai_session') or payload.get('health_session') or {}
     return {
         'id': incident['id'], 'over': over, 'title': sanitize_bounded_text(incident.get('title'), 500),
-        'state': headline(incident, now, asks=asks, working=bool(session_url(session)) and not asks),
+        'state': headline(incident, now, asks=asks, working=bool(session_url(session)) and not asks,
+                          phase=(payload.get('health_outcome') or {}).get('status') == 'phase_changed'),
         'details': clip(sanitize_bounded_text(incident.get('body'), 4000), 1500),
         'question': clip(sanitize_bounded_text(question, 4000), 2000) if options else '',
         'options': options if asks else [o for o in options if o['chosen']], 'asks': asks,

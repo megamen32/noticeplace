@@ -22,6 +22,7 @@ _WORDS = {
     'health.work_finished': 'Агент закончил ремонт, жду проверку',
     'repair_not_done': 'Агент не смог починить',
     'incident_acknowledged': 'Вы прочитали',
+    'phase_changed': 'Уровень сигнала изменился, слежу дальше',
     'incident_off_watch': 'Снято с наблюдения по вашему решению',
 }
 
@@ -72,11 +73,14 @@ def story(events: Iterable[Mapping[str, Any]], now: float) -> list[str]:
     return [f'{clock(at, now)} {words}' for at, words in reversed(kept)]
 
 
-def headline(incident: Mapping[str, Any], now: float, *, asks: bool = False, working: bool = False) -> str:
+def headline(incident: Mapping[str, Any], now: float, *, asks: bool = False, working: bool = False,
+             phase: bool = False) -> str:
     if incident.get('kind', 'incident') != 'incident':
         return ''
     if incident.get('state') == 'resolved':
         at = clock(float(incident.get('resolved_at') or incident.get('updated_at') or now), now)
+        if phase:  # only this stage is closed, the signal itself goes on
+            return f'↕ Уровень сигнала изменился в {at}'
         return f'⏹ Снято с наблюдения в {at}' if is_off_watch(incident) else f'✅ Снова работает с {at}'
     if asks:
         return '❓ Нужен ваш выбор'
@@ -102,8 +106,12 @@ def _event(row: Mapping[str, Any]) -> dict[str, Any]:
 
 def _named(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """A choice is told by the title of its plan, not by its id."""
-    titles = {p.get('plan_id'): p.get('title') for e in events for p in (e.get('plans') or []) if isinstance(p, Mapping)}
-    return [{**e, 'title': titles.get(e['plan_id'])} if e['type'] == 'health.plan_selected' else e for e in events]
+    titles: dict[Any, Any] = {}
+    told = []
+    for event in sorted(events, key=lambda e: e['at']):
+        titles.update({p.get('plan_id'): p.get('title') for p in event.get('plans') or [] if isinstance(p, Mapping)})
+        told.append({**event, 'title': titles.get(event['plan_id'])} if event['type'] == 'health.plan_selected' else event)
+    return told
 
 
 def read(connection: Any, incident_id: str) -> list[dict[str, Any]]:
@@ -113,6 +121,10 @@ def read(connection: Any, incident_id: str) -> list[dict[str, Any]]:
         f"SELECT type,actor,payload_json,created_at FROM audit_events WHERE incident_id=? "
         f"AND type IN ({','.join('?' * len(wanted))}) ORDER BY created_at DESC LIMIT 100", (incident_id, *wanted)).fetchall()
     events = _named([_event(row) for row in rows])
+    phase = connection.execute("SELECT json_extract(payload_json,'$.event_type')='health.phase_changed' FROM resolution_events "
+                               "WHERE incident_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1", (incident_id,)).fetchone()
+    if phase and phase[0]:
+        events = [{**e, 'type': 'phase_changed'} if e['type'] == 'incident_resolved' else e for e in events]
     if connection.execute("SELECT 1 FROM sqlite_master WHERE name='repair_pull_claims'").fetchone():
         events += [{'at': row[0], 'type': 'repair_claimed'} for row in connection.execute(
             'SELECT c.created_at FROM repair_pull_claims c JOIN deliveries d ON d.id=c.delivery_id WHERE d.incident_id=?',
