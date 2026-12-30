@@ -60,6 +60,10 @@ def test_silent_source_incident_is_unique_and_closes_after_answer(tmp_path):
     assert 'Источник probe' in alert['title']
     assert '1' in alert['body']
 
+    assert close_silent_incidents(center._connection, now=1 + 2 * 86400) == 0
+    assert center._connection.execute(
+        "SELECT state FROM incidents WHERE event_type='health.source_silent'").fetchone()[0] == 'open'
+
     center._connection.execute("UPDATE incident_lifecycle SET verification_state='healthy', verification_due=NULL WHERE incident_id=?", (incident_id,))
     center._connection.commit()
     assert maintain_silent_sources(center, now=1 + 8 * 3600, limit=20)['closed'] == 1

@@ -237,6 +237,7 @@ def close_silent_incidents(connection: Any, *, now: float | None = None, batch_s
         for table in tables
     }
     protected = [
+        "COALESCE(i.event_type, '') = 'health.source_silent'",
         "EXISTS (SELECT 1 FROM incident_lifecycle l WHERE l.incident_id=i.id)",
         "EXISTS (SELECT 1 FROM deliveries d WHERE d.incident_id=i.id AND d.channel LIKE 'gptadmin.agent:%' "
         "AND d.status IN ('queued','claimed','sending','reconciliation_pending'))",
