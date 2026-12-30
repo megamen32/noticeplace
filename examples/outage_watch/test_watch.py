@@ -6,7 +6,9 @@ from unittest.mock import patch
 
 from notification_center.core import NotificationCenter
 from notification_center.http_api import build_handler
-from watch import decision, probe, tick
+from watch import decision, probe, remember, right_answer, tick
+
+import pytest
 
 
 def serve(handler):
@@ -96,3 +98,86 @@ def test_causes():
     assert decision(targets, ['a'])[0]=='critical'
     for failed in (['login'],['worker'],['a','b']):
         assert decision(targets, failed)[0]=='emergency'
+
+
+@pytest.mark.parametrize('expected, body, right', [
+    ({'dimensions': 3}, b'{"data":[{"embedding":[0.1,0.2,0.3]}]}', True),
+    ({'dimensions': 3}, b'{"data":[{"embedding":[0.1,0.2]}]}', False),
+    ({'dimensions': 3}, b'{"data":[{"embedding":[0,0,0]}]}', False),
+    ({'words': ['раз', 'два']}, '{"text":"Раз, два, три."}'.encode(), True),
+    ({'words': ['раз']}, b'{"text":""}', False),
+    ({'sound_bytes': 6}, b'RIFF12', True),
+    ({'sound_bytes': 6}, b'<html>', False),
+    ({'sound_bytes': 600}, b'RIFF12', False),
+])
+def test_an_answer_is_judged_by_its_content(expected, body, right):
+    assert right_answer(expected, body) is right
+
+
+def test_partial_failure_is_seen_only_with_a_longer_memory():
+    def misses(last, results):
+        history = {}
+        for ok in results:
+            history = remember(history, ['a'], [] if ok else ['a'], last)
+        return sum(history['a'])
+
+    every_third_fails = [True, True, False] * 3
+    assert misses(3, every_third_fails) == 1
+    assert misses(10, every_third_fails) == 3
+    assert misses(3, [False, False, False]) == 3
+
+
+def test_a_page_that_opens_does_not_hide_a_dead_model(tmp_path):
+    """30.12.2026: the front page answered 401, every request 502, and nobody was told."""
+    asked = []
+    model = {'alive': False}
+
+    class Service(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(401)
+            self.end_headers()
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers['Content-Length']))
+            asked.append((self.path, self.headers['Authorization'], self.headers['Content-Type'], body))
+            self.send_response(200 if model['alive'] else 502)
+            self.end_headers()
+            self.wfile.write(b'{"data":[{"embedding":[1,2]}],"text":"\xd1\x80\xd0\xb0\xd0\xb7"}')
+
+        def log_message(self, *_):
+            pass
+
+    server, thread, url = serve(Service)
+    scope = dict(project='test', max_severity='emergency', principal_id='watch')
+    center = NotificationCenter(tmp_path/'db', {'fixture': scope, 'verify': dict(
+        scope, incident_role='verifier', verification_sources=['embeddings'])})
+    center_server, center_thread, center_url = serve(build_handler(center, 'private', 'fixture-mcp'))
+    for name in ('fixture', 'verify', 'key'):
+        (tmp_path/name).write_text(name)
+    (tmp_path/'phrase.wav').write_bytes(b'RIFFsound')
+    embed = dict(url=url+'/v1/embeddings', token_file=tmp_path/'key', ask={'input': 'Привет'}, answer={'dimensions': 2})
+    hear = dict(url=url+'/v1/audio/transcriptions', upload=tmp_path/'phrase.wav', ask={'model': 'whisper-1'},
+                answer={'words': ['раз']})
+    cfg = dict(project='test', group='embeddings', center=center_url, token_file=tmp_path/'fixture',
+               verifier_file=tmp_path/'verify', targets={'Эмбеддинги': embed}, about='Где живёт: K3s')
+    try:
+        assert not probe(embed)
+        start = time.time()
+        with patch('time.time') as clock:
+            for seconds in range(0, 1800, 60):
+                clock.return_value = start + seconds
+                model['alive'] = seconds >= 600
+                tick(cfg, tmp_path/'state', telegram_base=url)
+                row = center._connection.execute('select severity,state,title,body from incidents').fetchone()
+                if seconds == 540:
+                    assert tuple(row) == ('critical', 'open', 'Сервис недоступен: Эмбеддинги',
+                                          'Затронуты: Эмбеддинги\nГде живёт: K3s')
+        assert row[1] == 'resolved'
+        assert asked[-1][:3] == ('/v1/embeddings', 'Bearer key', 'application/json')
+        assert probe(hear) and b'RIFFsound' in asked[-1][3] and b'whisper-1' in asked[-1][3]
+    finally:
+        for running, worker in ((server, thread), (center_server, center_thread)):
+            running.shutdown()
+            worker.join()
+            running.server_close()
+        center._connection.close()

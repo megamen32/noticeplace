@@ -11,6 +11,8 @@ import math
 import time
 import uuid
 
+from .source_silence import source_answered
+
 
 BUILTIN_DELIVERY_PROFILES = frozenset({'profile_emergency', 'profile_important', 'profile_log'})
 
@@ -278,6 +280,12 @@ def initialize(center):
         for name in ('verification_requested_at', 'verification_deadline'):
             if name not in columns:
                 center._connection.execute('ALTER TABLE incident_lifecycle ADD COLUMN ' + name + ' REAL')
+        if 'last_check_at' not in columns:
+            center._connection.execute('ALTER TABLE incident_lifecycle ADD COLUMN last_check_at REAL')
+            # Earlier answers left a receipt but no time; the next request was
+            # made at that moment, so nobody looks silent because of the upgrade.
+            center._connection.execute('UPDATE incident_lifecycle SET last_check_at=verification_requested_at '
+                                       'WHERE last_check_receipt_json IS NOT NULL')
         # A sustained recovery is counted per episode: the streak of healthy
         # observations and the window it belongs to.
         for name in ('healthy_streak', 'healthy_since', 'healthy_last'):
@@ -285,6 +293,7 @@ def initialize(center):
                 center._connection.execute('ALTER TABLE incident_lifecycle ADD COLUMN ' + name + (
                     ' INTEGER NOT NULL DEFAULT 0' if name == 'healthy_streak' else ' REAL'))
         center._connection.execute('CREATE INDEX IF NOT EXISTS incident_lifecycle_deadline ON incident_lifecycle(verification_state,verification_deadline)')
+        center._connection.execute('CREATE INDEX IF NOT EXISTS incident_lifecycle_source ON incident_lifecycle(source_id)')
         # Upgrade existing accepted receipts without replaying a delivery. A
         # previously queued continuation retains its exact original operation.
         # Pick the final receipt before paging: updating the lifecycle nonce
@@ -844,14 +853,15 @@ def _accept_check(center, token, incident_id, key, body, row, encoded):
     pending = state != 'healthy' or not confirmed
     next_state = RECOVERY_VERIFICATION_STATE if (state == 'healthy' and pending) else state
     center._connection.execute("""UPDATE incident_lifecycle SET verification_state=?,verification_due=?,
-      request_id=?,continuation_json=?,last_check_receipt_json=?,
+      request_id=?,continuation_json=?,last_check_receipt_json=?,last_check_at=?,
       verification_requested_at=?,verification_deadline=? WHERE incident_id=?""",
       (next_state,now+60 if pending else None,
        'check_' + uuid.uuid4().hex if pending else row['request_id'],
        json.dumps(continuation,sort_keys=True) if continuation else None,
-       json.dumps(receipt,sort_keys=True),now if pending else row['verification_requested_at'],
+       json.dumps(receipt,sort_keys=True),now,now if pending else row['verification_requested_at'],
        now+60+VERIFICATION_TTL_SECONDS if pending else row['verification_deadline'],incident_id))
     center._connection.execute('INSERT INTO incident_check_receipts VALUES (?,?,?,?)',(key,row['request_id'],encoded,json.dumps(result,sort_keys=True)))
     if previous_receipt.get('result', {}).get('observed_state') != state:
         center._audit(incident_id,'health.source_check',principal(center,token),{**result,'evidence_refs':center._health_value(body.get('evidence_refs') or [])})
+    source_answered(center, str(row['source_id'] or ''), now)
     return result

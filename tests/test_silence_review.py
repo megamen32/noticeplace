@@ -52,7 +52,7 @@ def test_returning_signal_never_joins_a_silently_closed_card_family(center):
 
 
 def test_silent_close_cancels_unsent_deliveries_and_reserve_refuses_closed_incident(center):
-    incident = created_days_ago(center, 8)
+    incident = created_days_ago(center, 15)
     queued = center._connection.execute(
         "SELECT count(*) FROM deliveries WHERE incident_id=? AND status='queued'", (incident,)).fetchone()[0]
     assert queued
@@ -92,7 +92,7 @@ def test_work_finished_after_silent_close_returns_terminal_result(tmp_path):
 
 
 def test_acknowledge_is_not_a_new_signal(center):
-    incident = created_days_ago(center, 8)
+    incident = created_days_ago(center, 15)
     center.acknowledge(incident, 'owner')
     overview = console_overview(center, now=time.time())['open_incident_overview']
     assert incident not in [row['id'] for row in overview['broken']]
@@ -101,7 +101,7 @@ def test_acknowledge_is_not_a_new_signal(center):
 
 
 def test_repeat_is_a_new_signal_for_silence(center):
-    incident = created_days_ago(center, 8)
+    incident = created_days_ago(center, 15)
     center.create_event('p', 'again', dict(EVENT))
     assert close_silent_incidents(center._connection, now=time.time()) == 0
     assert state(center, incident) == 'open'
@@ -146,17 +146,17 @@ def agent_job(center, incident, created_at):
     return delivery
 
 
-def test_running_agent_job_holds_silence_until_its_time_limit(center):
-    incident = created_days_ago(center, 8)
+def test_running_agent_job_is_never_closed_by_age(center):
+    incident = created_days_ago(center, 15)
     agent_job(center, incident, time.time() - 3600)
     assert close_silent_incidents(center._connection, now=time.time()) == 0
     assert state(center, incident) == 'open'
-    stale = created_days_ago(center, 8, key='stale', event=dict(EVENT, dedup_key='stale'))
+    stale = created_days_ago(center, 15, key='stale', event=dict(EVENT, dedup_key='stale'))
     agent_job(center, stale, time.time() - 2 * DAY)
     with center._connection:
         center._connection.execute("DELETE FROM runtime_settings WHERE key='incident_silence_cursor'")
-    assert close_silent_incidents(center._connection, now=time.time()) == 1
-    assert state(center, stale) == 'closed_silent'
+    assert close_silent_incidents(center._connection, now=time.time()) == 0
+    assert state(center, stale) == 'open'
 
 
 class _Racing:
@@ -190,7 +190,7 @@ class _Rows:
 
 
 def test_signal_between_read_and_write_keeps_incident_open(center):
-    incident = created_days_ago(center, 8)
+    incident = created_days_ago(center, 15)
     racing = _Racing(center._connection, lambda: center.create_event('p', 'race', dict(EVENT)))
     assert close_silent_incidents(racing, now=time.time()) == 0
     assert racing.fired

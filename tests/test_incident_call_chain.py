@@ -123,15 +123,19 @@ class ChainTests(unittest.TestCase):
             with self.center._connection:
                 self.center._connection.execute(
                     "INSERT INTO push_subscriptions VALUES ('device-1','me','https://push.example/x','{}',1)")
-            first = self.start()
+            first = self.start(event=dict(self.event, severity='emergency'))
             first_keys = {r[0] for r in self.center._connection.execute(
                 'SELECT delivery_key FROM deliveries WHERE incident_id=?', (first,))}
             self.assertIn(f'{first}:telegram.main:initial', first_keys)
             with self.center._connection:
+                self.center._connection.execute(
+                    "UPDATE deliveries SET status='cancelled' WHERE incident_id=? AND channel='matrix.call'",
+                    (first,),
+                )
                 self.center._connection.execute('UPDATE incidents SET updated_at=1,last_signal_at=1 WHERE id=?', (first,))
-            self.assertEqual(1, close_silent_incidents(self.center._connection, now=1 + 8 * 86400))
+            self.assertEqual(1, close_silent_incidents(self.center._connection, now=1 + 15 * 86400))
             self.assertEqual('closed_silent', self.center.get_incident(first)['state'])
-            second = self.start(key='after-silence')
+            second = self.start(event=dict(self.event, severity='emergency'), key='after-silence')
         self.assertNotEqual(first, second)
         self.assertEqual('closed_silent', self.center.get_incident(first)['state'])
         fresh = self.center.get_incident(second)

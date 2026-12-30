@@ -55,8 +55,11 @@ class MaintenanceClock:
         from .incident_lifecycle import expire_verification_requests
         from .maintenance_expiry import maintain_expiry
         from .retention import RetentionWorker, close_silent_incidents
+        from .source_silence import maintain_silent_sources
         db = center._connection
         expire_verification_requests(center, limit=20)
+        with center._lock:
+            maintain_silent_sources(center)
         with center._lock:
             close_silent_incidents(db, batch_size=100)
         with center._lock:

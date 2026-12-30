@@ -7,24 +7,37 @@ from collections import defaultdict
 from typing import Any, Mapping, Sequence
 
 DAY = 86400.0
-DEFAULT_INCIDENT_SILENCE = 7 * DAY
-DEFAULT_NOTICE_LIFETIME = DAY
+SOURCE_RETIRED_AFTER = 14 * DAY
+SOURCE_RETIRED_NOTE = "Источник больше не работает, проверить некому"
+SEVERITY_SILENCE_SECONDS = {
+    "debug": DAY, "info": DAY, "notice": DAY,
+    "important": 3 * DAY, "critical": 14 * DAY, "emergency": 14 * DAY,
+}
 
 
-def incident_end(incident: Mapping[str, Any], *, now: float,
-                 incident_silence: float = DEFAULT_INCIDENT_SILENCE,
-                 notice_lifetime: float = DEFAULT_NOTICE_LIFETIME) -> str | None:
+def incident_silence_seconds(severity: Any) -> float:
+    """Return the age after which an unowned incident may close silently."""
+    return SEVERITY_SILENCE_SECONDS.get(str(severity or "").lower(), DAY)
+
+
+def source_retired(last_activity: Any, now: float) -> bool:
+    """A source with no event and no check answer for 14 days is gone."""
+    try:
+        return last_activity is not None and float(now) - float(last_activity) >= SOURCE_RETIRED_AFTER
+    except (TypeError, ValueError):
+        return False
+
+
+def incident_end(incident: Mapping[str, Any], *, now: float) -> str | None:
     """Return a closure reason; ``затихло`` is deliberately not repaired."""
     if str(incident.get("state") or "") not in {"open", "acknowledged", "snoozed"}:
         return None
     if str(incident.get("source_health") or "").lower() == "healthy":
         return "resolved"
-    if incident.get("agent_running") or str(incident.get("severity") or "").lower() == "emergency":
+    if incident.get("agent_running"):
         return None
     last_signal = _last_signal(incident) or float(now)
-    one_time = (str(incident.get("kind") or "").lower() != "incident"
-                and str(incident.get("severity") or "").lower() not in URGENT)
-    lifetime = float(notice_lifetime if one_time else incident_silence)
+    lifetime = incident_silence_seconds(incident.get("severity"))
     return "затихло" if float(now) - last_signal >= lifetime else None
 
 
@@ -39,21 +52,8 @@ def _similar_title(title: Any) -> str:
 OPEN_STATES = ("open", "acknowledged", "snoozed")
 URGENT = ("critical", "emergency")
 DEFAULT_BROKEN_WINDOW = DAY
-ONE_TIME_WORDS = frozenset({"ban", "message", "report", "notice"})
 QUIET_NOTE = "давно не повторялось"
 PAGE = 100
-
-
-def is_one_time_notice(event_type: Any, severity: Any) -> bool:
-    """A one-time notice ends its name with a whole notice word; urgent signals never are.
-
-    Only the last part counts: ``chat.message`` is a notice, while
-    ``message_delivery_failed`` names a failure and ``urban`` is another word.
-    """
-    if str(severity or "").lower() in URGENT:
-        return False
-    parts = [part for part in re.split(r"[._:\-]+", str(event_type or "").casefold()) if part]
-    return bool(parts) and parts[-1] in ONE_TIME_WORDS
 
 
 def broken_window_seconds(connection: Any) -> float:
