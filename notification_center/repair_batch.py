@@ -118,7 +118,9 @@ def release_left_behind(db, now: float) -> None:
     for row in db.execute('''SELECT DISTINCT m.lead_incident FROM repair_pull_members m
             JOIN incidents i ON i.id=m.lead_incident WHERE i.state NOT IN ('open','acknowledged','snoozed')
             AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.incident_id=m.lead_incident AND d.status='sending'
-                            AND d.channel LIKE 'gptadmin.agent:%')''').fetchall():
+                            AND d.channel LIKE 'gptadmin.agent:%')
+            AND NOT EXISTS (SELECT 1 FROM repair_pull_leases l JOIN deliveries d ON d.id=l.delivery_id
+                            WHERE d.incident_id=m.lead_incident AND l.report_json IS NOT NULL AND l.applied_at IS NULL)''').fetchall():
         release(db, row[0], now)
 
 

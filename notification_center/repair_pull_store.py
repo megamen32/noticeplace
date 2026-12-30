@@ -113,7 +113,10 @@ def _job(center, row, lease) -> dict[str, Any]:
         selected = center.latest_health_selection(row['incident_id']) or {}
         plan_id = str(selected.get('plan_id') or row['delivery_key'].rsplit(':plan:', 1)[-1])
         title = next((o['title'] for o in (diagnosis or {}).get('options', []) if o['id'] == plan_id), plan_id)
+        selected_option = next((o for o in (diagnosis or {}).get('options', []) if o['id'] == plan_id), {})
         plan = job['plan'] = {'id': plan_id, 'title': title}
+        if selected_option.get('off_watch') is True:
+            plan['off_watch'] = True
     if job_kind == 'continuation':
         continuation = job['continuation'] = {k: v for k, v in (target.get('source_check_continuation') or {}).items()
                                               if k in ('session_id', 'harness', 'attempt_id', 'evidence_refs')}
@@ -276,8 +279,19 @@ def report(center, worker, job_id: str, body: Mapping[str, Any], now: float | No
     stored = json.dumps({k: v for k, v in parsed.items() if k != 'session'}, sort_keys=True, ensure_ascii=False)
     with center._lock, db:
         row, lease = _held(center, worker, job_id, key)
+        if parsed['outcome'] == 'off_watch':
+            _validate_off_watch(center, row)
         repeated = lease['report_json'] is not None
-        if repeated and lease['report_json'] != stored:
+        prior = lease['report_json']
+        if repeated:
+            try:
+                prior_report = json.loads(prior)
+            except (TypeError, json.JSONDecodeError):
+                prior_report = None
+            if isinstance(prior_report, dict) and 'covers_all' not in prior_report:
+                prior_report['covers_all'] = False
+                prior = json.dumps(prior_report, sort_keys=True, ensure_ascii=False)
+        if repeated and prior != stored:
             raise LeaseLost('a different report was already recorded')
         if not repeated:
             _running(db, row, lease, now)
@@ -319,7 +333,7 @@ def _carry_out(center, job_id: str, now: float) -> None:
     with center._lock:
         others = batch.members(db, row['incident_id'])
         parsed = {**parsed, 'summary': batch.shared_summary(parsed['summary'], batch.titles(db, others))}
-    _apply(center, row, effect, parsed, link, lease['worker'])
+    _apply(center, row, effect, parsed, link, lease['worker'], others)
     if effect == 'finish':
         for incident_id in others:
             _finish_member(center, row, incident_id, parsed, link, lease['worker'])
@@ -372,11 +386,62 @@ def finish_cut_off_reports(center, now: float) -> int:
     return len(jobs)
 
 
-def _apply(center, row, effect: str, parsed, link, worker) -> None:
+def _validate_off_watch(center, row) -> None:
+    """Only the owner's recorded plan choice may end monitoring from a report."""
+    selected = center.latest_health_selection(row['incident_id']) or {}
+    plan_id = str(selected.get('plan_id') or '')
+    expected = str(row['delivery_key'].rsplit(':plan:', 1)[-1])
+    if selected.get('trusted_source') != 'telegram_button':
+        raise rule.Invalid('off_watch requires an owner-selected plan')
+    if not plan_id or plan_id != expected:
+        raise rule.Invalid('off_watch requires the selected repair plan')
+    diagnosis = _latest_diagnosis(center._connection, row['incident_id']) or {}
+    if not rule.plan_allows_off_watch(diagnosis.get('options', []), expected):
+        raise rule.Invalid('selected plan does not allow off_watch')
+
+
+def _dismiss_repair_question(center, incident_id: str, job_id: str, now: float) -> None:
+    """Edit a delivered plan question in place; queued questions are cancelled."""
+    db = center._connection
+    row = db.execute("SELECT * FROM deliveries WHERE incident_id=? AND channel='telegram.main' AND delivery_key LIKE '%:telegram.main:repair.question:%' ORDER BY created_at DESC LIMIT 1",
+                     (incident_id,)).fetchone()
+    if row is None:
+        return
+    if row['status'] in ('queued', 'claimed'):
+        db.execute("UPDATE deliveries SET status='cancelled', last_error=?, updated_at=? WHERE id=?",
+                   ('off watch selected', now, row['id']))
+        return
+    if row['status'] in ('sending', 'reconciliation_pending'):
+        try:
+            target = json.loads(row['target_json'] or '{}')
+        except json.JSONDecodeError:
+            target = {}
+        if not isinstance(target, dict):
+            target = {}
+        target['repair_question_clear_job_id'] = job_id
+        db.execute("UPDATE deliveries SET target_json=?, updated_at=? WHERE id=? AND status=?",
+                   (json.dumps(target, sort_keys=True), now, row['id'], row['status']))
+        return
+    try:
+        receipt = json.loads(row['result_json'] or '{}')
+    except json.JSONDecodeError:
+        return
+    if not isinstance(receipt, Mapping) or not receipt.get('chat_id') or not receipt.get('message_id'):
+        return
+    db.execute("UPDATE deliveries SET status='cancelled', last_error=?, updated_at=? WHERE id=?",
+               ('off watch selected', now, row['id']))
+    target = {'incident_card': {'chat_id': str(receipt['chat_id']), 'message_id': int(receipt['message_id'])},
+              'health_outcome': {'status': 'resolved'}, 'owner_question': True,
+              'repair_question_clear': True, 'plain_after_refusal': True}
+    center._schedule_delivery(incident_id, 'telegram.main', f'repair.question.clear:{job_id}', now, target)
+
+
+def _apply(center, row, effect: str, parsed, link, worker, others=()) -> None:
     incident_id = row['incident_id']
     if effect == 'plans':
         center.record_health_update(incident_id, f"repair-pull:{row['id']}:plans", 'health.plans_attached',
-                                    {'plans': [{'plan_id': o['id'], 'title': o['title']} for o in parsed['options']],
+                                     {'plans': [{'plan_id': o['id'], 'title': o['title'], **({'off_watch': True} if o.get('off_watch') is True else {})}
+                                                for o in parsed['options']],
                                      'summary': parsed['summary']}, actor='repair-worker')
         from .repair_loop import ask
         with center._lock, center._connection:
@@ -390,6 +455,19 @@ def _apply(center, row, effect: str, parsed, link, worker) -> None:
             if 'health source incident' not in str(error):
                 raise
             # No source check exists: the card says so and the signal decides.
+        return
+    if effect == 'off_watch':
+        from .off_watch import close
+        selected = center.latest_health_selection(row['incident_id']) or {}
+        actor = str(selected.get('actor') or '')
+        with center._lock, center._connection:
+            _dismiss_repair_question(center, row['incident_id'], row['id'], time.time())
+            close(center, row['incident_id'], 'owner:' + actor)
+            joined = others if parsed.get('covers_all') is True else ()
+            for incident_id in joined:
+                close(center, incident_id, 'owner:' + actor)
+            if not joined and others:
+                batch.release(center._connection, row['incident_id'], time.time())
         return
     from .repair_loop import notify
     with center._lock, center._connection:

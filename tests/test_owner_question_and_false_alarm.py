@@ -14,7 +14,8 @@ from notification_center.incident_lifecycle import expire_verification_requests
 from notification_center.telegram_interactions import TelegramInteractionPoller
 from test_repair_pull_http import SESSION, api, diagnosed, incident  # noqa: F401  (fixture)
 
-OPTIONS = [{'id': 'restore', 'title': 'Восстановить сервис'}, {'id': 'retire', 'title': 'Снять с наблюдения'}]
+OPTIONS = [{'id': 'restore', 'title': 'Восстановить сервис'},
+           {'id': 'retire', 'title': 'Снять с наблюдения', 'off_watch': True}]
 
 
 def questions(center, inc):
@@ -58,6 +59,39 @@ def test_options_arrive_once_as_a_new_message_with_buttons(api):
     assert 'Нет слушающего процесса' in data['text'] and 'Нужен ваш выбор' in data['text']
     buttons = [b['text'] for line in json.loads(data['reply_markup'])['inline_keyboard'] for b in line]
     assert buttons[:2] == [o['title'] for o in OPTIONS]
+
+
+def test_off_watch_edits_the_separate_question_without_buttons(api):
+    center, call, _ = api
+    inc = incident(center)
+    path, body = diagnosed(call, options=OPTIONS, summary='Проверил общий узел', session=SESSION)
+    assert call(path + '/report', body)[0] == 200
+    question, = questions(center, inc)
+    with center._lock, center._connection:
+        center._connection.execute(
+            'UPDATE deliveries SET status="sent", result_json=? WHERE id=?',
+            (json.dumps({'chat_id': '-1001', 'message_id': 18}), question['id']))
+    center.select_health_plan(inc, 'owner-choice', 'retire', 'telegram:42', trusted=True)
+    repair = call('/v1/repair-jobs/claim', {'request_key': 'off-question'})[1]['job']
+    status, report = call(f"/v1/repair-jobs/{repair['job_id']}/report", {
+        'request_key': 'off-question', 'outcome': 'off_watch', 'summary': 'Снял с наблюдения',
+    })
+    assert status == 200 and report['effect'] == 'off_watch', report
+    clear = center._connection.execute(
+        "SELECT * FROM deliveries WHERE delivery_key=?", (f'{inc}:telegram.main:repair.question.clear:{repair["job_id"]}',)
+    ).fetchone()
+    assert clear is not None and clear['status'] == 'queued'
+
+    sent = []
+    def telegram(request, timeout=None):
+        sent.append((request.full_url.rsplit('/', 1)[1], {k: v[0] for k, v in parse_qs(request.data.decode()).items()}))
+        answer = BytesIO(json.dumps({'ok': True, 'result': {'message_id': 18, 'chat': {'id': -1001}}}).encode())
+        answer.status = 200
+        return answer
+    with patch('urllib.request.urlopen', telegram):
+        _sender(center).send(center.delivery_payload(clear))
+    assert sent[0][0] == 'editMessageText'
+    assert json.loads(sent[0][1]['reply_markup'])['inline_keyboard'] == []
 
 
 def test_a_session_that_ran_and_failed_is_no_launch_failure(api):
