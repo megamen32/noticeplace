@@ -26,8 +26,8 @@ class IncidentCardHumanCopyTests(unittest.TestCase):
     def test_open_incident_leads_with_service_and_problem_without_placeholders(self):
         text, _ = render(incident_payload())
 
-        self.assertEqual("Сервис: Fleet Health", text.splitlines()[0])
-        self.assertEqual("Критично: Сервер перегружен", text.splitlines()[2])
+        self.assertEqual("Сервис: Fleet Health", text.splitlines()[1])
+        self.assertEqual("Критично: Сервер перегружен", text.splitlines()[3])
         self.assertIn("На узле 100 закончилась память.", text)
         self.assertNotIn("Исполнитель не указан", text)
         self.assertNotIn("Диагностика: запуск исполнителя", text)
@@ -63,7 +63,7 @@ class IncidentCardHumanCopyTests(unittest.TestCase):
 
         text, keyboard = render(payload, Codec())
 
-        self.assertEqual("Сервис: Fleet Health", text.splitlines()[0])
+        self.assertEqual("Сервис: Fleet Health", text.splitlines()[1])
         self.assertIn("Аварийная ситуация", text)
         self.assertIn("Вопрос помощника: Переключить маршрут на резервный?", text)
         self.assertIn("Ответьте на эту карточку сообщением или по телефону.", text)

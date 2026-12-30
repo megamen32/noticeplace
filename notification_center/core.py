@@ -4379,6 +4379,8 @@ class NotificationCenter:
                     "AND COALESCE(json_extract(target_json, '$.health_outcome.status'), '') NOT IN ('resolved', 'recovered')",
                     (now, incident_id),
                 )
+                from .repair_pull_store import dismiss_repair_questions
+                dismiss_repair_questions(self, incident_id, now)
             else:
                 self._connection.execute("UPDATE incidents SET state = ?, snoozed_until = ?, updated_at = ? WHERE id = ?", (state, snoozed_until, now, incident_id))
             self._audit(incident_id, f"incident_{state}", actor, {"snoozed_until": snoozed_until})
@@ -7106,6 +7108,8 @@ class NotificationCenter:
         identity = self.latest_execution_identity(str(incident["id"]))
         if identity is not None:
             payload["execution_identity"] = identity
+        from .incident_story import read as read_story
+        payload['story'] = read_story(self._connection, str(incident['id']))
         confirmed_card = self.original_telegram_card(str(incident["id"]))
         choice_presentation = self._latest_choice_event(str(incident["id"]))
         if choice_presentation is not None:
@@ -7144,7 +7148,8 @@ class NotificationCenter:
                     if confirmed_card is not None and not target.get('owner_question'):
                         target["incident_card"] = confirmed_card
                 if isinstance(target.get("health_outcome"), dict):
-                    payload["health_outcome"] = self._health_value(target["health_outcome"])
+                    from .incident_story import outcome_text
+                    payload["health_outcome"] = {**self._health_value(target["health_outcome"]), **outcome_text(target["health_outcome"])}
                 if isinstance(target.get("health_session"), dict):
                     payload["health_session"] = self._health_value(target["health_session"])
         if confirmed_card is not None and not (payload.get('target') or {}).get('owner_question'):

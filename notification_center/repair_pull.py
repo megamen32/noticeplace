@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping
 
+from .incident_story import clip
+
 DIAGNOSIS = 'gptadmin.agent:health-diagnosis'
 REMEDIATION = 'gptadmin.agent:health-remediation'
 CHANNELS = (DIAGNOSIS, REMEDIATION)
@@ -29,7 +31,7 @@ class Invalid(ValueError):
 
 def _text(value: Any, limit: int) -> str:
     text = ' '.join(str(value or '').split())
-    return text[:limit]
+    return clip(text, limit)
 
 
 def request_key(body: Mapping[str, Any]) -> str:
@@ -64,7 +66,7 @@ def report(body: Mapping[str, Any]) -> dict[str, Any]:
     outcome = body.get('outcome')
     if outcome not in OUTCOMES:
         raise Invalid('outcome must be done, not_done, needs_owner or off_watch')
-    summary = _text(body.get('summary'), 500)
+    summary = _text(body.get('summary'), 900)
     if not summary:
         raise Invalid('summary is required')
     raw = body.get('options') or []

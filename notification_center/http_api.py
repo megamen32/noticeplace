@@ -615,7 +615,7 @@ class TelegramSender:
         if isinstance(message.get('chat'), dict) and str(message['chat'].get('id')) != str(destination['chat_id']):
             raise RuntimeError('Telegram returned a different chat identity')
         receipt: dict[str, Any] = {
-            "card_projection": projection,
+            "card_projection": None if (payload.get('target') or {}).get('owner_question') else projection,
             "message_id": message_id,
             "chat_id": str(message.get("chat", {}).get("id") or destination["chat_id"]) if isinstance(message.get("chat"), dict) else destination["chat_id"],
         }
@@ -1535,7 +1535,7 @@ class DeliveryWorker:
                     from .incident_card import render, projection_key
                     owner = self._center.get_incident(self._center.telegram_card_owner(str(payload['incident']['id']))) or {}
                     text, keyboard = render(payload, getattr(self._telegram, '_action_codec', None))
-                    card = None if delivery['delivery_key'].endswith(':calls-missed') else (payload.get('target') or {}).get('incident_card')
+                    card = None if delivery['delivery_key'].endswith(':calls-missed') or (payload.get('target') or {}).get('owner_question') else (payload.get('target') or {}).get('incident_card')
                     from .telegram_cleanup import should_delete
                     if card and not should_delete(self._center, payload) and not payload.get('health_plans') and owner.get('telegram_card_projection') == projection_key(text, keyboard):
                         self._center.complete_delivery(delivery['id'], 'sent', claimed_at=delivery.get('claimed_at'), attempt=delivery.get('attempt'),

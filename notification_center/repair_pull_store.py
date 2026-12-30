@@ -16,6 +16,7 @@ from typing import Any, Mapping
 
 from . import repair_batch as batch
 from . import repair_pull as rule
+from .incident_story import clip
 
 _LOG = logging.getLogger(__name__)
 
@@ -327,7 +328,7 @@ def _carry_out(center, job_id: str, now: float) -> None:
         if link:
             receipt['agent_receipt'] = {'session_id': link['id'], 'harness': link['harness'], 'project': row['project']}
         center.complete_delivery(job_id, 'failed' if effect == 'stop' else 'sent',
-                                 None if effect != 'stop' else 'Ремонт не завершён: ' + parsed['summary'][:200],
+                                 None if effect != 'stop' else 'Ремонт не завершён: ' + clip(parsed['summary'], 200),
                                  claimed_at=row['claimed_at'], attempt=row['attempt'], result=receipt,
                                  schedule_failure_neighbours=False)
     with center._lock:
@@ -400,40 +401,26 @@ def _validate_off_watch(center, row) -> None:
         raise rule.Invalid('selected plan does not allow off_watch')
 
 
-def _dismiss_repair_question(center, incident_id: str, job_id: str, now: float) -> None:
-    """Edit a delivered plan question in place; queued questions are cancelled."""
+def dismiss_repair_questions(center, incident_id: str, now: float) -> None:
+    """The incident is over: every question of its repair is withdrawn, a delivered one edited in place."""
     db = center._connection
-    row = db.execute("SELECT * FROM deliveries WHERE incident_id=? AND channel='telegram.main' AND delivery_key LIKE '%:telegram.main:repair.question:%' ORDER BY created_at DESC LIMIT 1",
-                     (incident_id,)).fetchone()
-    if row is None:
-        return
-    if row['status'] in ('queued', 'claimed'):
-        db.execute("UPDATE deliveries SET status='cancelled', last_error=?, updated_at=? WHERE id=?",
-                   ('off watch selected', now, row['id']))
-        return
-    if row['status'] in ('sending', 'reconciliation_pending'):
+    for row in db.execute("SELECT * FROM deliveries WHERE incident_id=? AND channel='telegram.main' AND status!='cancelled' "
+                          "AND delivery_key LIKE '%:telegram.main:repair.question:%'", (incident_id,)).fetchall():
         try:
-            target = json.loads(row['target_json'] or '{}')
+            target, receipt = json.loads(row['target_json'] or '{}'), json.loads(row['result_json'] or '{}')
         except json.JSONDecodeError:
-            target = {}
-        if not isinstance(target, dict):
-            target = {}
-        target['repair_question_clear_job_id'] = job_id
-        db.execute("UPDATE deliveries SET target_json=?, updated_at=? WHERE id=? AND status=?",
-                   (json.dumps(target, sort_keys=True), now, row['id'], row['status']))
-        return
-    try:
-        receipt = json.loads(row['result_json'] or '{}')
-    except json.JSONDecodeError:
-        return
-    if not isinstance(receipt, Mapping) or not receipt.get('chat_id') or not receipt.get('message_id'):
-        return
-    db.execute("UPDATE deliveries SET status='cancelled', last_error=?, updated_at=? WHERE id=?",
-               ('off watch selected', now, row['id']))
-    target = {'incident_card': {'chat_id': str(receipt['chat_id']), 'message_id': int(receipt['message_id'])},
-              'health_outcome': {'status': 'resolved'}, 'owner_question': True,
-              'repair_question_clear': True, 'plain_after_refusal': True}
-    center._schedule_delivery(incident_id, 'telegram.main', f'repair.question.clear:{job_id}', now, target)
+            continue
+        if row['status'] in ('sending', 'reconciliation_pending'):  # its message is known only later
+            db.execute('UPDATE deliveries SET target_json=?, updated_at=? WHERE id=?',
+                       (json.dumps({**target, 'repair_question_clear_job_id': row['id']}, sort_keys=True), now, row['id']))
+            continue
+        db.execute("UPDATE deliveries SET status='cancelled', last_error='incident closed', updated_at=? WHERE id=?",
+                   (now, row['id']))
+        if row['status'] == 'sent' and receipt.get('chat_id') and receipt.get('message_id'):
+            center._schedule_delivery(incident_id, 'telegram.main', f"repair.question.clear:{row['id']}", now, {
+                'incident_card': {'chat_id': str(receipt['chat_id']), 'message_id': int(receipt['message_id'])},
+                'health_outcome': {'status': 'resolved'}, 'owner_question': True,
+                'repair_question_clear': True, 'plain_after_refusal': True})
 
 
 def _apply(center, row, effect: str, parsed, link, worker, others=()) -> None:
@@ -461,7 +448,6 @@ def _apply(center, row, effect: str, parsed, link, worker, others=()) -> None:
         selected = center.latest_health_selection(row['incident_id']) or {}
         actor = str(selected.get('actor') or '')
         with center._lock, center._connection:
-            _dismiss_repair_question(center, row['incident_id'], row['id'], time.time())
             close(center, row['incident_id'], 'owner:' + actor)
             joined = others if parsed.get('covers_all') is True else ()
             for incident_id in joined:

@@ -147,7 +147,7 @@ def test_owner_off_watch_report_closes_without_source_check_or_failure(api):
     ).fetchone()
     assert question['status'] == 'cancelled'
     clear = center._connection.execute(
-        "SELECT * FROM deliveries WHERE incident_id=? AND delivery_key LIKE ?", (inc, '%:repair.question.clear:' + repair['job_id'])
+        "SELECT * FROM deliveries WHERE incident_id=? AND delivery_key LIKE ?", (inc, '%:repair.question.clear:%')
     ).fetchone()
     assert clear is not None
     from notification_center.incident_card import render
@@ -250,13 +250,13 @@ def test_sending_repair_question_clears_after_receipt(api):
     question = center._connection.execute("SELECT * FROM deliveries WHERE incident_id=? AND delivery_key LIKE '%:repair.question:%'", (inc,)).fetchone()
     with center._connection:
         center._connection.execute("UPDATE deliveries SET status='sending', claimed_at=1, attempt=1 WHERE id=?", (question['id'],))
-    from notification_center.repair_pull_store import _dismiss_repair_question
-    _dismiss_repair_question(center, inc, repair['job_id'], time.time())
+    from notification_center.repair_pull_store import dismiss_repair_questions
+    dismiss_repair_questions(center, inc, time.time())
     center.complete_delivery(question['id'], 'reconciliation_pending', claimed_at=1, attempt=1,
                              result={'status': 'unknown'})
     center.complete_delivery(question['id'], 'sent', reconciliation=True,
                              result={'chat_id': 'chat-1', 'message_id': 9})
-    assert center._connection.execute("SELECT 1 FROM deliveries WHERE delivery_key LIKE ?", (f"%:repair.question.clear:{repair['job_id']}",)).fetchone()
+    assert center._connection.execute("SELECT 1 FROM deliveries WHERE delivery_key LIKE ?", (f"%:repair.question.clear:{question['id']}",)).fetchone()
 
 
 def test_same_request_key_returns_the_same_job(api):

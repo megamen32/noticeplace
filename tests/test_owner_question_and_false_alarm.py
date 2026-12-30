@@ -78,7 +78,7 @@ def test_off_watch_edits_the_separate_question_without_buttons(api):
     })
     assert status == 200 and report['effect'] == 'off_watch', report
     clear = center._connection.execute(
-        "SELECT * FROM deliveries WHERE delivery_key=?", (f'{inc}:telegram.main:repair.question.clear:{repair["job_id"]}',)
+        "SELECT * FROM deliveries WHERE delivery_key LIKE ?", (f'{inc}:telegram.main:repair.question.clear:%',)
     ).fetchone()
     assert clear is not None and clear['status'] == 'queued'
 

@@ -4,11 +4,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 import urllib.parse
 from typing import Any, Mapping
 
 from .health_workflow import sanitize_bounded_text
 from .human_request_original import truncate_utf16
+from .incident_story import HEADING, clip, headline, story
 from .off_watch import NOTE, is_off_watch
 
 CARD_SETTINGS = {
@@ -65,10 +67,11 @@ def controls(codec: Any, incident: Mapping[str, Any], session: Any = None, *, ex
         rows.append([{'text': '✅ ИИ запущен', 'url': url}])
     elif incident.get('kind', 'incident') == 'incident' and incident.get('state') != 'resolved':
         rows.append([{'text': 'Исправить через ИИ', 'callback_data': codec.encode('ai', incident_id)}])
-    muted = bool(incident.get('notifications_muted'))
-    rows.append([{'text': 'Включить такие уведомления' if muted else 'Отключить такие уведомления',
-                  'callback_data': codec.encode('unmute' if muted else 'mute', incident_id)}])
-    rows.append([{'text': '⚖ Изменить важность', 'callback_data': codec.encode('sev', incident_id)}])
+    if incident.get('state') != 'resolved':  # nothing is left to choose once it is over
+        muted = bool(incident.get('notifications_muted'))
+        rows.append([{'text': 'Включить такие уведомления' if muted else 'Отключить такие уведомления',
+                      'callback_data': codec.encode('unmute' if muted else 'mute', incident_id)}])
+        rows.append([{'text': '⚖ Изменить важность', 'callback_data': codec.encode('sev', incident_id)}])
     # The URL contains only a random incident identifier. SSO resolves the scope
     # server-side; no bearer, callback secret, project token or recipient is exposed.
     if re.fullmatch(r'inc_[0-9a-f]{32}', incident_id):
@@ -157,9 +160,18 @@ def render(payload: Mapping[str, Any], codec: Any = None) -> tuple[str, dict[str
         title = 'Аварийная ситуация: ' + title
     elif severity == 'critical':
         title = 'Критично: ' + title
-    text = 'Сервис: ' + service + '\n\n' + title
+    now = time.time()
+    asks = state != 'resolved' and (status == 'plans_ready' or any(
+        isinstance(q, Mapping) and q.get('state') == 'pending'
+        for q in [payload.get('human_question'), *(payload.get('human_questions') or [])]))
+    progress = payload.get('native_progress')
+    working = isinstance(progress, Mapping) and progress.get('status') in {'running', 'busy', 'working'}
+    first = headline(incident, now, asks=asks, working=working) if len(members) < 2 else ''
+    text = (first + '\n' if first else '') + 'Сервис: ' + service + '\n\n' + title
     if outcome.get('options'):
-        text += '\n' + sanitize_bounded_text(outcome['reason'], 300) + '\n' + ' · '.join(outcome['options'])
+        text += '\n\n' + clip(sanitize_bounded_text(outcome['reason'], 4000), 1000)
+        if codec is None or payload.get('plain_after_refusal') or not payload.get('health_plans'):
+            text += '\nВарианты: ' + ' · '.join(outcome['options'])
     elif incident.get('repair_note'):
         text += '\n' + incident['repair_note']
     # Keep report structure (tables, lists and paragraphs) for the Telegram
@@ -193,7 +205,6 @@ def render(payload: Mapping[str, Any], codec: Any = None) -> tuple[str, dict[str
         text += '\nВы прочитали уведомление.'
         if not informational:
             text += ' Проверка и исправление продолжаются.'
-    progress = payload.get('native_progress')
     if isinstance(progress, Mapping) and state != 'resolved' and not informational:
         if progress.get('needs_permission'):
             text += '\n\nСессия ожидает разрешения в Agent Herder.'
@@ -207,6 +218,9 @@ def render(payload: Mapping[str, Any], codec: Any = None) -> tuple[str, dict[str
             if progress.get('assistant_timestamp'):
                 text += ' (' + sanitize_bounded_text(progress['assistant_timestamp'], 40) + ')'
             text += ':\n' + answer
+    told = story(payload.get('story') or [], now) if len(members) < 2 else []
+    if len(told) > 1:
+        text += '\n\n' + HEADING + '\n' + '\n'.join(told)
     url = session_url(session) if session else display_session_url(identity)
     if url:
         text += '\n\nСсылка на сессию: ' + url
@@ -226,13 +240,15 @@ def render(payload: Mapping[str, Any], codec: Any = None) -> tuple[str, dict[str
             text += '\nВопрос закрыт; новый ответ не требуется.'
         elif question.get('mode') == 'question':
             text += '\nОтветьте на эту карточку сообщением или по телефону.'
-        if question_state != 'resolved' or question.get('state') == 'resolved':
+        if question_state != 'resolved':
             rows.extend(question_rows(codec, question))
-    if not questions and isinstance(payload.get('choices'), list) and (state != 'resolved' or payload.get('choice_selection')):
+    if not questions and isinstance(payload.get('choices'), list):
         selection = payload.get('choice_selection') or {}
         for index, choice in enumerate(payload['choices'][:4]):
-            if codec:
-                selected = str(selection.get('choice_id') or '') == str(choice.get('choice_id') or '')
+            selected = str(selection.get('choice_id') or '') == str(choice.get('choice_id') or '')
+            if state == 'resolved' and selected:
+                text += '\n\n✅ Ответ: ' + str(choice.get('label') or '')
+            elif codec and state != 'resolved':
                 rows.append([{'text': (('✅ ' if selected else '') + str(choice.get('label') or ''))[:80],
                               'callback_data': codec.encode('choice', str(incident['id']), choice_id=str(index))}])
     if len(members) > 1:
