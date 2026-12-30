@@ -4125,7 +4125,8 @@ class NotificationCenter:
                 delivery_target = json.loads(row["target_json"] or "{}")
             except json.JSONDecodeError:
                 delivery_target = {}
-            pending_question_clear = delivery_target.get("repair_question_clear_job_id")
+            pending_question_clear = (delivery_target.get("repair_question_clear_job_id")
+                                      if isinstance(delivery_target, dict) else None)
             if reconciliation and str(row["status"]) != RECONCILIATION_PENDING:
                 return
             from .incident_call_chain import metadata, receipt_projection, advance, fallback_evidence
