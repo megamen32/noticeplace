@@ -112,6 +112,6 @@ of open critical incidents. `POST /mini/api` answers only a request signed by Te
 checked with `TELEGRAM_BOT_TOKEN`, at most 24 hours old) and only a user of `TELEGRAM_CALLBACK_ALLOWED_USER_IDS`.
 It needs no SSO and gives none: a herder session opens in the browser with herder's own sign-in.
 
-Messages carry the button «Открыть инцидент» once the bot has a main mini app (BotFather, address
-`https://notify.bezrabotnyi.com/mini/`) and `NOTIFY_MINI_APP_LINK=https://t.me/<bot>?startapp=` is set. Without the
-setting nothing changes; removing it is the way back.
+In a private chat every incident message has the button «Открыть инцидент», and the owner's menu button
+«Уведомления» opens the list. Both are Telegram `web_app` buttons, so the bot needs nothing from BotFather. A group
+gets no such button: Telegram refuses the message with it.

@@ -573,7 +573,8 @@ class TelegramSender:
             request_data['disable_notification'] = 'false' if missed or (payload.get('target') or {}).get('owner_question') or setting(self._center, sound_key) else 'true'
             method = 'sendMessage'
         overflow_text = None
-        data = urllib.parse.urlencode(request_data).encode()
+        from .mini_app import private_only
+        data = urllib.parse.urlencode(private_only(request_data)).encode()
         request = urllib.request.Request(f"https://api.telegram.org/bot{self._token}/{method}", data=data, method="POST")
         try:
             with urllib.request.urlopen(request, timeout=self._timeout_seconds) as response:

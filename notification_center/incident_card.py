@@ -74,7 +74,7 @@ def controls(codec: Any, incident: Mapping[str, Any], session: Any = None, *, ex
         rows.append([{'text': '⚖ Изменить важность', 'callback_data': codec.encode('sev', incident_id)}])
     from .mini_app import link
     if link(incident_id):
-        rows.append([{'text': 'Открыть инцидент', 'url': link(incident_id)}])
+        rows.append([{'text': 'Открыть инцидент', 'web_app': {'url': link(incident_id)}}])
     # The URL contains only a random incident identifier. SSO resolves the scope
     # server-side; no bearer, callback secret, project token or recipient is exposed.
     if re.fullmatch(r'inc_[0-9a-f]{32}', incident_id):

@@ -686,7 +686,7 @@ class TelegramInteractionTests(unittest.TestCase):
 
     def test_notifications_menu_registration_private_owner_only_and_readback(self):
         expected = {"type": "web_app", "text": "Уведомления",
-                    "web_app": {"url": "https://notify.bezrabotnyi.com/admin/#/incidents"}}
+                    "web_app": {"url": "https://notify.bezrabotnyi.com/mini/"}}
         for chats, owners, private in (({"42", "99", "-1001"}, {"42"}, True),
                                         ({"42", "-1001"}, set(), False),
                                         ({"99", "-1001"}, {"42"}, False)):

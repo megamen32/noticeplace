@@ -22,6 +22,7 @@ from .incident_story import clip, headline, story
 MAX_AGE = 86400
 INCIDENT = re.compile(r'inc_[0-9a-f]{32}')
 CLOSED = ('resolved', 'discarded', 'closed_silent')
+URL = 'https://notify.bezrabotnyi.com/mini/'
 PAGE = Path(__file__).with_name('mini') / 'index.html'
 CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; "
        "base-uri 'none'; form-action 'none'; frame-ancestors https://web.telegram.org")
@@ -72,10 +73,20 @@ def allowed_users(env: Mapping[str, str]) -> set[str]:
     return {part.strip() for part in listed.split(',') if part.strip().isdigit()}
 
 
-def link(incident_id: str, env: Mapping[str, str] = os.environ) -> str:
-    """The address that opens this incident inside Telegram; empty until the bot has its mini app."""
-    base = env.get('NOTIFY_MINI_APP_LINK', '')
-    return base + incident_id if base.startswith('https://t.me/') and INCIDENT.fullmatch(incident_id) else ''
+def link(incident_id: str) -> str:
+    """The page of this incident, opened inside Telegram by a message button."""
+    return f'{URL}?id={incident_id}' if INCIDENT.fullmatch(incident_id) else ''
+
+
+def private_only(fields: Mapping[str, Any]) -> dict[str, Any]:
+    """Pure: Telegram refuses a mini app button outside a private chat, so a group message goes without it."""
+    chat = str(fields.get('chat_id') or '')
+    markup = fields.get('reply_markup')
+    if not markup or (chat.isdigit() and int(chat)) or 'web_app' not in str(markup):
+        return dict(fields)
+    keyboard = json.loads(markup)
+    rows = [[b for b in row if 'web_app' not in b] for row in keyboard.get('inline_keyboard') or []]
+    return {**fields, 'reply_markup': json.dumps({**keyboard, 'inline_keyboard': [r for r in rows if r]}, ensure_ascii=False)}
 
 
 def _incident(center: Any, incident_id: str, now: float) -> dict[str, Any]:
