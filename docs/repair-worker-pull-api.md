@@ -13,7 +13,7 @@ Every other route answers `401` to it.
 **`/v1/repair-jobs/claim`** `{"request_key": "k1", "lease_seconds": 600}`
 → `{"job": null}` or `{"job": {job_id, kind, project, incident{id,title,body,severity,source_id,host_id,...},
 plan?{id,title}, diagnosis?{summary,options,outcome}, continuation?{session_id,harness,attempt_id,evidence_refs},
-model?, prompt, request_key, lease_until, status}}`.
+model?, prompt, request_key, lease_until, status, bans}}` (`bans`: see *Herder's bans* below).
 `kind` is `diagnosis`, `repair` (the owner chose `plan`) or `continuation`
 (the source check still fails after a repair: continue in the same session).
 The oldest due job that the existing rules allow is handed out (project,
@@ -28,7 +28,7 @@ for all of them (count and first titles). Sources that still fail afterwards com
 
 **`/v1/repair-jobs/{job_id}/heartbeat`** `{"request_key": "k1", "lease_seconds": 600,
 "session": {"harness": "opencode", "id": "<native id>", "base_url": "https://<herder ui>"}}`
-→ `{job_id, lease_until, operator_replies: [{text, at}]}`. Extends the lease.
+→ `{job_id, lease_until, operator_replies: [{text, at}], bans, start?}`. Extends the lease.
 The first `session` is recorded once and shown on the incident card.
 `operator_replies` are the owner's Telegram replies to the card since the claim.
 
@@ -56,6 +56,46 @@ once. Otherwise (second expiry, or a session was started) the job ends with
 
 Errors: `400` body, `401` token, `403` project not listed, `404` job,
 `409` this request does not hold the lease or the job is no longer running.
+
+## Herder's bans (the direct way)
+
+Notice Place does not need Agent Herder. When the worker is herder, every `claim` and
+`heartbeat` body may carry `"bans": <herder's worker-models settings>`: which accounts
+and models each project forbids. Notice Place keeps the whole list as one dated copy
+(`herder_bans_copy`). This is the regular refresh: herder's live list whenever it answers.
+A list that is empty or unreadable in any part is ignored (never a `400`) and the old copy
+stays: an empty list never reads as "no bans". The whole body is limited to 128 000 bytes
+like every call of this API: a `bans` that would make the body larger is left out of the
+call, since a larger body is refused as a whole and its heartbeat does not extend the lease.
+
+- The claim answer's `job.bans` and the heartbeat answer's `bans` are the copy as far
+  as the job's project goes: `{known, project, source, fetched_at, fetched, age_seconds,
+  without, exceptAccounts, onlyAccounts, doubtful: {accounts, places}}`. `fetched` is ISO
+  time, `age_seconds` how old the copy is. A project the copy does not know (`known: false`)
+  gets the accounts and places that any project refuses.
+- The direct way (a session the worker starts itself) asks before every start: the
+  heartbeat body adds `"start": {"instance": "opencode-noticeplace-local", "model":
+  "zai-coding-plan/glm-5.4"}` (`project` only when it is not the job's) and the answer
+  carries `start: {verdict, account, reason, allowed, project}`.
+  - `allowed`: the copy knows the project and the account, and takes them.
+  - `refused`: `account_not_allowed` (a project without the maha account, say),
+    `model_not_allowed` or `model_off`; `allowed` names what the project takes instead.
+  - `unknown`: nothing certain. No copy at all (`no_copy`), a project the copy does not
+    know (`project_unknown` with `refused_by`), an account the copy cannot name where a
+    rule names accounts (`account_unknown`), a start without a model where it may be a
+    place a rule names or a switched-off one (`model_unknown`), or a `start` that makes no
+    sense (`start_invalid`).
+
+On `unknown` the worker starts nothing on a doubtful account and reports `needs_owner`,
+as for any other question to the owner. A `start` never fails the heartbeat: the lease
+goes on as before. A call that is refused (wrong `request_key`, unknown job) keeps no copy.
+
+By hand: `python3 -m notification_center.herder_bans_store` prints the dated copy;
+`--worker-models <file|->` keeps herder's `worker-models.json` as the copy (exit 1 when
+that file holds no list; the copy is then unchanged). `/health` shows `herder_bans`:
+`{copy: false}` or `{copy, source, fetched_at,
+fetched, age_seconds, projects: {<project>: {without, exceptAccounts, onlyAccounts}}}`;
+it never changes the health status. The copy names accounts and providers, never keys.
 
 ## Taking a thing off watch
 
