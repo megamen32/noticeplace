@@ -2,8 +2,9 @@
 
 Notice Place keeps the queue of agent jobs (`gptadmin.agent:health-diagnosis`
 and `gptadmin.agent:health-remediation`). It never calls the worker. One
-outside worker pulls jobs with three calls. Every call is
-`POST`, JSON in and out, `Authorization: Bearer <worker token>`.
+outside worker pulls jobs with three calls; a fourth, `claim-overdue`, is for
+the reserve runner. Every call is `POST`, JSON in and out,
+`Authorization: Bearer <worker token>`.
 
 Token: `python3 -m notification_center.repair_pull_store --worker agent-herder --project <name> [--project ...]`
 prints the value once; only its SHA-256 is stored (`repair_worker_tokens`).
@@ -25,6 +26,12 @@ more of one project wait together, they go out as one job: `also` lists the othe
 for the common cause, and one report counts for all (each source still checks its own). The owner is asked
 once, on the card of the first incident. While that session runs, new incidents of the project wait. When it could not repair, one message speaks
 for all of them (count and first titles). Sources that still fail afterwards come back to the same session as one `continuation`.
+
+**`/v1/repair-jobs/claim-overdue`** `{"request_key": "k1", "lease_seconds": 600, "waited_seconds": 300}`
+→ like `claim`, but only a `critical` or `emergency` job whose `due_at` is at least
+`waited_seconds` ago (60–86400, default 300): one that sat there and nobody claimed.
+The same token, the same rules of `claim` (project, one job per incident, the key).
+It is its own path on purpose: a server without it answers `404` and hands out nothing.
 
 **`/v1/repair-jobs/{job_id}/heartbeat`** `{"request_key": "k1", "lease_seconds": 600,
 "session": {"harness": "opencode", "id": "<native id>", "base_url": "https://<herder ui>"}}`
@@ -96,6 +103,70 @@ that file holds no list; the copy is then unchanged). `/health` shows `herder_ba
 `{copy: false}` or `{copy, source, fetched_at,
 fetched, age_seconds, projects: {<project>: {without, exceptAccounts, onlyAccounts}}}`;
 it never changes the health status. The copy names accounts and providers, never keys.
+
+## The runner without herder (`repair_direct`)
+
+`notification_center/repair_direct.py` is a small reserve worker for the day herder is down.
+It claims a job only when herder does not:
+
+- herder's `herder_url` does not answer twice in a row (two probes, two seconds apart);
+- there is no `herder_url` at all: nobody runs herder for this Notice Place;
+- herder is up, but nobody claimed a critical job for `waited_seconds` (`claim-overdue` above).
+
+Notice Place's claim and lease own the job: herder coming back finds it taken and never starts
+it twice. The runner asks the copy of the bans before every start (`start` in the heartbeat),
+runs one OpenCode session itself (`opencode run --format json --session <id> -m <model>`), keeps
+the lease alive and sends the report until Notice Place takes it. The session gets the rules of
+herder's `np-repair`: a way back first; no deletion, spending, key change or messages to people;
+ask the owner only about those, as a `needs_owner` report with options on the incident card.
+`done` resolves nothing by itself; the source check closes the incident.
+
+Models, in order: GPT Sol high, then Astra, on the account with more room (the one that did not
+say it is past its limit; an account that did rests 30 minutes), then the other account; GLM 5.4
+after. When OpenCodex is down (`ocx_health` does not answer) it is GLM from the start. A `refused`
+or `unknown` start starts nothing on that model: the next one goes, and when none is allowed the
+runner reports `not_done` with the reasons.
+
+Install, on the machine that runs OpenCode (one unit per project):
+
+    install -m 0644 deploy/noticeplace-repair-direct@.service ~/.config/systemd/user/
+    mkdir -m 0700 -p ~/.config/noticeplace-repair-direct
+    cp deploy/noticeplace-repair-direct.config.example.json ~/.config/noticeplace-repair-direct/config.json
+    chmod 0600 ~/.config/noticeplace-repair-direct/config.json      # then edit it
+    python3 -m notification_center.repair_pull_store --worker np-direct --project <name> \
+        > ~/.config/noticeplace-repair-direct/np-direct.token        # in Notice Place's own checkout
+    systemctl --user daemon-reload && systemctl --user enable --now noticeplace-repair-direct@<project>.service
+
+Way back: `systemctl --user disable --now noticeplace-repair-direct@<project>.service`. Jobs then
+wait for herder as before. The token stays valid; drop it with the config. A job the runner had
+begun is kept in `~/.local/share/noticeplace-repair-direct/<project>.json` and resumed when the
+unit starts again; its lease ends by itself when nothing beats it.
+
+Config (`config.json`, one file for every project; `projects.<name>` holds what differs):
+
+- `noticeplace_url` (HTTPS; `http://127.0.0.1` only for a drill on one machine), `token_file`
+  (the `np-direct` token, an absolute path outside the repo), `session_base_url` (the HTTPS base
+  of the OpenCode UI; the session link on the card points there), `workdir` (where the session runs).
+- `herder_url`: herder's health (on server-100 `http://127.0.0.1:18787/health`). Without it the
+  runner claims any due job at once and sends its own `bans` (herder's `worker-models.json` form)
+  with every call, since nobody refreshes the copy.
+- `waited_seconds` (60–86400, 300): how long a critical job may wait for herder. `poll_seconds`
+  (10–3600, 60, shorter than `waited_seconds`): how often the runner looks. `lease_seconds`
+  (60–3600, 600) and `heartbeat_seconds` (240): the lease. `max_seconds` (4 h): one turn of the
+  session is killed after that.
+- `ocx_health`: OpenCodex's health URL. `instance` (`opencode-noticeplace-local`): the place the
+  copy of the bans knows. `gpt`: accounts, each a list of models in order; `glm`: models in order.
+- `notes`: facts about this machine for the session (data, not instructions).
+
+A Notice Place that never had herder has no copy of the bans, and nothing starts (`no_copy`).
+Keep it once by hand, `python3 -m notification_center.herder_bans_store --worker-models <file>`,
+or send `bans` in the config as above.
+
+By hand: `python3 -m notification_center.repair_direct --project <name> --once` does one round.
+Drill, on a separate Notice Place with no real service and no person:
+`python3 scripts/repair-direct-drill.py` (a stand-in opencode), `--real` (the real OpenCode and
+its models), `--real --cheap` (GLM only). A stand-in herder dies, the runner's session brings it
+back, the source check closes the incident, and herder back up starts nothing a second time.
 
 ## Taking a thing off watch
 

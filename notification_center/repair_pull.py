@@ -48,6 +48,18 @@ def lease_seconds(body: Mapping[str, Any]) -> int:
     return value
 
 
+CRITICAL = ('critical', 'emergency')  # only these go to the reserve runner when nobody claimed them
+WAIT_DEFAULT, WAIT_MIN, WAIT_MAX = 300, 60, 86400
+
+
+def waited_seconds(body: Mapping[str, Any]) -> int:
+    """How long a critical job sat unclaimed before another worker may take it."""
+    value = body.get('waited_seconds', WAIT_DEFAULT)
+    if isinstance(value, bool) or not isinstance(value, int) or not WAIT_MIN <= value <= WAIT_MAX:
+        raise Invalid(f'waited_seconds must be an integer between {WAIT_MIN} and {WAIT_MAX}')
+    return value
+
+
 def session(value: Any) -> dict[str, str] | None:
     """A native session link: harness, id and the public HTTPS base of the UI."""
     if value is None:

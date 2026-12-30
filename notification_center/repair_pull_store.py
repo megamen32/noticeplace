@@ -139,7 +139,9 @@ def _job(center, row, lease) -> dict[str, Any]:
     return job
 
 
-def claim(center, worker: Mapping[str, Any], body: Mapping[str, Any], now: float | None = None) -> dict[str, Any] | None:
+def claim(center, worker: Mapping[str, Any], body: Mapping[str, Any], now: float | None = None,
+          waited: int | None = None) -> dict[str, Any] | None:
+    """Hand out the oldest due job; with `waited` only a critical one that sat unclaimed that long."""
     key, seconds = rule.request_key(body), rule.lease_seconds(body)
     now = time.time() if now is None else now
     bans.keep(center, body, worker['worker'], now)  # herder's live list, when the call carries one
@@ -155,11 +157,13 @@ def claim(center, worker: Mapping[str, Any], body: Mapping[str, Any], now: float
             return _job(center, row, _lease(db, row['id']) or {'request_key': key, 'lease_until': 0})
         projects = worker['projects']
         batch.release_left_behind(db, now)
+        late = '' if waited is None else f" AND d.due_at<=? AND i.severity IN ({','.join('?' for _ in rule.CRITICAL)})"
         queued = db.execute(f'''SELECT d.*, i.project FROM deliveries d JOIN incidents i ON i.id=d.incident_id
-            WHERE d.channel IN (?,?) AND d.status='queued' AND d.due_at<=?
+            WHERE d.channel IN (?,?) AND d.status='queued' AND d.due_at<=?{late}
             AND i.state IN ('open','acknowledged') AND (i.snoozed_until IS NULL OR i.snoozed_until<=?)
             AND i.project IN ({','.join('?' for _ in projects)})
-            ORDER BY d.due_at, d.created_at, d.rowid LIMIT 100''', (*rule.CHANNELS, now, now, *projects)).fetchall()
+            ORDER BY d.due_at, d.created_at, d.rowid LIMIT 100''',
+            (*rule.CHANNELS, now, *((now - waited, *rule.CRITICAL) if waited is not None else ()), now, *projects)).fetchall()
         rows = []
         for row in queued:
             denial = center._delivery_denial_reason(row['incident_id'], row['channel'], json.loads(row['target_json'] or '{}'))

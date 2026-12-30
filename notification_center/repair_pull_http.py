@@ -1,6 +1,7 @@
-"""HTTP edge of the pulled repair worker API: three calls, one token kind.
+"""HTTP edge of the pulled repair worker API: four calls, one token kind.
 
 POST /v1/repair-jobs/claim
+POST /v1/repair-jobs/claim-overdue   (a critical job nobody claimed for `waited_seconds`)
 POST /v1/repair-jobs/{job_id}/heartbeat
 POST /v1/repair-jobs/{job_id}/report
 """
@@ -24,6 +25,10 @@ def handle(center, token: str, path: str, body: Mapping[str, Any]) -> tuple[int,
     try:
         if path == PREFIX + 'claim':
             return HTTPStatus.OK, {'job': store.claim(center, worker, body)}
+        if path == PREFIX + 'claim-overdue':
+            # Its own path: a server without it answers 404 and hands out nothing. A field on
+            # `claim` would be ignored there, and the reserve runner would take herder's jobs.
+            return HTTPStatus.OK, {'job': store.claim(center, worker, body, waited=rule.waited_seconds(body))}
         match = _JOB.fullmatch(path)
         if match is None:
             return HTTPStatus.NOT_FOUND, {'error': 'not found'}
