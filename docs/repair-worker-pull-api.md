@@ -20,7 +20,8 @@ model?, prompt, request_key, lease_until, status, bans}}` (`bans`: see *Herder's
 The oldest due job that the existing rules allow is handed out (project,
 deadline, `NOTIFY_HERDER_CONCURRENCY`, one job per incident). The same worker
 with the same `request_key` always gets the same job back, never a second one.
-`lease_seconds`: 60–3600, default 600.
+`lease_seconds`: 60–3600, default 600. Optional `project` narrows the claim to one
+project within the worker token’s scope; it cannot grant access to another project.
 **Mass failure** (`repair_batch.py`): a new incident waits two minutes, it may heal by itself. When three or
 more of one project wait together, they go out as one job: `also` lists the other incidents, the prompt asks
 for the common cause, and one report counts for all (each source still checks its own). The owner is asked
@@ -29,20 +30,22 @@ for all of them (count and first titles). Sources that still fail afterwards com
 
 **`/v1/repair-jobs/claim-overdue`** `{"request_key": "k1", "lease_seconds": 600, "waited_seconds": 300}`
 → like `claim`, but only a `critical` or `emergency` job whose `due_at` is at least
-`waited_seconds` ago (60–86400, default 300): one that sat there and nobody claimed.
-The same token, the same rules of `claim` (project, one job per incident, the key).
+`waited_seconds` ago (60–3600, default 300): one that sat there and nobody claimed.
+The same token and optional `project` filter apply. The actual repair deadline still
+runs from the first delivery’s creation, not the current job’s `due_at`.
 It is its own path on purpose: a server without it answers `404` and hands out nothing.
 
 **`/v1/repair-jobs/{job_id}/heartbeat`** `{"request_key": "k1", "lease_seconds": 600,
 "session": {"harness": "opencode", "id": "<native id>", "base_url": "https://<herder ui>"}}`
-→ `{job_id, lease_until, operator_replies: [{text, at}], bans, start?, session_admitted?}`. Extends the lease.
+→ `{job_id, lease_until, operator_replies: [{id, text, at}], bans, start?, session_admitted?}`. Extends the lease.
 The first `session` is recorded once and shown on the incident card. If the heartbeat
 carries both `session` and `start`, only an `allowed` verdict can link the session.
 `session_admitted: true` confirms that the named session is durably linked to the active
 lease. Start a turn only after receiving this confirmation and an `allowed` verdict.
 Retry a lost admission response with the same lease and session identity, without starting
 a turn. A different session on an already linked lease is rejected with `409`.
-`operator_replies` are the owner's Telegram replies to the card since the claim.
+`operator_replies` is a sliding window of the latest 20 owner replies to the card since the claim.
+Use the stable `id` to track which ones a completed turn consumed, not the window length.
 
 **`/v1/repair-jobs/{job_id}/report`** `{"request_key": "k1", "outcome": "done|not_done|needs_owner|off_watch",
 "summary": "<=500 chars", "options": [{"id": "rollback", "title": "Откатить релиз"}], "session": {...}}`
@@ -126,10 +129,14 @@ herder's `np-repair`: a way back first; no deletion, spending, key change or mes
 ask the owner only about those, as a `needs_owner` report with options on the incident card.
 `done` resolves nothing by itself; the source check closes the incident.
 
-Models, in order: GPT Sol high, then Astra, on the account with more room (the one that did not
-say it is past its limit; an account that did rests 30 minutes), then the other account; GLM 5.4
-after. When OpenCodex is down (`ocx_health` does not answer) it is GLM from the start. A `refused`
-or `unknown` start starts nothing on that model: the next one goes, and when none is allowed the
+The runner requires an explicit OpenCode model from the `minimax-coding-plan` subscription.
+The example uses a single `model`; there is no fallback to another provider. Optional explicit
+`gpt` account lists and a `glm` fallback list preserve prioritized routing only if the
+configured subscription exposes those model IDs. The runner does not assume that GPT Sol
+high, Astra or GLM 5.4 are available through this subscription. In ordered mode, GPT
+accounts in their 30-minute cooldown are skipped; among the rest, least recently used
+goes first. When the optional `ocx_health` probe fails, GPT candidates are skipped.
+A `refused` or `unknown` verdict never starts that model; when no model can start the
 runner reports `not_done` with the reasons.
 
 Install, on the machine that runs OpenCode (one unit and one single-project worker token
@@ -145,9 +152,14 @@ per project; set each project’s token_file to its own token path):
     systemctl --user daemon-reload && systemctl --user enable --now noticeplace-repair-direct@<project>.service
 
 Way back: `systemctl --user disable --now noticeplace-repair-direct@<project>.service`. Jobs then
-wait for herder as before. The token stays valid; drop it with the config. A job the runner had
-begun is kept in `~/.local/share/noticeplace-repair-direct/<project>.json` and resumed when the
-unit starts again; its lease ends by itself when nothing beats it.
+wait for herder as before. Keep or revoke the worker token separately. Use the same state
+directory for the manual runner and the service; a per-project process lock prevents
+overlap. The runner reads back a finished turn from its local transcript after a restart
+instead of starting it again. Without a terminal receipt it does not blindly repeat the
+turn; the report points the operator to the linked session. An unaccepted report remains
+in the state file. On a validation error, stop the unit, back up the state file, correct
+its `answer` using `report_rejected.error`, and restart it. The same rejected payload is
+not sent again unchanged.
 
 Config (`config.json`, one file for every project; `projects.<name>` holds what differs):
 
@@ -157,12 +169,12 @@ Config (`config.json`, one file for every project; `projects.<name>` holds what 
 - `herder_url`: herder's health (on server-100 `http://127.0.0.1:18787/health`). Without it the
   runner claims any due job at once and sends its own `bans` (herder's `worker-models.json` form)
   with every call, since nobody refreshes the copy.
-- `waited_seconds` (60–86400, 300): how long a critical job may wait for herder. `poll_seconds`
+- `waited_seconds` (60–3600, 300): how long a critical job may wait for herder. `poll_seconds`
   (10–3600, 60, shorter than `waited_seconds`): how often the runner looks. `lease_seconds`
   (60–3600, 600) and `heartbeat_seconds` (240): the lease. `max_seconds` (4 h): one turn of the
   session is killed after that.
-- `ocx_health`: OpenCodex's health URL. `instance` (`opencode-noticeplace-local`): the place the
-  copy of the bans knows. `gpt`: accounts, each a list of models in order; `glm`: models in order.
+- `instance` (`opencode-noticeplace-local`): the place the bans copy knows. Set the
+  explicit subscription `model` (or use ordered lists as described above).
 - `notes`: facts about this machine for the session (data, not instructions).
 
 A Notice Place that never had herder has no copy of the bans, and nothing starts (`no_copy`).
@@ -171,8 +183,8 @@ or send `bans` in the config as above.
 
 By hand: `python3 -m notification_center.repair_direct --project <name> --once` does one round.
 Drill, on a separate Notice Place with no real service and no person:
-`python3 scripts/repair-direct-drill.py` (a stand-in opencode), `--real` (the real OpenCode and
-its models), `--real --cheap` (GLM only). A stand-in herder dies, the runner's session brings it
+`python3 scripts/repair-direct-drill.py` (a stand-in OpenCode) or opt in to the real harness
+with `--real --model minimax-coding-plan/MiniMax-M3.1-Flash`. A stand-in Herder dies; the runner's session brings it
 back, the source check closes the incident, and herder back up starts nothing a second time.
 
 ## Taking a thing off watch

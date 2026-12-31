@@ -10,6 +10,7 @@ import re
 from typing import Any, Mapping
 
 from .incident_story import clip
+from .repair_loop import LOOP_SECONDS
 
 DIAGNOSIS = 'gptadmin.agent:health-diagnosis'
 REMEDIATION = 'gptadmin.agent:health-remediation'
@@ -49,7 +50,9 @@ def lease_seconds(body: Mapping[str, Any]) -> int:
 
 
 CRITICAL = ('critical', 'emergency')  # only these go to the reserve runner when nobody claimed them
-WAIT_DEFAULT, WAIT_MIN, WAIT_MAX = 300, 60, 86400
+# Leave headroom for the gap from the first delivery's creation to this job's due_at.
+# claim_allowed still enforces the real per-incident/channel deadline.
+WAIT_DEFAULT, WAIT_MIN, WAIT_MAX = 300, 60, LOOP_SECONDS // 2
 
 
 def waited_seconds(body: Mapping[str, Any]) -> int:

@@ -439,6 +439,7 @@ def test_worker_gets_the_newest_owner_replies(api):
             center._audit(inc, 'telegram_reply_recorded', 'owner', {'text': f'ответ {n}'})
     replies = call(path + '/heartbeat', {'request_key': 'k1'})[1]['operator_replies']
     assert [r['text'] for r in replies] == [f'ответ {n}' for n in range(5, 25)]
+    assert len({r['id'] for r in replies}) == 20
 
 
 def test_report_never_lands_in_the_next_holders_lease(api, monkeypatch):

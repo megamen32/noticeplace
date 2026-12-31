@@ -3,8 +3,7 @@
 """Drill of the repair runner without Agent Herder, on a separate Notice Place.
 
     python3 scripts/repair-direct-drill.py            # a stand-in opencode: fast, no model
-    python3 scripts/repair-direct-drill.py --real     # the real OpenCode and its models
-    python3 scripts/repair-direct-drill.py --real --cheap   # real OpenCode, GLM only
+    python3 scripts/repair-direct-drill.py --real --model minimax-coding-plan/MiniMax-M3.1-Flash
 
 A stand-in herder (a process that answers /health) dies. The runner, which cannot reach
 herder, claims the critical job, starts one session, the session brings the stand-in back,
@@ -14,12 +13,15 @@ the runner starts anything a second time. Nothing here touches a real service or
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 import signal
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -34,13 +36,12 @@ sys.path.insert(0, str(ROOT / 'tests'))
 from notification_center import herder_bans_store  # noqa: E402
 from notification_center.core import NotificationCenter  # noqa: E402
 from notification_center.http_api import build_handler  # noqa: E402
+from notification_center.repair_direct import _MODEL  # noqa: E402
 from notification_center.repair_pull_store import issue_worker_token  # noqa: E402
 from fake_opencode import install  # noqa: E402
 
 PROJECT, DIAGNOSIS = 'drill', 'gptadmin.agent:health-diagnosis'
-PLACES = {'gpt/maha': ['opencode-noticeplace-local/opencodex/main'], 'gpt/pro100': ['opencode-noticeplace-local/opencodex'],
-          'glm/glm-pro': ['opencode-noticeplace-local/zai-coding-plan-herder-glm-pro'],
-          'glm/glm-max': ['opencode-noticeplace-local/zai-coding-plan-herder-glm-max']}
+FIXTURE_MODEL = 'minimax-coding-plan/drill-stub'
 
 
 def say(message: str) -> None:
@@ -80,7 +81,7 @@ def start_stand_in(port: int, folder: str) -> int:
         print('up')
         return 0
     subprocess.Popen([sys.executable, __file__, '--stand-in', '--port', str(port), '--dir', folder],
-                     start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(100):
         if health(port):
             print('up')
@@ -101,7 +102,7 @@ def free_port() -> int:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--real', action='store_true', help='the real OpenCode instead of the stand-in')
-    parser.add_argument('--cheap', action='store_true', help='with --real: GLM only (OpenCodex counts as down)')
+    parser.add_argument('--model', help='explicit minimax-coding-plan model for --real')
     parser.add_argument('--keep', action='store_true', help='keep the drill folder')
     parser.add_argument('--stand-in', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--start-stand-in', action='store_true', help=argparse.SUPPRESS)
@@ -113,8 +114,43 @@ def main(argv=None) -> int:
     if args.start_stand_in:
         return start_stand_in(args.port, args.dir)
 
-    root = Path('/tmp/opencode') / f'np-direct-drill-{int(time.time())}'
-    root.mkdir(parents=True)
+    if args.real != bool(args.model) or (args.model and not _MODEL.fullmatch(args.model)):
+        parser.error('--real requires an explicit --model minimax-coding-plan/…')
+    root = Path(tempfile.mkdtemp(prefix='np-direct-drill-'))
+    with ExitStack() as cleanup:
+        if not args.keep:
+            cleanup.callback(shutil.rmtree, root)
+        return drill(args, root, cleanup)
+
+
+def stop_stand_in(root: Path) -> None:
+    try:
+        pid = int((root / 'herder.pid').read_text())
+        argv = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+        if os.fsencode(__file__) in argv and b'--stand-in' in argv and os.fsencode(root) in argv:
+            os.kill(pid, signal.SIGKILL)
+    except (OSError, ValueError):
+        pass
+
+
+def run_round(runner, env, timeout):
+    with subprocess.Popen(runner, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            # SIGTERM lets repair_direct kill its entire OpenCode process group.
+            proc.terminate()
+            try:
+                proc.communicate(timeout=40)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+            raise
+        return subprocess.CompletedProcess(runner, proc.returncode, stdout, stderr)
+
+
+def drill(args, root: Path, cleanup: ExitStack) -> int:
+    cleanup.callback(stop_stand_in, root)
     port = free_port()
     restart = f'python3 {ROOT / "scripts" / "repair-direct-drill.py"} --start-stand-in --port {port} --dir {root}'
     assert start_stand_in(port, str(root)) == 0
@@ -123,12 +159,15 @@ def main(argv=None) -> int:
     center = NotificationCenter(root / 'drill.db', {
         'source': {'project': PROJECT, 'max_severity': 'emergency', 'principal_id': 'drill-watchdog',
                    'verification_sources': ['probe']}})
+    cleanup.callback(center._connection.close)
     herder_bans_store.save(center, herder_bans_store.rule.normalize({
-        'accounts': {'maha': ['opencodex'], 'pro100': ['opencodex'], 'glm-pro': ['zai-coding-plan'], 'glm-max': ['zai-coding-plan']},
-        'accountProviders': {name: {'zai-coding-plan': 'zai-coding-plan-herder-' + name} for name in ('glm-pro', 'glm-max')},
-        'accountPlaces': PLACES, 'off': [], 'places': {}, 'projects': {PROJECT: {}}}), 'agent-herder')
+        'accounts': {'drill': ['minimax-coding-plan']},
+        'accountPlaces': {'minimax/drill': ['opencode-noticeplace-local/minimax-coding-plan']},
+        'off': [], 'places': {}, 'projects': {PROJECT: {}}}), 'fixture')
     server = ThreadingHTTPServer(('127.0.0.1', 0), build_handler(center, 'health', 'mcp'))
+    cleanup.callback(server.server_close)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    cleanup.callback(server.shutdown)
     base = f'http://127.0.0.1:{server.server_port}'
 
     def call(path, body, bearer, method='POST'):
@@ -146,9 +185,9 @@ def main(argv=None) -> int:
     (root / 'token').chmod(0o600)
     herder_token = issue_worker_token(center, 'agent-herder', [PROJECT])
     config = {
-        'noticeplace_url': base, 'token_file': str(root / 'token'), 'session_base_url': 'https://opencode.bezrabotnyi.com',
+        'noticeplace_url': base, 'token_file': str(root / 'token'), 'session_base_url': 'https://opencode.example.invalid',
         'herder_url': f'http://127.0.0.1:{port}/health', 'instance': 'opencode-noticeplace-local',
-        'ocx_health': 'http://127.0.0.1:9/healthz' if args.cheap else None,
+        'model': args.model or FIXTURE_MODEL,
         'workdir': str(root / 'work'), 'waited_seconds': 60, 'poll_seconds': 10, 'max_seconds': 1500,
         'notes': f'This is a drill on a separate Notice Place (database {root / "drill.db"}); nobody and no real service is involved.',
     }
@@ -156,7 +195,7 @@ def main(argv=None) -> int:
     (root / 'config.json').chmod(0o600)
 
     # 1. herder dies: no process answers on the port.
-    os.kill(int((root / 'herder.pid').read_text()), signal.SIGKILL)
+    stop_stand_in(root)
     for _ in range(50):
         if not health(port):
             break
@@ -193,7 +232,10 @@ def main(argv=None) -> int:
                 checked.append((state, answer.get('observed_state')))
 
     done = threading.Event()
-    threading.Thread(target=source_loop, daemon=True).start()
+    source = threading.Thread(target=source_loop, daemon=True)
+    source.start()
+    cleanup.callback(source.join)
+    cleanup.callback(done.set)
 
     # 4. the runner: herder is unreachable for it. One round at a time, as its unit would run.
     env = dict(os.environ, PYTHONPATH=str(ROOT))
@@ -205,7 +247,7 @@ def main(argv=None) -> int:
               '--state-dir', str(root / 'state'), '--once']
     starts = []
     for attempt in range(3):
-        run = subprocess.run(runner, cwd=ROOT, env=env, capture_output=True, text=True, timeout=1700)
+        run = run_round(runner, env, timeout=1700)
         print(run.stdout.rstrip(), run.stderr.rstrip(), sep='\n' if run.stderr else '')
         starts += [line for line in run.stdout.splitlines() if ' repair-direct: start ' in line]
         for _ in range(90):  # the report asks the source for its own check: give it time to answer
@@ -216,6 +258,7 @@ def main(argv=None) -> int:
             break
         say(f'round {attempt + 1}: incident is {center.get_incident(inc)["state"]}, source checks so far {checked}')
     done.set()
+    source.join()
 
     # 5. the proofs.
     incident = center.get_incident(inc)
@@ -234,12 +277,12 @@ def main(argv=None) -> int:
     proof('the session is linked and reported done', bool(session) and bool(report) and report['outcome'] == 'done',
           f"session={session['id'] if session else None} outcome={report['outcome'] if report else None} summary={report['summary'][:120] if report else None}")
     proof('the stand-in herder is back', health(port), f'GET http://127.0.0.1:{port}/health')
-    proof('the source check closed the incident', incident['state'] == 'resolved', f'state={incident["state"]} checks={checked}')
+    proof('the source check closed the incident', incident['state'] == 'resolved' and ('healthy', 'healthy') in checked, f'state={incident["state"]} checks={checked}')
 
     # 6. herder is up again: it starts nothing, and the runner stays out.
     time.sleep(3)
     claim_status, claimed = call('/v1/repair-jobs/claim', {'request_key': 'agent-herder:after'}, herder_token)
-    run = subprocess.run(runner, cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+    run = run_round(runner, env, timeout=120)
     later = [line for line in run.stdout.splitlines() if ' repair-direct: start ' in line]
     proof('herder back up starts nothing a second time',
           claim_status == 200 and 'job' in claimed and claimed['job'] is None and run.returncode == 0 and not later,
@@ -247,13 +290,6 @@ def main(argv=None) -> int:
     turns = len((root / 'opencode.log').read_text().splitlines()) if (root / 'opencode.log').exists() else None
     say(f'stand-in opencode turns: {turns}' if turns is not None else 'real OpenCode ran the session')
 
-    server.shutdown()
-    server.server_close()
-    center._connection.close()
-    if health(port):
-        os.kill(int((root / 'herder.pid').read_text()), signal.SIGKILL)
-    if ok and not args.keep:
-        subprocess.run(['rm', '-rf', str(root)], check=False)
     say('DRILL PASSED' if ok else 'DRILL FAILED')
     return 0 if ok else 1
 

@@ -143,6 +143,14 @@ def claim(center, worker: Mapping[str, Any], body: Mapping[str, Any], now: float
           waited: int | None = None) -> dict[str, Any] | None:
     """Hand out the oldest due job; with `waited` only a critical one that sat unclaimed that long."""
     key, seconds = rule.request_key(body), rule.lease_seconds(body)
+    projects = worker['projects']
+    project = body.get('project')
+    if 'project' in body:
+        if not isinstance(project, str) or not project:
+            raise rule.Invalid('project must be a non-empty string')
+        if project not in projects:
+            raise Forbidden('this worker is not listed for the project')
+        projects = [project]
     now = time.time() if now is None else now
     bans.keep(center, body, worker['worker'], now)  # herder's live list, when the call carries one
     expire_leases(center, now)
@@ -154,8 +162,11 @@ def claim(center, worker: Mapping[str, Any], body: Mapping[str, Any], now: float
                            (worker['worker'], key)).fetchone()
         if bound is not None:
             row = _delivery(db, bound['delivery_id'])
+            if row is None:
+                raise NotFound('no such repair job')
+            if row['project'] not in projects:
+                raise LeaseLost('this request key is bound to a different project')
             return _job(center, row, _lease(db, row['id']) or {'request_key': key, 'lease_until': 0})
-        projects = worker['projects']
         batch.release_left_behind(db, now)
         late = '' if waited is None else f" AND d.due_at<=? AND i.severity IN ({','.join('?' for _ in rule.CRITICAL)})"
         queued = db.execute(f'''SELECT d.*, i.project FROM deliveries d JOIN incidents i ON i.id=d.incident_id
@@ -271,12 +282,12 @@ def heartbeat(center, worker, job_id: str, body: Mapping[str, Any], now: float |
                 admitted = (existing['harness'], existing['id']) == (link['harness'], link['id'])
                 if start is not None and not admitted:
                     raise LeaseLost('a different session is linked to this job')
-        replies = db.execute('''SELECT payload_json, created_at FROM audit_events WHERE incident_id=?
+        replies = db.execute('''SELECT id, payload_json, created_at FROM audit_events WHERE incident_id=?
             AND type='telegram_reply_recorded' AND created_at>=? ORDER BY created_at DESC, rowid DESC LIMIT 20''',
             (row['incident_id'], row['claimed_at'] or 0)).fetchall()
         lease_until = _lease(db, job_id)['lease_until']
     answer = {'job_id': job_id, 'lease_until': lease_until,
-              'operator_replies': [{'text': json.loads(r['payload_json']).get('text', ''), 'at': r['created_at']}
+              'operator_replies': [{'id': r['id'], 'text': json.loads(r['payload_json']).get('text', ''), 'at': r['created_at']}
                                    for r in reversed(replies)],
               'bans': bans_rule.brief(copy, row['project'], now)}
     if start is not None:

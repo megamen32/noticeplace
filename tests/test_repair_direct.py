@@ -1,7 +1,10 @@
 """The reserve runner (notification_center.repair_direct): it claims when herder does not, starts an
 OpenCode session itself, asks the bans copy before every start, reports, and the source check closes."""
+import fcntl
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,17 +21,16 @@ from notification_center.repair_pull_store import authenticate, claim, issue_wor
 from tests.fake_opencode import install
 
 DIAGNOSIS = 'gptadmin.agent:health-diagnosis'
-GPT0, GPT1 = 'opencodex/maha/gpt-6.2-sol-high', 'opencodex/gpt-6.2-sol-high'
-GLM = 'zai-coding-plan-herder-glm-pro/glm-5.4'
-PLACES = {'gpt/maha': ['opencode-noticeplace-local/opencodex/main'],
-          'gpt/pro100': ['opencode-noticeplace-local/opencodex'],
-          'glm/glm-pro': ['opencode-noticeplace-local/zai-coding-plan-herder-glm-pro']}
+GPT0, GPT1 = 'minimax-coding-plan/maha/gpt-6.2-sol-high', 'minimax-coding-plan/gpt-6.2-sol-high'
+GLM = 'minimax-coding-plan/glm-5.4'
+PLACES = {'gpt/maha': ['opencode-noticeplace-local/minimax-coding-plan/main'],
+          'gpt/pro100': ['opencode-noticeplace-local/minimax-coding-plan'],
+          'glm/glm-pro': ['opencode-noticeplace-local/minimax-coding-plan/glm-5.4']}
 
 
 def bans_of(center, **rules):
     """Keep the copy of herder's bans as herder would have (the accounts of the runner's models, here)."""
-    view = {'accounts': {'maha': ['opencodex'], 'pro100': ['opencodex'], 'glm-pro': ['zai-coding-plan']},
-            'accountProviders': {'glm-pro': {'zai-coding-plan': 'zai-coding-plan-herder-glm-pro'}},
+    view = {'accounts': {'maha': ['minimax-coding-plan'], 'pro100': ['minimax-coding-plan'], 'glm-pro': ['minimax-coding-plan']},
             'accountPlaces': PLACES, 'off': [], 'places': {}, 'projects': {'test': rules}}
     herder_bans_store.save(center, herder_bans_store.rule.normalize(view), 'agent-herder')
 
@@ -81,6 +83,8 @@ def stack(tmp_path, monkeypatch):
             'noticeplace_url': f'http://127.0.0.1:{server.server_port}', 'token_file': str(token_file),
             'session_base_url': 'https://opencode.example', 'workdir': str(tmp_path),
             'herder_url': f'http://127.0.0.1:{hserver.server_port}/health', 'ocx_health': None,
+            'gpt': [[GPT0, 'minimax-coding-plan/maha/gpt-6.3-astra'],
+                    [GPT1, 'minimax-coding-plan/gpt-6.3-astra']], 'glm': [GLM],
             'waited_seconds': 60, 'poll_seconds': 10, **extra}))
         return path
 
@@ -204,7 +208,7 @@ def test_an_older_server_without_claim_overdue_keeps_the_runner_out_until_herder
                         if path.endswith('claim-overdue') else real(self, path, body))
     assert stack.run() == 0  # herder is up and the server has no claim-overdue: nothing is claimed, nothing starts
     assert stack.turns() == []
-    assert json.loads((stack.tmp / 'state' / 'test.json').read_text())['overdue'] is False
+    assert json.loads((stack.tmp / 'state' / 'test.json').read_text())['overdue_retry_at'] > time.time()
     stack.herder['up'] = False
     assert stack.run() == 0  # herder down: the plain claim works on any server
     assert [t['model'] for t in stack.turns()] == [GPT0]
@@ -259,7 +263,7 @@ def test_the_account_with_more_room_goes_first_and_the_copy_decides_the_account(
 def test_gpt_out_of_room_or_refusing_hands_the_job_to_glm(stack, monkeypatch):
     center = stack.center
     incident(center, 'one')
-    monkeypatch.setenv('FAKE_OPENCODE_FAIL', 'opencodex/')
+    monkeypatch.setenv('FAKE_OPENCODE_FAIL', '/gpt-')
     monkeypatch.setenv('FAKE_OPENCODE_ERROR', 'You hit the usage limit')
     stack.herder['up'] = False
     assert stack.run() == 0
@@ -357,7 +361,7 @@ def test_a_restart_resumes_the_same_session_with_a_continue_prompt(stack):
     assert center.get_incident(inc)['lifecycle']['verification_state'] == 'due'
 
 
-@pytest.mark.parametrize('failure', [400, 503])
+@pytest.mark.parametrize('failure', [302, 503])
 def test_a_report_notice_place_does_not_take_is_sent_again(stack, monkeypatch, failure):
     center = stack.center
     incident(center)
@@ -397,8 +401,6 @@ def test_the_report_is_what_notice_place_accepts():
     assert body['outcome'] == 'needs_owner' and body['options'] == [runner._STOP_WATCH] and 'covers_all' not in body
     repair = {'kind': 'repair', 'plan': {'id': 'retire', 'title': 't', 'off_watch': True}}
     assert runner.report_body('k', {'outcome': 'off_watch', 'summary': 's', 'covers_all': True}, repair)['covers_all'] is True
-    assert runner.report_is_over(200) and runner.report_is_over(409) and not runner.report_is_over(429)
-    assert not runner.report_is_over(0) and not runner.report_is_over(401) and not runner.report_is_over(503)
 
 
 def test_what_a_failed_opencode_run_says_and_where_the_job_goes_next():
@@ -407,7 +409,7 @@ def test_what_a_failed_opencode_run_says_and_where_the_job_goes_next():
     assert runner.run_result(['{"type":"text","part":{"text":"ok"}}'], 0) == ('ok', None)
     assert runner.run_result([], 1) == ('', 'opencode exited with 1')
     assert runner.run_result([], 0) == ('', 'no answer')
-    order = [('gpt', 'gpt0', GPT0), ('gpt', 'gpt0', 'opencodex/maha/gpt-6.3-astra'), ('gpt', 'gpt1', GPT1), ('glm', 'glm', GLM)]
+    order = [('gpt', 'gpt0', GPT0), ('gpt', 'gpt0', 'minimax-coding-plan/maha/gpt-6.3-astra'), ('gpt', 'gpt1', GPT1), ('glm', 'glm', GLM)]
     limited = {}
     assert runner.after_failure(0, order, 'usage limit reached', 1, limited) == 2 and limited == {'gpt0': 1}
     assert runner.after_failure(2, order, 'rate limit', 1, limited) == 3 and limited['gpt1'] == 1
@@ -419,7 +421,9 @@ def test_the_account_that_rested_longer_goes_first():
     config = {'gpt': [[GPT0, 'astra0'], [GPT1, 'astra1']], 'glm': [GLM]}
     assert [c[2] for c in runner.candidates(config, {}, True, 100)] == [GPT0, 'astra0', GPT1, 'astra1', GLM]
     assert [c[2] for c in runner.candidates(config, {'used': {'gpt0': 90, 'gpt1': 10}}, True, 100)] == [GPT1, 'astra1', GPT0, 'astra0', GLM]
-    assert [c[2] for c in runner.candidates(config, {'limited': {'gpt0': 50}}, True, 100)] == [GPT1, 'astra1', GPT0, 'astra0', GLM]
+    assert [c[2] for c in runner.candidates(config, {'limited': {'gpt0': 50}}, True, 100)] == [GPT1, 'astra1', GLM]
+    assert [c[2] for c in runner.candidates(config, {'limited': {'gpt0': 50, 'gpt1': 40}}, True, 100)] == [GLM]
+    assert [c[2] for c in runner.candidates(config, {'limited': {'gpt0': 50}}, True, 1850)][0] == GPT0
     assert [c[2] for c in runner.candidates(config, {}, False, 100)] == [GLM]
 
 
@@ -439,16 +443,18 @@ def test_a_refused_heartbeat_ends_the_turn():
 def test_the_config_refuses_what_cannot_work(tmp_path):
     (tmp_path / 'token').write_text('npw_x')
     good = {'noticeplace_url': 'https://msg.example', 'token_file': str(tmp_path / 'token'),
-            'session_base_url': 'https://opencode.example', 'workdir': str(tmp_path)}
+            'session_base_url': 'https://opencode.example', 'workdir': str(tmp_path),
+            'model': 'minimax-coding-plan/MiniMax-M3.1-Flash'}
     path = tmp_path / 'config.json'
 
     def load(**extra):
         path.write_text(json.dumps({**good, **extra}))
         return runner.load_config(path, 'test')
-    assert load()['project'] == 'test' and load()['gpt'] is runner.GPT_ACCOUNTS
+    assert load()['project'] == 'test' and load()['model'] == good['model']
     assert load(projects={'test': {'notes': 'herder is agent-herder.service'}})['notes'] == 'herder is agent-herder.service'
     for bad in ({'noticeplace_url': 'http://msg.example'}, {'token_file': 'relative/token'}, {'session_base_url': 'http://x'},
-                {'waited_seconds': 5}, {'poll_seconds': 300}, {'gpt': []}, {'glm': 'x'}, {'instance': 'bad instance'},
+                {'waited_seconds': 5}, {'waited_seconds': 7200}, {'poll_seconds': 300},
+                {'model': 'opencodex/model'}, {'model': 'auto/minimax'}, {'model': None}, {'glm': 'x'}, {'instance': 'bad instance'},
                 {'workdir': str(tmp_path / 'nope')}, {'herder_url': 'ftp://x'}):
         with pytest.raises(runner.ConfigError):
             load(**bad)
@@ -460,3 +466,186 @@ def test_a_missing_token_stops_the_runner_before_any_call(stack):
     Path(stack.token_file).unlink()
     assert stack.run() == 2
     assert stack.turns() == []
+
+def test_overdue_404_is_rechecked_after_upgrade(stack, monkeypatch):
+    incident(stack.center)
+    real = runner.Api.post
+    monkeypatch.setattr(runner, 'OVERDUE_RECHECK_SECONDS', 0)
+    monkeypatch.setattr(runner.Api, 'post', lambda self, path, body: (404, {})
+                        if path.endswith('claim-overdue') else real(self, path, body))
+    assert stack.run() == 0 and stack.turns() == []
+    monkeypatch.setattr(runner.Api, 'post', real)
+    assert stack.run() == 0 and len(stack.turns()) == 1
+
+
+@pytest.mark.parametrize('route', ['claim', 'claim-overdue'])
+def test_project_is_filtered_inside_the_token_scope(stack, route):
+    center = stack.center
+    other = incident(center, 'other', back=1100)
+    with center._connection:
+        center._connection.execute("UPDATE incidents SET project='other' WHERE id=?", (other,))
+    expected = incident(center, 'own')
+    token = issue_worker_token(center, 'multi', ['test', 'other'])
+    path = '/v1/repair-jobs/' + route
+    body = {'request_key': 'scoped', 'project': 'test', 'waited_seconds': 60}
+    status, payload = stack.call(path, {**body, 'project': 'unauthorised'}, token)
+    assert status == 403
+    status, payload = stack.call(path, body, token)
+    assert status == 200 and payload['job']['incident']['id'] == expected
+    assert stack.call(path, {**body, 'project': 'other'}, token)[0] == 409
+    assert stack.call(path, {**body, 'waited_seconds': 7200}, token)[0] == (400 if route == 'claim-overdue' else 200)
+    assert stack.call('/v1/repair-jobs/claim', {'request_key': 'other', 'project': 'other'}, token)[1]['job']['incident']['id'] == other
+
+
+def test_rejected_report_keeps_answer_and_error_until_corrected(stack, monkeypatch):
+    incident(stack.center)
+    stack.herder['up'] = False
+    real = runner.Api.post
+    sent = []
+
+    def reject(self, path, body):
+        if path.endswith('/report'):
+            sent.append(body)
+            return 400, {'error': 'summary is required'}
+        return real(self, path, body)
+
+    monkeypatch.setattr(runner.Api, 'post', reject)
+    assert stack.run() == 1
+    state = runner.State(stack.tmp / 'state' / 'test.json')
+    assert state['phase'] == 'reporting' and state['answer']['outcome'] == 'done'
+    assert state['report_rejected']['error'] == 'summary is required'
+    assert stack.run() == 1 and len(sent) == 1
+    state['answer']['summary'] = 'Corrected summary'
+    state.save()
+    monkeypatch.setattr(runner.Api, 'post', real)
+    assert stack.run() == 0 and len(stack.turns()) == 1
+
+
+def test_redirect_target_never_receives_the_worker_token(stack):
+    received = []
+
+    class Target(BaseHTTPRequestHandler):
+        def do_GET(self):
+            received.append(self.headers.get('Authorization'))
+            self.send_response(200)
+            self.end_headers()
+
+    class Redirect(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.send_response(302)
+            self.send_header('Location', f'http://127.0.0.1:{target.server_port}/target')
+            self.end_headers()
+
+    target = ThreadingHTTPServer(('127.0.0.1', 0), Target)
+    source = ThreadingHTTPServer(('127.0.0.1', 0), Redirect)
+    for server in (source, target):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        api = runner.Api({'noticeplace_url': f'http://127.0.0.1:{source.server_port}', 'token_file': str(stack.token_file)})
+        assert api.post('/v1/repair-jobs/claim', {}) == (302, None)
+        assert not received
+    finally:
+        for server in (source, target):
+            server.shutdown()
+            server.server_close()
+
+
+def test_completed_turn_survives_reply_heartbeat_outage(stack, monkeypatch):
+    inc = incident(stack.center)
+    real = runner.Api.heartbeat
+
+    def heartbeat(self, *args, **kwargs):
+        if stack.turns():
+            assert runner.State(stack.tmp / 'state' / 'test.json')['answer']['outcome'] == 'done'
+            return 503, {}
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(runner.Api, 'heartbeat', heartbeat)
+    assert stack.run() == 0 and len(stack.turns()) == 1
+    assert stack.center.get_incident(inc)['lifecycle']['verification_state'] == 'due'
+
+
+def test_restart_recovers_finished_turn_without_another_model_call(stack, monkeypatch):
+    inc = incident(stack.center)
+    save_answer = runner._save_turn_answer
+
+    def interrupted(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner, '_save_turn_answer', interrupted)
+    assert stack.run() == 130 and len(stack.turns()) == 1
+    assert (stack.tmp / 'state' / 'test.turn.jsonl').is_file()
+    monkeypatch.setattr(runner, '_save_turn_answer', save_answer)
+    assert stack.run() == 0 and len(stack.turns()) == 1
+    assert stack.center.get_incident(inc)['lifecycle']['verification_state'] == 'due'
+
+
+def test_reply_window_slides_and_pending_input_survives_restart(stack, monkeypatch):
+    incident(stack.center)
+    real = runner.Api.heartbeat
+    turn = runner._turn
+    seen = []
+
+    def heartbeat(self, *args, **kwargs):
+        status, body = real(self, *args, **kwargs)
+        n = len(stack.turns())
+        if status == 200 and n:
+            start = 1 if n > 1 else 0
+            body['operator_replies'] = [{'id': f'id-{i}', 'text': f'reply {i}', 'at': 42}
+                                        for i in range(start, start + 20)]
+        return status, body
+
+    def interrupt_before_second_reply(config, state, session, model, prompt, lost, reply=None):
+        if reply is not None:
+            seen.append(reply['text'])
+            if len(seen) == 2:
+                raise KeyboardInterrupt
+        return turn(config, state, session, model, prompt, lost, reply)
+
+    monkeypatch.setattr(runner.Api, 'heartbeat', heartbeat)
+    monkeypatch.setattr(runner, '_turn', interrupt_before_second_reply)
+    assert stack.run() == 130 and len(stack.turns()) == 2
+    state = runner.State(stack.tmp / 'state' / 'test.json')
+    assert state['replies'] == [f'id-{i}' for i in range(20)]
+    assert state['pending_reply']['text'] == ['reply 20']
+    # The input persisted with the work, even if it is absent from the next HTTP window.
+    monkeypatch.setattr(runner.Api, 'heartbeat', real)
+    assert stack.run() == 0 and len(stack.turns()) == 3
+    assert 'reply 20' in stack.turns()[-1]['prompt']
+    assert seen == [[f'reply {i}' for i in range(20)], ['reply 20'], ['reply 20']]
+
+
+def test_another_runner_cannot_touch_state_or_claim(stack):
+    incident(stack.center)
+    folder = stack.tmp / 'state'
+    folder.mkdir()
+    with (folder / 'test.lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert stack.run() == 75
+        assert stack.turns() == [] and not (folder / 'test.json').exists()
+    assert stack.run() == 0 and len(stack.turns()) == 1
+
+def test_sigterm_stops_opencode_and_does_not_repeat_an_unconfirmed_turn(stack, monkeypatch):
+    inc = incident(stack.center)
+    monkeypatch.setenv('FAKE_OPENCODE_SLEEP', '30')
+    config = stack.config()
+    folder = stack.tmp / 'state'
+    argv = [sys.executable, '-m', 'notification_center.repair_direct', '--project', 'test',
+            '--config', str(config), '--state-dir', str(folder), '--once']
+    with subprocess.Popen(argv) as proc:
+        try:
+            until = time.monotonic() + 10
+            while not stack.turns() and proc.poll() is None and time.monotonic() < until:
+                time.sleep(0.05)
+            assert len(stack.turns()) == 1
+            proc.terminate()
+            assert proc.wait(timeout=5) == 130
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    # If the detached child were still alive it would hold the inherited project lock.
+    assert stack.run(config) == 0 and len(stack.turns()) == 1
+    stored = json.loads(stack.center._connection.execute('SELECT report_json FROM repair_pull_leases').fetchone()[0])
+    assert stored['outcome'] == 'not_done' and 'did not confirm' in stored['summary']
+    assert stack.center.get_incident(inc)['state'] != 'resolved'

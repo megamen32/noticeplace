@@ -1,9 +1,8 @@
 {
-  "noticeplace_url": "https://msg.bezrabotnyi.com",
+  "noticeplace_url": "https://noticeplace.example.invalid",
   "token_file": "/home/OWNER/.config/noticeplace-repair-direct/np-direct.token",
-  "session_base_url": "https://opencode.bezrabotnyi.com",
-  "herder_url": "http://127.0.0.1:18787/health",
-  "ocx_health": "https://ocx.bezrabotnyi.com/healthz",
+  "session_base_url": "https://opencode.example.invalid",
+  "herder_url": "https://herder.example.invalid/health",
   "instance": "opencode-noticeplace-local",
   "workdir": "/home/OWNER",
   "waited_seconds": 300,
@@ -11,9 +10,5 @@
   "lease_seconds": 600,
   "max_seconds": 14400,
   "notes": "Agent Herder on this machine is the systemd user unit agent-herder.service; its checkout is ~/agents-projects/agent-herder. Read, do not guess: systemctl --user status agent-herder.service; journalctl --user -u agent-herder.service -n 80.",
-  "gpt": [
-    ["opencodex/maha/gpt-6.2-sol-high", "opencodex/maha/gpt-6.3-astra"],
-    ["opencodex/gpt-6.2-sol-high", "opencodex/gpt-6.3-astra"]
-  ],
-  "glm": ["zai-coding-plan-herder-glm-pro/glm-5.4", "zai-coding-plan/glm-5.4"]
+  "model": "minimax-coding-plan/MiniMax-M3.1-Flash"
 }
