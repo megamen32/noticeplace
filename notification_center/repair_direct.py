@@ -22,6 +22,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -195,10 +196,12 @@ def report_body(key: str, answer: Mapping[str, Any], job: Mapping[str, Any],
     given = answer.get('options') if isinstance(answer.get('options'), list) else []
     raw = [_STOP_WATCH] if asks else [o for o in given if isinstance(o, dict)]
     options = []
+    option_ids = set()
     for item in [o for o in raw if o.get('id') and o.get('title')][:4]:
         ident = re.sub(r'[^a-z0-9_-]', '-', str(item['id']).lower()).strip('-')[:32]
-        if not _OPTION.fullmatch(ident):
-            ident = f'option{len(options)}'
+        if not _OPTION.fullmatch(ident) or ident in option_ids:
+            ident = next(f'option{i}' for i in range(4) if f'option{i}' not in option_ids)
+        option_ids.add(ident)
         options.append({'id': ident, 'title': str(item['title'])[:180],
                         **({'off_watch': True} if item.get('off_watch') is True else {})})
     outcome = 'needs_owner' if asks else answer.get('outcome')
@@ -214,7 +217,7 @@ def report_body(key: str, answer: Mapping[str, Any], job: Mapping[str, Any],
 def report_is_over(status: int) -> bool:
     """Notice Place took the report, or the job is no longer ours. No answer, a wrong token or 'too many
     requests' says nothing about the job: the next run sends it again."""
-    return 200 <= status < 500 and status not in (401, 403, 408, 429)
+    return status in (200, 404, 409)
 
 
 def candidates(config: Mapping[str, Any], state: Mapping[str, Any], ocx_ok: bool,
@@ -290,10 +293,20 @@ class State(dict):
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix('.tmp')
-        tmp.write_text(json.dumps(self, sort_keys=True, ensure_ascii=False))
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.path)
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.path.parent, delete=False) as tmp:
+            try:
+                json.dump(self, tmp, sort_keys=True, ensure_ascii=False)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                tmp.close()
+                os.replace(tmp.name, self.path)
+                directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
 
 
 class Api:
@@ -378,15 +391,17 @@ def run_opencode(config, session: str, model: str, prompt: str, kill: list[threa
     reader = threading.Thread(target=pump, daemon=True)
     reader.start()
     deadline = time.monotonic() + config['max_seconds']
-    while proc.poll() is None and not any(event.is_set() for event in kill) and time.monotonic() < deadline:
-        time.sleep(1)
-    if proc.poll() is None:  # the lease is gone, or the turn ran too long: the whole session group goes
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            proc.kill()
-        proc.wait()
-    reader.join(timeout=5)
+    try:
+        while proc.poll() is None and not any(event.is_set() for event in kill) and time.monotonic() < deadline:
+            time.sleep(1)
+    finally:
+        if proc.poll() is None:  # lost lease, timeout or interrupt: stop the whole session group
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        reader.join(timeout=5)
     return run_result(lines, proc.returncode)
 
 
@@ -423,40 +438,48 @@ def work(config, api: Api, state: State) -> None:
     link = {'session': session} if state.get('started') else {}
     beater = threading.Thread(target=keep_alive, args=(api, job['job_id'], key, config, done, lost, link), daemon=True)
     beater.start()
-    order = candidates(config, state, probe(config.get('ocx_health')), time.time())
-    answer, failures, index = None, [], 0
-    while index is not None and not lost.is_set():
-        account, model = order[index][1], order[index][2]
-        status, beat = api.heartbeat(job['job_id'], key, config['lease_seconds'], link.get('session'),
-                                     start={'instance': config['instance'], 'model': model})
-        if status != 200 or not isinstance(beat, dict):
-            lost_job(state, status)
-            lost.set()
-            break
-        verdict = beat.get('start') or {}
-        if verdict.get('verdict') != 'allowed':  # refused or unknown: nothing starts on this model
-            failures.append(f"{model}: {verdict.get('reason')}")
-            index = index + 1 if index + 1 < len(order) else None
-            continue
-        link['session'] = session
-        state.setdefault('used', {})[account] = time.time()
-        prompt = CONTINUE_PROMPT if state.get('started') else worker_prompt(job, config['notes'])
-        state['started'], state['limited'] = True, state.get('limited', {})
-        state.save()
-        log(f"start {model} in session {session['id']} for job {job['job_id']}")
-        text, error = run_opencode(config, session['id'], model, prompt, [lost, done])
-        if lost.is_set():
-            break
-        if error:
-            log(f'{model} did not answer: {error}')
-            failures.append(f'{model}: {error}')
-            index = after_failure(index, order, error, time.time(), state['limited'])
+    try:
+        order = candidates(config, state, probe(config.get('ocx_health')), time.time())
+        answer, failures, index = None, [], 0
+        while index is not None and not lost.is_set():
+            account, model = order[index][1], order[index][2]
+            status, beat = api.heartbeat(job['job_id'], key, config['lease_seconds'], session,
+                                         start={'instance': config['instance'], 'model': model})
+            if status != 200 or not isinstance(beat, dict):
+                lost_job(state, status)
+                lost.set()
+                break
+            verdict = beat.get('start') or {}
+            if verdict.get('verdict') != 'allowed':  # refused or unknown: nothing starts on this model
+                failures.append(f"{model}: {verdict.get('reason')}")
+                index = index + 1 if index + 1 < len(order) else None
+                continue
+            if beat.get('session_admitted') is not True:
+                log('the server did not confirm the linked session; no OpenCode turn started')
+                lost.set()
+                break
+            link['session'] = session
+            state.setdefault('used', {})[account] = time.time()
+            prompt = worker_prompt(job, config['notes'])
+            if state.get('started'):
+                prompt = CONTINUE_PROMPT + '\n\n' + prompt
+            state['started'], state['limited'] = True, state.get('limited', {})
             state.save()
-            continue
-        answer = with_replies(config, api, state, model, session, answer_from_text(text), lost)
-        break
-    done.set()
-    beater.join()
+            log(f"start {model} in session {session['id']} for job {job['job_id']}")
+            text, error = run_opencode(config, session['id'], model, prompt, [lost, done])
+            if lost.is_set():
+                break
+            if error:
+                log(f'{model} did not answer: {error}')
+                failures.append(f'{model}: {error}')
+                index = after_failure(index, order, error, time.time(), state['limited'])
+                state.save()
+                continue
+            answer = with_replies(config, api, state, model, session, answer_from_text(text), lost)
+            break
+    finally:
+        done.set()
+        beater.join()
     if lost.is_set():
         return
     if answer is None:
@@ -469,10 +492,14 @@ def with_replies(config, api: Api, state: State, model: str, session, answer, lo
     """The owner's replies since the claim go into the session, as up to three more turns."""
     job_id = state['job']['job_id']
     for _ in range(3):
-        status, beat = api.heartbeat(job_id, state['key'], config['lease_seconds'], session)
+        status, beat = api.heartbeat(job_id, state['key'], config['lease_seconds'], session,
+                                     start={'instance': config['instance'], 'model': model})
         if status != 200 or not isinstance(beat, dict):
-            lost_job(state, status)
-            lost.set()
+            if status in (404, 409):
+                lost_job(state, status)
+                lost.set()
+            return answer
+        if beat.get('session_admitted') is not True or (beat.get('start') or {}).get('verdict') != 'allowed':
             return answer
         seen = beat.get('operator_replies') or []
         fresh = [str(r.get('text')) for r in seen[state.get('replies', 0):]
@@ -497,7 +524,11 @@ def finish(config, api: Api, state: State) -> None:
     status, answer = api.post(path, report_body(state['key'], state['answer'], state['job'],
                                                 session if state.get('started') else None))
     if not report_is_over(status):
-        log(f'report not taken: HTTP {status}; the next tick sends it again')
+        log(f'report not taken: HTTP {status}; the report remains on disk')
+        return
+    if status != 200:
+        log(f"report for job {state['job']['job_id']} not accepted: HTTP {status}; lease no longer held")
+        lost_job(state, status)
         return
     effect = answer.get('effect') if isinstance(answer, dict) else None
     log(f"reported {state['answer'].get('outcome')} for job {state['job']['job_id']}: HTTP {status} {effect or ''}")
@@ -519,6 +550,8 @@ def tick(config, api: Api, state: State) -> None:
     body = {'request_key': request_key(config['project'], state['seed'], state['n']), 'lease_seconds': config['lease_seconds']}
     if not down:
         body['waited_seconds'] = config['waited_seconds']
+    if not state.path.exists():
+        state.save()  # a lost first claim response must be reconciled with the same key after restart
     status, answer = api.post(path, body)
     if status == 404 and not down:
         state['overdue'] = False  # an older server: from now on only when herder is down
@@ -530,6 +563,8 @@ def tick(config, api: Api, state: State) -> None:
     job = answer.get('job')
     if not job:
         return
+    if job.get('project') != config['project']:
+        raise ConfigError('worker token must be scoped to this project only; refusing the returned job')
     why = 'herder down' if down else 'nobody claimed a critical job in time'
     log(f"claimed job {job['job_id']} ({job['kind']}, {why})")
     state.update(phase='working', key=body['request_key'], job=job, session_id=session_id(job), replies=0, started=False)

@@ -250,26 +250,39 @@ def heartbeat(center, worker, job_id: str, body: Mapping[str, Any], now: float |
     link = rule.session(body.get('session'))
     now = time.time() if now is None else now
     db = center._connection
-    with center._lock, db:
-        row, lease = _held(center, worker, job_id, key)
-        _running(db, row, lease, now)
-        db.execute('UPDATE repair_pull_leases SET lease_until=?, updated_at=? WHERE delivery_id=?',
-                   (max(lease['lease_until'], now + seconds), now, job_id))
-    bans.keep(center, body, worker['worker'], now)  # herder's live list, when the call carries one; a refused call keeps nothing
-    if link and not lease['session_json']:
-        _link_session(center, row, link)
     with center._lock:
+        with db:
+            row, lease = _held(center, worker, job_id, key)
+            _running(db, row, lease, now)
+            db.execute('UPDATE repair_pull_leases SET lease_until=?, updated_at=? WHERE delivery_id=?',
+                       (max(lease['lease_until'], now + seconds), now, job_id))
+        bans.keep(center, body, worker['worker'], now)  # a rejected lease keeps nothing
+        copy = bans.current(db)
+        start = bans_rule.ask(copy, body['start'], row['project']) if 'start' in body else None
+        # A proposed session is not evidence that work can run unless the start passes the bans.
+        # Keep the lease lock until the link is durable, then acknowledge that exact session.
+        admitted = False
+        if link and (start is None or start['verdict'] == 'allowed'):
+            if not lease['session_json']:
+                _link_session(center, row, link)
+                admitted = True
+            else:
+                existing = json.loads(lease['session_json'])
+                admitted = (existing['harness'], existing['id']) == (link['harness'], link['id'])
+                if start is not None and not admitted:
+                    raise LeaseLost('a different session is linked to this job')
         replies = db.execute('''SELECT payload_json, created_at FROM audit_events WHERE incident_id=?
             AND type='telegram_reply_recorded' AND created_at>=? ORDER BY created_at DESC, rowid DESC LIMIT 20''',
             (row['incident_id'], row['claimed_at'] or 0)).fetchall()
         lease_until = _lease(db, job_id)['lease_until']
-        copy = bans.current(db)
     answer = {'job_id': job_id, 'lease_until': lease_until,
               'operator_replies': [{'text': json.loads(r['payload_json']).get('text', ''), 'at': r['created_at']}
                                    for r in reversed(replies)],
               'bans': bans_rule.brief(copy, row['project'], now)}
-    if 'start' in body:  # the direct way asks before every start
-        answer['start'] = bans_rule.ask(copy, body.get('start'), row['project'])
+    if start is not None:
+        answer['start'] = start
+        if link:
+            answer['session_admitted'] = admitted
     return answer
 
 

@@ -35,8 +35,13 @@ It is its own path on purpose: a server without it answers `404` and hands out n
 
 **`/v1/repair-jobs/{job_id}/heartbeat`** `{"request_key": "k1", "lease_seconds": 600,
 "session": {"harness": "opencode", "id": "<native id>", "base_url": "https://<herder ui>"}}`
-→ `{job_id, lease_until, operator_replies: [{text, at}], bans, start?}`. Extends the lease.
-The first `session` is recorded once and shown on the incident card.
+→ `{job_id, lease_until, operator_replies: [{text, at}], bans, start?, session_admitted?}`. Extends the lease.
+The first `session` is recorded once and shown on the incident card. If the heartbeat
+carries both `session` and `start`, only an `allowed` verdict can link the session.
+`session_admitted: true` confirms that the named session is durably linked to the active
+lease. Start a turn only after receiving this confirmation and an `allowed` verdict.
+Retry a lost admission response with the same lease and session identity, without starting
+a turn. A different session on an already linked lease is rejected with `409`.
 `operator_replies` are the owner's Telegram replies to the card since the claim.
 
 **`/v1/repair-jobs/{job_id}/report`** `{"request_key": "k1", "outcome": "done|not_done|needs_owner|off_watch",
@@ -94,8 +99,8 @@ call, since a larger body is refused as a whole and its heartbeat does not exten
     sense (`start_invalid`).
 
 On `unknown` the worker starts nothing on a doubtful account and reports `needs_owner`,
-as for any other question to the owner. A `start` never fails the heartbeat: the lease
-goes on as before. A call that is refused (wrong `request_key`, unknown job) keeps no copy.
+as for any other question to the owner. A refused or unknown bans verdict does not
+fail the heartbeat: the lease goes on as before. A call that is refused (wrong `request_key`, unknown job) keeps no copy.
 
 By hand: `python3 -m notification_center.herder_bans_store` prints the dated copy;
 `--worker-models <file|->` keeps herder's `worker-models.json` as the copy (exit 1 when
@@ -114,8 +119,8 @@ It claims a job only when herder does not:
 - herder is up, but nobody claimed a critical job for `waited_seconds` (`claim-overdue` above).
 
 Notice Place's claim and lease own the job: herder coming back finds it taken and never starts
-it twice. The runner asks the copy of the bans before every start (`start` in the heartbeat),
-runs one OpenCode session itself (`opencode run --format json --session <id> -m <model>`), keeps
+it twice. Before each turn, the runner asks the bans copy and requires Notice Place to
+confirm the session link. Upgrade the server before enabling the unit. It runs one OpenCode session itself (`opencode run --format json --session <id> -m <model>`), keeps
 the lease alive and sends the report until Notice Place takes it. The session gets the rules of
 herder's `np-repair`: a way back first; no deletion, spending, key change or messages to people;
 ask the owner only about those, as a `needs_owner` report with options on the incident card.
@@ -127,14 +132,16 @@ after. When OpenCodex is down (`ocx_health` does not answer) it is GLM from the 
 or `unknown` start starts nothing on that model: the next one goes, and when none is allowed the
 runner reports `not_done` with the reasons.
 
-Install, on the machine that runs OpenCode (one unit per project):
+Install, on the machine that runs OpenCode (one unit and one single-project worker token
+per project; set each project’s token_file to its own token path):
 
     install -m 0644 deploy/noticeplace-repair-direct@.service ~/.config/systemd/user/
     mkdir -m 0700 -p ~/.config/noticeplace-repair-direct
     cp deploy/noticeplace-repair-direct.config.example.json ~/.config/noticeplace-repair-direct/config.json
     chmod 0600 ~/.config/noticeplace-repair-direct/config.json      # then edit it
-    python3 -m notification_center.repair_pull_store --worker np-direct --project <name> \
-        > ~/.config/noticeplace-repair-direct/np-direct.token        # in Notice Place's own checkout
+    # Run token issuance in Notice Place’s own checkout with umask 077; keep/copy the token privately.
+    python3 -m notification_center.repair_pull_store --worker np-direct-<project> --project <project> \
+        > ~/.config/noticeplace-repair-direct/<project>.token
     systemctl --user daemon-reload && systemctl --user enable --now noticeplace-repair-direct@<project>.service
 
 Way back: `systemctl --user disable --now noticeplace-repair-direct@<project>.service`. Jobs then

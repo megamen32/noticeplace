@@ -285,6 +285,63 @@ def test_opencodex_down_goes_to_glm_from_the_start(stack):
     assert [t['model'] for t in stack.turns()] == [GLM]
 
 
+def test_session_is_fenced_before_launch_even_if_herder_returns_after_lease_expiry(stack, monkeypatch):
+    center = stack.center
+    inc = incident(center)
+    stack.herder['up'] = False
+    run = runner.run_opencode
+
+    def before_launch(config, session, model, prompt, kill):
+        lease = center._connection.execute('SELECT session_json, lease_until FROM repair_pull_leases').fetchone()
+        assert json.loads(lease['session_json'])['id'] == session
+        assert claim(center, worker(stack, 'herder'), {'request_key': 'herder:back'}, now=lease['lease_until'] + 1) is None
+        return run(config, session, model, prompt, kill)
+
+    monkeypatch.setattr(runner, 'run_opencode', before_launch)
+    assert stack.run() == 0
+    assert len(stack.turns()) == 1
+    assert source_check(center, inc)['observed_state'] == 'healthy'
+    assert center.get_incident(inc)['state'] == 'resolved'
+
+
+def test_lost_first_claim_response_reuses_key_on_restart(stack, monkeypatch):
+    inc = incident(stack.center)
+    stack.herder['up'] = False
+    post = runner.Api.post
+    admitted = []
+
+    def lost_claim(self, path, body):
+        result = post(self, path, body)
+        if path.endswith('/claim'):
+            assert result[0] == 200 and result[1]['job']['job_id']
+            admitted.append(body['request_key'])
+            if len(admitted) == 1:
+                return 0, None
+        return result
+
+    monkeypatch.setattr(runner.Api, 'post', lost_claim)
+    assert stack.run() == 0 and not stack.turns()
+    assert stack.run() == 0 and len(stack.turns()) == 1
+    assert len(admitted) == 2 and admitted[0] == admitted[1]
+    assert source_check(stack.center, inc)['observed_state'] == 'healthy'
+
+
+def test_allowed_verdict_without_durable_admission_does_not_launch(stack, monkeypatch):
+    incident(stack.center)
+    stack.herder['up'] = False
+    post = runner.Api.post
+
+    def old_heartbeat(self, path, body):
+        status, response = post(self, path, body)
+        if path.endswith('/heartbeat'):
+            response.pop('session_admitted', None)
+        return status, response
+
+    monkeypatch.setattr(runner.Api, 'post', old_heartbeat)
+    assert stack.run() == 1
+    assert not stack.turns()
+
+
 def test_a_restart_resumes_the_same_session_with_a_continue_prompt(stack):
     center = stack.center
     inc = incident(center)
@@ -300,12 +357,13 @@ def test_a_restart_resumes_the_same_session_with_a_continue_prompt(stack):
     assert center.get_incident(inc)['lifecycle']['verification_state'] == 'due'
 
 
-def test_a_report_notice_place_does_not_take_is_sent_again(stack, monkeypatch):
+@pytest.mark.parametrize('failure', [400, 503])
+def test_a_report_notice_place_does_not_take_is_sent_again(stack, monkeypatch, failure):
     center = stack.center
     incident(center)
     stack.herder['up'] = False
     real = runner.Api.post
-    monkeypatch.setattr(runner.Api, 'post', lambda self, path, body: (503, None)
+    monkeypatch.setattr(runner.Api, 'post', lambda self, path, body: (failure, None)
                         if path.endswith('/report') else real(self, path, body))
     assert stack.run() == 1  # the answer stays stored as `reporting`
     saved = json.loads((stack.tmp / 'state' / 'test.json').read_text())
@@ -329,10 +387,11 @@ def test_the_last_json_object_with_an_outcome_is_the_answer():
 def test_the_report_is_what_notice_place_accepts():
     job = {'kind': 'diagnosis', 'plan': None}
     answer = {'outcome': 'needs_owner', 'summary': 'x' * 1000, 'options': [
-        {'id': 'Restart Now!', 'title': 'Перезапустить'}, {'id': '!!', 'title': 'x'}, {'title': 'no id'}]}
+        {'id': 'Restart Now!', 'title': 'Перезапустить'}, {'id': '!!', 'title': 'x'}, {'title': 'no id'},
+        {'id': 'Restart Now', 'title': 'Duplicate after normalization'}]}
     body = runner.report_body('k', answer, job, {'harness': 'opencode', 'id': 'ses_1', 'base_url': 'https://x'})
     assert body['outcome'] == 'needs_owner' and len(body['summary']) <= 900
-    assert [o['id'] for o in body['options']] == ['restart-now', 'option1']
+    assert [o['id'] for o in body['options']] == ['restart-now', 'option0', 'option1']
     assert body['session'] == {'harness': 'opencode', 'id': 'ses_1', 'base_url': 'https://x'}
     body = runner.report_body('k', {'outcome': 'off_watch', 'summary': 's', 'covers_all': True}, job)
     assert body['outcome'] == 'needs_owner' and body['options'] == [runner._STOP_WATCH] and 'covers_all' not in body

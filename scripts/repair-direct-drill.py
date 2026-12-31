@@ -238,11 +238,12 @@ def main(argv=None) -> int:
 
     # 6. herder is up again: it starts nothing, and the runner stays out.
     time.sleep(3)
-    claimed = call('/v1/repair-jobs/claim', {'request_key': 'agent-herder:after'}, herder_token)[1]
+    claim_status, claimed = call('/v1/repair-jobs/claim', {'request_key': 'agent-herder:after'}, herder_token)
     run = subprocess.run(runner, cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
     later = [line for line in run.stdout.splitlines() if ' repair-direct: start ' in line]
-    proof('herder back up starts nothing a second time', claimed.get('job') is None and not later,
-          f'herder claim job={claimed.get("job")}; runner starts after that: {len(later)}')
+    proof('herder back up starts nothing a second time',
+          claim_status == 200 and 'job' in claimed and claimed['job'] is None and run.returncode == 0 and not later,
+          f'herder claim HTTP {claim_status} job={claimed.get("job")}; runner exit={run.returncode}, starts={len(later)}')
     turns = len((root / 'opencode.log').read_text().splitlines()) if (root / 'opencode.log').exists() else None
     say(f'stand-in opencode turns: {turns}' if turns is not None else 'real OpenCode ran the session')
 
