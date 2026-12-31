@@ -676,6 +676,28 @@ def test_sigterm_reconciles_exact_turn_without_restart(stack, monkeypatch, faile
         assert stack.center.get_incident(inc)['lifecycle']['verification_state'] == 'due'
 
 
+def test_reconciliation_wait_keeps_lease_heartbeat_alive(tmp_path, monkeypatch):
+    state = runner.State(tmp_path / 'state.json')
+    state.update(phase='working', job={'job_id': 'job-1'}, key='key-1',
+                 session_id='session-1',
+                 running={'model': GPT0, 'reply': False, 'status': 'reconciliation_pending'})
+    state.save()
+    beats = []
+
+    class Api:
+        def heartbeat(self, *args, **kwargs):
+            beats.append(time.monotonic())
+            return 200, {}
+
+    def pending(*args):
+        return False
+
+    monkeypatch.setattr(runner, '_recover_turn', pending)
+    runner.work({'heartbeat_seconds': 0.02, 'lease_seconds': 60, 'poll_seconds': 0.08,
+                 'session_base_url': 'https://opencode.example'}, Api(), state)
+    assert len(beats) >= 2
+
+
 def test_fresh_capacity_snapshot_wins_over_last_use(tmp_path):
     path = tmp_path / 'capacity.json'
     config = {'gpt': [[GPT0], [GPT1]], 'glm': [GLM], 'gpt_headroom_file': str(path),

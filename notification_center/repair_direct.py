@@ -637,6 +637,10 @@ def work(config, api: Api, state: State) -> None:
     beater.start()
     try:
         if not _recover_turn(config, api, state, session):
+            # A pending readback still owns the lease. Keep the heartbeat alive
+            # through the next poll even when poll_seconds exceeds lease_seconds.
+            if (state.get('running') or {}).get('status') == 'reconciliation_pending':
+                done.wait(config['poll_seconds'])
             return
         if 'answer' not in state:
             order = candidates(config, state, probe(config.get('ocx_health')), time.time())
