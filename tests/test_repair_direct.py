@@ -625,7 +625,8 @@ def test_another_runner_cannot_touch_state_or_claim(stack):
         assert stack.turns() == [] and not (folder / 'test.json').exists()
     assert stack.run() == 0 and len(stack.turns()) == 1
 
-def test_sigterm_stops_opencode_and_does_not_repeat_an_unconfirmed_turn(stack, monkeypatch):
+@pytest.mark.parametrize('failed', [False, True])
+def test_sigterm_reconciles_exact_turn_without_restart(stack, monkeypatch, failed):
     inc = incident(stack.center)
     monkeypatch.setenv('FAKE_OPENCODE_SLEEP', '30')
     config = stack.config()
@@ -645,7 +646,71 @@ def test_sigterm_stops_opencode_and_does_not_repeat_an_unconfirmed_turn(stack, m
                 proc.kill()
                 proc.wait()
     # If the detached child were still alive it would hold the inherited project lock.
+    assert stack.run(config) == 1 and len(stack.turns()) == 1
+    state = runner.State(folder / 'test.json')
+    assert state['running']['status'] == 'reconciliation_pending'
+    assert state.transcript.exists()
+    assert stack.center._connection.execute('SELECT report_json FROM repair_pull_leases').fetchone()[0] is None
+    status, claimed = stack.call('/v1/repair-jobs/claim', {'request_key': 'herder-back'}, stack.herder_token)
+    assert status == 200 and claimed['job'] is None
+
+    receipt = stack.tmp / 'opencode-export.json'
+    monkeypatch.setenv('FAKE_OPENCODE_EXPORT', str(receipt))
+    answered = {'role': 'assistant', 'finish': 'stop', 'time': {'completed': 2}}
+    answer = [{'type': 'text', 'text': '{"outcome":"done","summary":"Починил."}'}]
+    export = {'info': {'id': state['session_id']}, 'messages': [
+        {'info': {'role': 'user', 'id': 'earlier'}, 'parts': [{'type': 'text', 'text': 'Earlier turn'}]},
+        {'info': {**answered, 'parentID': 'earlier'}, 'parts': answer},
+        {'info': {'role': 'user', 'id': 'requested'}, 'parts': [{'type': 'text', 'text': stack.turns()[0]['prompt']}]},
+    ]}
+    receipt.write_text(json.dumps(export))
+    assert stack.run(config) == 1 and len(stack.turns()) == 1  # an earlier answer is not this turn's receipt
+    if failed:
+        answered = {'role': 'assistant', 'error': {'name': 'MessageAbortedError'}}
+    export['messages'].append({'info': {**answered, 'parentID': 'requested'}, 'parts': [] if failed else answer})
+    receipt.write_text(json.dumps(export))
     assert stack.run(config) == 0 and len(stack.turns()) == 1
     stored = json.loads(stack.center._connection.execute('SELECT report_json FROM repair_pull_leases').fetchone()[0])
-    assert stored['outcome'] == 'not_done' and 'did not confirm' in stored['summary']
-    assert stack.center.get_incident(inc)['state'] != 'resolved'
+    assert stored['outcome'] == ('not_done' if failed else 'done')
+    if not failed:
+        assert stack.center.get_incident(inc)['lifecycle']['verification_state'] == 'due'
+
+
+def test_fresh_capacity_snapshot_wins_over_last_use(tmp_path):
+    path = tmp_path / 'capacity.json'
+    config = {'gpt': [[GPT0], [GPT1]], 'glm': [GLM], 'gpt_headroom_file': str(path),
+              'gpt_headroom_max_age_seconds': 30}
+    state = {'used': {'gpt1': 40}}
+
+    def order(now):
+        return [model for _, _, model in runner.candidates(config, state, True, now)]
+
+    path.write_text(json.dumps({'fetched_at': 40, 'remaining_percent': {GPT0: 20, GPT1: 80}}))
+    assert order(60) == [GPT1, GPT0, GLM]
+    assert order(75) == [GPT0, GPT1, GLM]
+    path.write_text(json.dumps({'fetched_at': 40, 'remaining_percent': {GPT0: 0, GPT1: 80}}))
+    assert order(60) == [GPT1, GLM]
+
+
+def test_permanent_reply_rejection_reports_the_saved_answer(stack, monkeypatch):
+    inc = incident(stack.center)
+    heartbeat = runner.Api.heartbeat
+
+    def add_reply(self, *args, **kwargs):
+        status, body = heartbeat(self, *args, **kwargs)
+        if status == 200 and stack.turns():
+            body['operator_replies'] = [{'id': 'reply', 'text': 'Fixture reply', 'at': 42}]
+            monkeypatch.setenv('FAKE_OPENCODE_FAIL', '.*')
+        return status, body
+
+    monkeypatch.setattr(runner.Api, 'heartbeat', add_reply)
+    state_path = stack.tmp / 'state' / 'test.json'
+    for failure in range(1, runner.MAX_REPLY_FAILURES):
+        assert stack.run() == 1
+        state = runner.State(state_path)
+        assert state['reply_failures'] == failure and state['pending_reply']['seen'] == ['reply']
+    assert stack.run() == 0
+    assert len(stack.turns()) == 1 + runner.MAX_REPLY_FAILURES
+    stored = json.loads(stack.center._connection.execute('SELECT report_json FROM repair_pull_leases').fetchone()[0])
+    assert stored['outcome'] == 'done' and 'Ответ владельца не обработан.' in stored['summary']
+    assert stack.center.get_incident(inc)['lifecycle']['verification_state'] == 'due'

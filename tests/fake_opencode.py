@@ -17,6 +17,12 @@ DEFAULT_ANSWER = '{"outcome": "done", "summary": "Исправил, провер
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:2] == ['session', 'export']:
+        receipt = os.environ.get('FAKE_OPENCODE_EXPORT')
+        if not receipt or not Path(receipt).is_file():
+            return 1
+        print(Path(receipt).read_text(), end='')
+        return 0
     assert argv[:3] == ['run', '--format', 'json'], argv
     session, model, prompt = argv[argv.index('--session') + 1], argv[argv.index('-m') + 1], argv[-1]
     log = os.environ.get('FAKE_OPENCODE_LOG')

@@ -9,6 +9,7 @@ Wants=network-online.target
 # Config and token live outside the repo: ~/.config/noticeplace-repair-direct/
 # Way back: systemctl --user disable --now noticeplace-repair-direct@<project>.service
 WorkingDirectory=%h/agents-projects/noticeplace
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/python3 -m notification_center.repair_direct --project %i
 Restart=on-failure
 RestartSec=30
