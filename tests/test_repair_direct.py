@@ -28,6 +28,22 @@ PLACES = {'gpt/maha': ['opencode-noticeplace-local/minimax-coding-plan/main'],
           'glm/glm-pro': ['opencode-noticeplace-local/minimax-coding-plan/glm-5.4']}
 
 
+@pytest.mark.parametrize('kind', ['diagnosis', 'repair', 'continuation'])
+def test_disk_repair_brief_requires_live_path_checks(kind):
+    brief = runner.worker_prompt({'job_id': 'disk', 'project': 'test', 'kind': kind})
+    for rule in (
+        'Before any disk-cleanup move or delete',
+        'ExecStart',
+        'WorkingDirectory',
+        '"$HERDER_HTTP" --cleanup-paths',
+        '"$HERDER_HTTP" --cleanup-dry-run < candidates.txt',
+        'skip: true',
+        '~/herder-artifacts/releases',
+        'browser-runner in use',
+    ):
+        assert rule in brief
+
+
 def bans_of(center, **rules):
     """Keep the copy of herder's bans as herder would have (the accounts of the runner's models, here)."""
     view = {'accounts': {'maha': ['minimax-coding-plan'], 'pro100': ['minimax-coding-plan'], 'glm-pro': ['minimax-coding-plan']},
