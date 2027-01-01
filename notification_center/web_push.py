@@ -1,8 +1,10 @@
 """Owner-scoped Web Push. Only opaque device ids enter delivery history."""
 import base64
+import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import time
 import uuid
@@ -13,6 +15,21 @@ from urllib.parse import urlsplit
 
 def setting(name):
     return os.getenv('NOTIFY_PUSH_' + name, '').strip()
+
+
+def permits_request(method, path, authorization):
+    token = setting('TOKEN')
+    if token and secrets.compare_digest(authorization.encode(), ('Bearer ' + token).encode()):
+        return True
+    if method not in {'POST', 'DELETE'} or path != '/v1/push/subscriptions':
+        return False
+    expected = setting('RELAY_TOKEN_SHA256')
+    if not re.fullmatch(r'[a-f0-9]{64}', expected):
+        return False
+    bearer = authorization.removeprefix('Bearer ')
+    if bearer == authorization or not bearer:
+        return False
+    return secrets.compare_digest(hashlib.sha256(bearer.encode()).hexdigest(), expected)
 
 
 def key():

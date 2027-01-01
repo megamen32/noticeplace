@@ -3089,8 +3089,8 @@ def build_handler(center: NotificationCenter, health_token: str, mcp_token: str 
 
         def _push(self) -> None:
             from . import web_push
-            if passive or observer or producer_only or not web_push.setting('TOKEN') or not secrets.compare_digest(
-                    self.headers.get('Authorization', ''), 'Bearer ' + web_push.setting('TOKEN')):
+            if passive or observer or producer_only or not web_push.permits_request(
+                    self.command, self.path, self.headers.get('Authorization', '')):
                 self.close_connection = True
                 self._reply(HTTPStatus.FORBIDDEN, {'error': 'forbidden'})
                 return
