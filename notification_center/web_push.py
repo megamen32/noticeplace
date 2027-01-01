@@ -10,7 +10,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 
 def setting(name):
@@ -145,6 +145,22 @@ def schedule(center, ident, now, resolved=False):
         center._schedule_delivery(ident, 'web.push', state + ':' + device['id'], now, {'device': device['id'], 'state': state})
 
 
+def public_origin(value):
+    """Only an explicit HTTP(S) origin can send a browser to another site."""
+    if len(value) > 1024 or any(c.isspace() or ord(c) < 33 or ord(c) == 127 or c in '\\?#%^<>|' for c in value):
+        return ''
+    try:
+        parts = urlsplit(value)
+        _ = parts.port
+    except ValueError:
+        return ''
+    if (parts.scheme not in ('http', 'https') or not parts.hostname
+            or parts.username is not None or parts.password is not None
+            or parts.path not in ('', '/')):
+        return ''
+    return parts.scheme + '://' + parts.netloc
+
+
 def notification(row, state, count):
     title = ' '.join(row['title'].split())[:150]
     since = datetime.fromtimestamp(row['created_at'], timezone.utc).astimezone(ZoneInfo(setting('TZ') or 'Europe/Moscow')).strftime('%H:%M')
@@ -153,8 +169,9 @@ def notification(row, state, count):
         title, body = 'Починено: ' + title, 'Инцидент закрыт · начало в ' + since
     elif count > 1:
         title, body = f'Аварий: {count}', title + ' · с ' + since
+    path = '/admin/' if count > 1 or state == 'test' else '/admin/?' + urlencode({'incident': row['id']})
     return dict(kind='incident', id=row['id'], tag=row['id'], severity=row['severity'], state=state,
-                title=title, body=body, url='/admin/' if count > 1 or state == 'test' else '/admin/?incident=' + row['id'])
+                title=title, body=body, url=public_origin(setting('PUBLIC_ORIGIN')) + path)
 
 
 def send(device, payload):
