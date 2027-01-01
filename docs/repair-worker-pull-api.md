@@ -129,6 +129,25 @@ herder's `np-repair`: a way back first; no deletion, spending, key change or mes
 ask the owner only about those, as a `needs_owner` report with options on the incident card.
 `done` resolves nothing by itself; the source check closes the incident.
 
+The direct runner does not execute host disk cleanup. It can inspect the host and
+report cleanup candidates and preflight evidence for an operator. It does not
+treat a diagnosis, owner reply, or Herder dry-run as permission to move files.
+Before every OpenCode process (including continuations, replies and readback),
+the runner installs a Linux Landlock policy. The process and its children cannot
+move, remove, truncate, create or write host files outside OpenCode's XDG
+data/cache/state directories (`opencode` under each XDG root). Those directories
+must contain only OpenCode's own state, never service releases, startup files
+or shared browser runtimes. The runner does not grant write access to `workdir`.
+A Unix-socket filter also blocks use of the host systemd/D-Bus sockets; host changes
+such as editing service files or restarting a host unit must be done separately
+by an operator. This is a local filesystem policy, not network isolation: keep
+remote write-capable credentials and APIs out of the repair environment.
+
+Run the worker on Linux x86-64 or arm64 with Landlock ABI 3 or newer and
+`libseccomp.so.2` (`libseccomp2` on Debian/Ubuntu). If the guard cannot install,
+no unguarded OpenCode process starts. This does not change the Notice Place
+server or the source-owned completion check.
+
 The runner requires an explicit OpenCode model from the `minimax-coding-plan` subscription.
 The example uses a single `model`; there is no fallback to another provider. Optional explicit
 `gpt` account lists and a `glm` fallback list preserve prioritized routing only if the
