@@ -21,7 +21,6 @@ import os
 import re
 import secrets
 import signal
-import subprocess
 import sys
 import tempfile
 import threading
@@ -33,19 +32,22 @@ from typing import Any, Mapping
 
 from .incident_story import clip
 from .repair_pull import WAIT_DEFAULT, WAIT_MIN, WAIT_MAX
+from .repair_direct_lease import LeaseGuard, confirmed_heartbeat, heartbeat_interval, heartbeat_timeout
+from .repair_direct_turn import (_LIMIT, _UNCONFIRMED_TURN, _readback, _rejected_before_work, run_opencode,
+                                 sync_directory, transcript_result)
 
 OUTCOMES = ('done', 'not_done', 'needs_owner', 'off_watch')
 LIMIT_SECONDS = 1800  # an account that said it is past its limit rests this long
+MAX_REPLY_FAILURES = 3
 BODY_LIMIT = 128_000  # the pull API refuses a larger body, and a refused heartbeat extends no lease
 OVERDUE_RECHECK_SECONDS = 300
 _MODEL = re.compile(r'minimax-coding-plan/[A-Za-z0-9._/-]+')
 _STOP_WATCH = {'id': 'off-watch', 'title': 'Снять с наблюдения', 'off_watch': True}
 _JOB_FIELDS = ('job', 'key', 'answer', 'session_id', 'replies', 'started', 'model', 'reply_turns',
-               'pending_reply', 'running', 'report_rejected')
+               'pending_reply', 'reply_failures', 'running', 'report_rejected')
 _KEY = re.compile(r'[A-Za-z0-9._:-]{1,128}')
 _SESSION = re.compile(r'[A-Za-z0-9._-]{1,128}')
 _OPTION = re.compile(r'[a-z0-9][a-z0-9_-]{0,31}')
-_LIMIT = re.compile(r'limit|quota|exhaust|429|rate.?limit|usage cap', re.I)
 
 
 class ConfigError(ValueError):
@@ -96,6 +98,10 @@ def load_config(path: Path, project: str) -> dict[str, Any]:
     if not models or not all(isinstance(m, str) and _MODEL.fullmatch(m) for m in models):
         raise ConfigError('configure explicit OpenCode models through minimax-coding-plan only')
     cfg['gpt'], cfg['glm'] = gpt, glm
+    headroom_file = cfg.get('gpt_headroom_file')
+    if headroom_file is not None and (not isinstance(headroom_file, str) or not Path(headroom_file).is_absolute()):
+        raise ConfigError('gpt_headroom_file must be an absolute path outside the repo')
+    cfg['gpt_headroom_max_age_seconds'] = _number(cfg, 'gpt_headroom_max_age_seconds', 300, 10, 3600)
     cfg['instance'] = str(cfg.get('instance') or 'opencode-noticeplace-local')
     if not _KEY.fullmatch(cfg['instance']):
         raise ConfigError('instance must be 1-128 letters, digits or ._:-')
@@ -232,6 +238,23 @@ def report_body(key: str, answer: Mapping[str, Any], job: Mapping[str, Any],
     return body
 
 
+def _gpt_headroom(config: Mapping[str, Any], now: float) -> dict[str, float]:
+    path = config.get('gpt_headroom_file')
+    if not path:
+        return {}
+    try:
+        snapshot = json.loads(Path(path).read_text())
+        age = now - snapshot['fetched_at']
+        remaining = snapshot['remaining_percent']
+        heads = [account[0] for account in config['gpt']]
+        if (0 <= age <= config['gpt_headroom_max_age_seconds']
+                and all(type(remaining[head]) in (int, float) and 0 <= remaining[head] <= 100 for head in heads)):
+            return {head: remaining[head] for head in heads}
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return {}
+
+
 def candidates(config: Mapping[str, Any], state: Mapping[str, Any], ocx_ok: bool,
                now: float) -> list[tuple[str, str, str]]:
     """(group, account, model) in order: GPT Sol high then Astra on the account with more room, then the other
@@ -241,9 +264,11 @@ def candidates(config: Mapping[str, Any], state: Mapping[str, Any], ocx_ok: bool
     used, limited = state.get('used', {}), state.get('limited', {})
     order = []
     if ocx_ok:
-        accounts = [i for i in range(len(config['gpt']))
-                    if f'gpt{i}' not in limited or now - limited[f'gpt{i}'] >= LIMIT_SECONDS]
-        accounts.sort(key=lambda i: (used.get(f'gpt{i}', 0), i))
+        headroom = _gpt_headroom(config, now)
+        accounts = [i for i, models in enumerate(config['gpt'])
+                    if headroom.get(models[0], 1) > 0
+                    and (f'gpt{i}' not in limited or now - limited[f'gpt{i}'] >= LIMIT_SECONDS)]
+        accounts.sort(key=lambda i: (-headroom.get(config['gpt'][i][0], 0), used.get(f'gpt{i}', 0), i))
         order += [('gpt', f'gpt{i}', model) for i in accounts for model in config['gpt'][i]]
     return order + [('glm', 'glm', model) for model in config['glm']]
 
@@ -265,27 +290,6 @@ def after_failure(index: int, order: list[tuple[str, str, str]], error: str, now
     if group == 'gpt':
         return next((j for j in range(index + 1, len(order)) if order[j][0] != 'gpt'), None)
     return index + 1 if index + 1 < len(order) else None
-
-
-def run_result(lines: list[str], returncode: int | None) -> tuple[str, str | None]:
-    """What `opencode run --format json` said: its text, or why it did not answer."""
-    said = []
-    for line in lines:
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        if event.get('type') == 'error':
-            error = event.get('error') or {}
-            return '\n'.join(said), f"{error.get('type')}: {error.get('message')}"[:500]
-        part = event.get('part') or {}
-        if event.get('type') == 'text' and part.get('text'):
-            said.append(str(part['text']))
-    if returncode:
-        return '\n'.join(said), f'opencode exited with {returncode}'
-    return '\n'.join(said), None if said else 'no answer'
 
 
 # ---- effects: files, HTTP, the session -------------------------------------
@@ -317,11 +321,7 @@ class State(dict):
                 os.fsync(tmp.fileno())
                 tmp.close()
                 os.replace(tmp.name, self.path)
-                directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
+                sync_directory(self.path.parent)
             finally:
                 Path(tmp.name).unlink(missing_ok=True)
 
@@ -355,7 +355,8 @@ class Api:
                                          headers={'Authorization': 'Bearer ' + self._token,
                                                   'Content-Type': 'application/json'})
         try:
-            with self._opener.open(request, timeout=30) as response:
+            timeout = heartbeat_timeout(self._config) if path.endswith('/heartbeat') else 30
+            with self._opener.open(request, timeout=timeout) as response:
                 return response.status, json.loads(response.read() or b'null')
         except urllib.error.HTTPError as error:
             with error:
@@ -399,74 +400,11 @@ def herder_down(config: Mapping[str, Any]) -> bool:
     return True
 
 
-_UNCONFIRMED_TURN = 'OpenCode did not confirm the end of the turn; check the linked session before another repair.'
-
-
-def transcript_result(path: Path, returncode: int | None = None) -> tuple[str, str | None]:
-    try:
-        lines = path.read_text(errors='replace').splitlines()
-    except FileNotFoundError:
-        lines = []
-    # The complete JSON `step_finish` event is durable local readback after a runner crash.
-    # A partial transcript is not evidence that the repair failed or safe to send again.
-    terminal = None
-    for line in lines:
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        kind = event.get('type')
-        if kind == 'step_start':
-            terminal = None
-        elif kind == 'error':
-            terminal = 'error'
-        elif kind == 'step_finish' and (event.get('part') or {}).get('reason') == 'stop':
-            terminal = 'stop'
-    if terminal is None:
-        return '', _UNCONFIRMED_TURN
-    return run_result(lines, returncode if terminal == 'error' else None)
-
-
-def run_opencode(config, session: str, model: str, prompt: str, kill: list[threading.Event]) -> tuple[str, str | None]:
-    """One turn; write JSON directly to disk so a restarted runner can read back its result."""
-    if any(event.is_set() for event in kill):
-        return '', _UNCONFIRMED_TURN
-    argv = ['opencode', 'run', '--format', 'json', '--session', session, '-m', model, prompt]
-    path = config['_transcript']
-    try:
-        with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as output:
-            proc = subprocess.Popen(argv, cwd=config['workdir'], stdout=output, stderr=subprocess.DEVNULL,
-                                    start_new_session=True, pass_fds=(config['_lock_fd'],))
-    except OSError as error:
-        return '', f'opencode could not start: {error}'
-    interrupted = False
-    try:
-        deadline = time.monotonic() + config['max_seconds']
-        while proc.poll() is None and not any(event.is_set() for event in kill) and time.monotonic() < deadline:
-            time.sleep(0.25)
-    except KeyboardInterrupt:
-        interrupted = True
-        raise
-    finally:
-        if interrupted or proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
-        # The file belongs to this turn. Sync it before committing/deleting its state.
-        with path.open('rb') as output:
-            os.fsync(output.fileno())
-    return transcript_result(path, proc.returncode)
-
-
 def keep_alive(api: Api, job_id: str, key: str, config, done: threading.Event, lost: threading.Event, link: dict) -> None:
     """Extend the lease while the session runs; a refused heartbeat means the job is no longer ours."""
-    while not done.wait(config['heartbeat_seconds']):
-        status, _ = api.heartbeat(job_id, key, config['lease_seconds'], link.get('session'))
-        if status in (409, 404):
+    while not done.wait(heartbeat_interval(config)):
+        status, _ = confirmed_heartbeat(api, config, job_id, key, config['lease_seconds'], link.get('session'), guard=lost)
+        if status != 200:
             log(f'heartbeat refused: HTTP {status}; leaving job {job_id}')
             lost.set()
             return
@@ -500,6 +438,7 @@ def _save_turn_answer(state: State, model: str, text: str, reply: dict | None) -
     if reply is not None:
         state['replies'] = reply['seen']
         state['reply_turns'] = state.get('reply_turns', 0) + 1
+        state.pop('reply_failures', None)
         state.pop('pending_reply', None)
     state.save()
     state.transcript.unlink(missing_ok=True)
@@ -507,47 +446,85 @@ def _save_turn_answer(state: State, model: str, text: str, reply: dict | None) -
 
 def _turn(config, state: State, session, model: str, prompt: str, lost, reply=None):
     state.transcript.unlink(missing_ok=True)
-    state.update(started=True, running={'model': model, 'reply': reply is not None})
+    marker = 'Notice Place turn reference (do not include in your answer): ' + secrets.token_hex(16)
+    state.update(running={'model': model, 'reply': reply is not None, 'marker': marker,
+                          'started_before': bool(state.get('started'))}, started=True)
     state.save()
     log(f"start {model} in session {session['id']} for job {state['job']['job_id']}")
-    text, error = run_opencode({**config, '_transcript': state.transcript}, session['id'], model, prompt, [lost])
+    text, error = run_opencode({**config, '_transcript': state.transcript}, session['id'], model,
+                              prompt + '\n\n' + marker, [lost])
     if error is None:
         _save_turn_answer(state, model, text, reply)
     return error
 
 
-def _recover_turn(state: State) -> bool:
+def _reply_unprocessed(state: State) -> None:
+    answer = state['answer']
+    _reporting(state, {**answer, 'summary': 'Ответ владельца не обработан. ' + str(answer.get('summary') or '')})
+
+
+def _forget_unlaunched(state: State) -> None:
+    """Undo `_turn`'s record of a turn that never reached OpenCode; an owner's reply stays pending."""
+    state['started'] = state.pop('running').get('started_before', True)
+    state.save()
+
+
+def _recover_turn(config, api: Api, state: State, session: dict) -> bool:
     pending = state.get('running')
     if not pending:
         return True
+    if not state.transcript.exists():
+        # The transcript is created, and synced, before OpenCode starts: without it nothing was submitted.
+        log(f"turn in session {session['id']} was stopped before launch; it may start now")
+        _forget_unlaunched(state)
+        return True
     text, error = transcript_result(state.transcript)
+    if error == _UNCONFIRMED_TURN:
+        if pending.get('status') != 'reconciliation_pending':
+            pending['status'] = 'reconciliation_pending'
+            state.save()
+            log(f"reconciliation_pending: turn in session {session['id']}")
+        status, _ = api.heartbeat(state['job']['job_id'], state['key'], config['lease_seconds'], session)
+        if status != 200:
+            lost_job(state, status)
+            return False
+        marker = pending.get('marker')
+        if marker:
+            text, error = _readback(config, session['id'], marker)
+        if error == _UNCONFIRMED_TURN:
+            return False  # keep the lease; poll readback again, never issue a replacement turn
     if error is None:
         _save_turn_answer(state, pending['model'], text, state.get('pending_reply') if pending['reply'] else None)
         return True
-    # The process lock has been released, but there may have been side effects.
-    # Do not silently run another turn without a completed answer.
-    _reporting(state, {'outcome': 'not_done', 'summary': error, 'options': []})
+    if pending['reply']:
+        _reply_unprocessed(state)
+    else:
+        _turn_failed(state)
     return False
+
+
+def _turn_failed(state: State) -> None:
+    _reporting(state, {'outcome': 'not_done', 'summary': 'OpenCode did not complete the repair turn.', 'options': []})
 
 
 def work(config, api: Api, state: State) -> None:
     """Finish a durable turn result first; otherwise run under Notice Place's lease and start verdict."""
-    if not _recover_turn(state):
-        return
     job, key = state['job'], state['key']
     session = {'harness': 'opencode', 'id': state['session_id'], 'base_url': config['session_base_url']}
-    lost, done = threading.Event(), threading.Event()
+    lost, done = LeaseGuard(config['lease_seconds']), threading.Event()
     link = {'session': session} if state.get('started') else {}
     beater = threading.Thread(target=keep_alive, args=(api, job['job_id'], key, config, done, lost, link), daemon=True)
     beater.start()
     try:
+        if not _recover_turn(config, api, state, session):
+            return  # a pending readback still owns the lease: `rest` keeps it until the next poll
         if 'answer' not in state:
             order = candidates(config, state, probe(config.get('ocx_health')), time.time())
             failures, index = [], 0 if order else None
             while index is not None and not lost.is_set():
                 _, account, model = order[index]
-                status, beat = api.heartbeat(job['job_id'], key, config['lease_seconds'], session,
-                                             start={'instance': config['instance'], 'model': model})
+                status, beat = confirmed_heartbeat(api, config, job['job_id'], key, config['lease_seconds'], session,
+                                             guard=lost, start={'instance': config['instance'], 'model': model})
                 if status != 200 or not isinstance(beat, dict):
                     lost_job(state, status)
                     return
@@ -570,10 +547,12 @@ def work(config, api: Api, state: State) -> None:
                 if lost.is_set():
                     return
                 if error == _UNCONFIRMED_TURN:
-                    _reporting(state, {'outcome': 'not_done', 'summary': error, 'options': []})
+                    _recover_turn(config, api, state, session)
                     return
-                log(f'{model} did not answer: {error}')
-                failures.append(f'{model}: {error}')
+                if not _rejected_before_work(state.transcript, error):
+                    _turn_failed(state)
+                    return
+                failures.append(f'{model}: provider rejected the turn')
                 index = after_failure(index, order, error, time.time(), state.setdefault('limited', {}))
                 state.pop('running', None)
                 state.save()
@@ -598,8 +577,8 @@ def with_replies(config, api: Api, state: State, session, lost: threading.Event)
         # A configuration change cannot send a reply via a provider no longer permitted.
         if not _MODEL.fullmatch(model):
             break
-        status, beat = api.heartbeat(job_id, state['key'], config['lease_seconds'], session,
-                                     start={'instance': config['instance'], 'model': model})
+        status, beat = confirmed_heartbeat(api, config, job_id, state['key'], config['lease_seconds'], session,
+                                     guard=lost, start={'instance': config['instance'], 'model': model})
         if status != 200 or not isinstance(beat, dict):
             if status in (404, 409):
                 lost_job(state, status)
@@ -607,7 +586,8 @@ def with_replies(config, api: Api, state: State, session, lost: threading.Event)
             if state.get('pending_reply'):
                 return  # already captured: keep it for the next authorised turn
             # A completed turn is already durable: report it even if the reply read failed.
-            break
+            _reporting(state, state['answer'])
+            return
         if beat.get('session_admitted') is not True or (beat.get('start') or {}).get('verdict') != 'allowed':
             break
         reply = state.get('pending_reply')
@@ -630,20 +610,26 @@ def with_replies(config, api: Api, state: State, session, lost: threading.Event)
         log(f'the owner replied on job {job_id}: one more turn')
         error = _turn(config, state, session, model, REPLY_PROMPT + '\n' + '\n'.join(reply['text']), lost, reply)
         if error is not None:
-            log(f'reply turn ended early: {error}')
             if lost.is_set():
                 return
             if error == _UNCONFIRMED_TURN:
-                _reporting(state, {'outcome': 'not_done', 'summary': error, 'options': []})
+                _recover_turn(config, api, state, session)
                 return
-            # An explicit provider failure does not consume any replies. Retain the prior
-            # answer and the pending input; try again on the next poll under a fresh verdict.
+            failures = state.get('reply_failures', 0) + 1
+            if failures >= MAX_REPLY_FAILURES or not _rejected_before_work(state.transcript, error):
+                _reply_unprocessed(state)
+                return
+            # An explicit rejection has not consumed the replies. Keep them for a fresh verdict.
+            state['reply_failures'] = failures
             state.pop('running', None)
             state.save()
             state.transcript.unlink(missing_ok=True)
             return
     if not lost.is_set():
-        _reporting(state, state['answer'])
+        if state.get('pending_reply'):
+            _reply_unprocessed(state)
+        else:
+            _reporting(state, state['answer'])
 
 
 def finish(config, api: Api, state: State) -> None:
@@ -716,6 +702,31 @@ def tick(config, api: Api, state: State) -> None:
         finish(config, api, state)
 
 
+def rest_steps(state: Mapping[str, Any], poll: float, heartbeat: float) -> list[float]:
+    """The sleeps until the next poll: one, or short ones with a heartbeat before each while a job is held.
+
+    A report the server refused waits for a person, so it does not hold the lease.
+    """
+    if state['phase'] == 'idle' or 'report_rejected' in state:
+        return [poll]
+    steps = []
+    while poll > 0:
+        steps.append(min(poll, heartbeat))
+        poll -= heartbeat
+    return steps
+
+
+def rest(config, api: Api, state: State) -> None:
+    """Wait for the next poll without losing the job: poll_seconds may be longer than lease_seconds."""
+    for seconds in rest_steps(state, config['poll_seconds'], heartbeat_interval(config)):
+        if state['phase'] != 'idle' and 'report_rejected' not in state:
+            session = {'harness': 'opencode', 'id': state['session_id'], 'base_url': config['session_base_url']}
+            status, _ = api.heartbeat(state['job']['job_id'], state['key'], config['lease_seconds'],
+                                      session if state.get('started') else None)
+            lost_job(state, status)
+        time.sleep(seconds)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='Repair Notice Place jobs without Agent Herder.')
     parser.add_argument('--project', required=True, help='the Notice Place project this instance works for')
@@ -746,7 +757,7 @@ def main(argv=None) -> int:
                 tick(config, api, state)
                 if args.once:
                     return 0 if state['phase'] == 'idle' else 1
-                time.sleep(config['poll_seconds'])
+                rest(config, api, state)
         except ConfigError as error:
             print(f'repair-direct: {error}', file=sys.stderr)
             return 2

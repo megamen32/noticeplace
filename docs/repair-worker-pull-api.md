@@ -134,8 +134,12 @@ The example uses a single `model`; there is no fallback to another provider. Opt
 `gpt` account lists and a `glm` fallback list preserve prioritized routing only if the
 configured subscription exposes those model IDs. The runner does not assume that GPT Sol
 high, Astra or GLM 5.4 are available through this subscription. In ordered mode, GPT
-accounts in their 30-minute cooldown are skipped; among the rest, least recently used
-goes first. When the optional `ocx_health` probe fails, GPT candidates are skipped.
+accounts in their 30-minute cooldown are skipped. A fresh optional `gpt_headroom_file`
+(an absolute operator-managed path) orders accounts by remaining capacity and skips accounts
+at zero. Use JSON `{"fetched_at": <Unix seconds>, "remaining_percent": {"<first model id in account>": 80}}`
+with an entry for each account; publish updates atomically. Missing, incomplete or stale
+snapshots (default `gpt_headroom_max_age_seconds: 300`) fall back to least-recently-used
+order, also used to break ties. When the optional `ocx_health` probe fails, GPT candidates are skipped.
 A `refused` or `unknown` verdict never starts that model; when no model can start the
 runner reports `not_done` with the reasons.
 
@@ -154,10 +158,17 @@ per project; set each project’s token_file to its own token path):
 Way back: `systemctl --user disable --now noticeplace-repair-direct@<project>.service`. Jobs then
 wait for herder as before. Keep or revoke the worker token separately. Use the same state
 directory for the manual runner and the service; a per-project process lock prevents
-overlap. The runner reads back a finished turn from its local transcript after a restart
-instead of starting it again. Without a terminal receipt it does not blindly repeat the
-turn; the report points the operator to the linked session. An unaccepted report remains
-in the state file. On a validation error, stop the unit, back up the state file, correct
+overlap. Between polls the runner keeps the lease of the job it holds, so `poll_seconds` may be
+longer than `lease_seconds`. The transcript file is created before OpenCode starts: a turn without
+one was stopped before launch, and it starts after a fresh verdict. Otherwise the runner first
+reads the local transcript. Without a terminal receipt it keeps
+the turn as `reconciliation_pending` in its private state file and logs the session ID.
+While renewing the lease, it uses query-only `opencode session export <id>` to reconcile
+the exact turn's reference. An unavailable or incomplete export leaves the turn pending;
+no replacement turn is sent. Only an explicit provider rejection before output or tool
+work can trigger a model fallback. A reply rejected on three polls leaves the previous
+answer intact; the report notes that the reply was not processed.
+An unaccepted report remains in the state file. On a validation error, stop the unit, back up the state file, correct
 its `answer` using `report_rejected.error`, and restart it. The same rejected payload is
 not sent again unchanged.
 
@@ -171,7 +182,7 @@ Config (`config.json`, one file for every project; `projects.<name>` holds what 
   with every call, since nobody refreshes the copy.
 - `waited_seconds` (60–3600, 300): how long a critical job may wait for herder. `poll_seconds`
   (10–3600, 60, shorter than `waited_seconds`): how often the runner looks. `lease_seconds`
-  (60–3600, 600) and `heartbeat_seconds` (240): the lease. `max_seconds` (4 h): one turn of the
+  (60–3600, 600) and `heartbeat_seconds` (240): the lease. The runner caps renewal cadence and heartbeat HTTP timeout at one third of the lease, and stops local work if a renewal is unconfirmed or arrives too late. `max_seconds` (4 h): one turn of the
   session is killed after that.
 - `instance` (`opencode-noticeplace-local`): the place the bans copy knows. Set the
   explicit subscription `model` (or use ordered lists as described above).
