@@ -10,6 +10,7 @@ import re
 from typing import Any, Mapping
 
 from .incident_story import clip
+from .repair_loop import LOOP_SECONDS
 
 DIAGNOSIS = 'gptadmin.agent:health-diagnosis'
 REMEDIATION = 'gptadmin.agent:health-remediation'
@@ -45,6 +46,20 @@ def lease_seconds(body: Mapping[str, Any]) -> int:
     value = body.get('lease_seconds', LEASE_DEFAULT)
     if isinstance(value, bool) or not isinstance(value, int) or not LEASE_MIN <= value <= LEASE_MAX:
         raise Invalid(f'lease_seconds must be an integer between {LEASE_MIN} and {LEASE_MAX}')
+    return value
+
+
+CRITICAL = ('critical', 'emergency')  # only these go to the reserve runner when nobody claimed them
+# Leave headroom for the gap from the first delivery's creation to this job's due_at.
+# claim_allowed still enforces the real per-incident/channel deadline.
+WAIT_DEFAULT, WAIT_MIN, WAIT_MAX = 300, 60, LOOP_SECONDS // 2
+
+
+def waited_seconds(body: Mapping[str, Any]) -> int:
+    """How long a critical job sat unclaimed before another worker may take it."""
+    value = body.get('waited_seconds', WAIT_DEFAULT)
+    if isinstance(value, bool) or not isinstance(value, int) or not WAIT_MIN <= value <= WAIT_MAX:
+        raise Invalid(f'waited_seconds must be an integer between {WAIT_MIN} and {WAIT_MAX}')
     return value
 
 

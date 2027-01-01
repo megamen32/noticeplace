@@ -1,0 +1,21 @@
+[Unit]
+Description=Notice Place repair runner without Agent Herder (%i)
+Documentation=https://github.com/megamen32/noticeplace/blob/main/docs/repair-worker-pull-api.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# One instance per Notice Place project: noticeplace-repair-direct@<project>.service
+# Config and token live outside the repo: ~/.config/noticeplace-repair-direct/
+# Way back: systemctl --user disable --now noticeplace-repair-direct@<project>.service
+WorkingDirectory=%h/agents-projects/noticeplace
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -m notification_center.repair_direct --project %i
+Restart=on-failure
+RestartSec=30
+KillMode=control-group
+TimeoutStopSec=20
+UMask=0077
+
+[Install]
+WantedBy=default.target

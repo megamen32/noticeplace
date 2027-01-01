@@ -1,0 +1,14 @@
+{
+  "noticeplace_url": "https://noticeplace.example.invalid",
+  "token_file": "/home/OWNER/.config/noticeplace-repair-direct/np-direct.token",
+  "session_base_url": "https://opencode.example.invalid",
+  "herder_url": "https://herder.example.invalid/health",
+  "instance": "opencode-noticeplace-local",
+  "workdir": "/home/OWNER",
+  "waited_seconds": 300,
+  "poll_seconds": 60,
+  "lease_seconds": 600,
+  "max_seconds": 14400,
+  "notes": "Agent Herder on this machine is the systemd user unit agent-herder.service; its checkout is ~/agents-projects/agent-herder. Read, do not guess: systemctl --user status agent-herder.service; journalctl --user -u agent-herder.service -n 80.",
+  "model": "minimax-coding-plan/MiniMax-M3.1-Flash"
+}
