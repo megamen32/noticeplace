@@ -32,6 +32,8 @@ from typing import Any, Mapping
 
 from .incident_story import clip
 from .repair_pull import WAIT_DEFAULT, WAIT_MIN, WAIT_MAX
+from .repair_direct_admission import Boundary, DENIED
+from .repair_native_start import REFERENCE
 from .repair_direct_lease import LeaseGuard, confirmed_heartbeat, heartbeat_interval, heartbeat_timeout
 from .repair_direct_turn import (_LIMIT, _UNCONFIRMED_TURN, _readback, _rejected_before_work, run_opencode,
                                  sync_directory, transcript_result)
@@ -73,6 +75,9 @@ def load_config(path: Path, project: str) -> dict[str, Any]:
     if not isinstance(own, dict):
         raise ConfigError(f'projects.{project} must be an object')
     cfg = {**raw, **own, 'project': project}
+    cfg.pop('_native_port', None)  # only trusted in-process composition can supply it
+    if not isinstance(cfg.get('native_admission', False), bool):
+        raise ConfigError('native_admission must be a boolean')
     url, base = str(cfg.get('noticeplace_url') or ''), str(cfg.get('session_base_url') or '')
     if not (url.startswith('https://') or re.fullmatch(r'http://(127\.0\.0\.1|localhost)(:\d+)?', url)):
         raise ConfigError('noticeplace_url must be HTTPS (or http://127.0.0.1 for a drill on one machine)')
@@ -348,7 +353,8 @@ class Api:
                                          headers={'Authorization': 'Bearer ' + self._token,
                                                   'Content-Type': 'application/json'})
         try:
-            timeout = heartbeat_timeout(self._config) if path.endswith('/heartbeat') else 30
+            timeout = (1 if path.endswith('/native-start') else
+                       heartbeat_timeout(self._config) if path.endswith('/heartbeat') else 30)
             with self._opener.open(request, timeout=timeout) as response:
                 return response.status, json.loads(response.read() or b'null')
         except urllib.error.HTTPError as error:
@@ -437,15 +443,37 @@ def _save_turn_answer(state: State, model: str, text: str, reply: dict | None) -
     state.transcript.unlink(missing_ok=True)
 
 
-def _turn(config, state: State, session, model: str, prompt: str, lost, reply=None):
+def _guarded(config, state):
+    return config.get('native_admission') is True or 'native_admission' in (state.get('job') or {})
+
+
+def _turn(config, state: State, session, model: str, prompt: str, lost, reply=None, *, api=None):
+    if _guarded(config, state) and (config.get('_native_port') is None or api is None
+                                    or not REFERENCE.fullmatch(str(state['job'].get('native_admission')))):
+        return DENIED
     state.transcript.unlink(missing_ok=True)
     marker = 'Notice Place turn reference (do not include in your answer): ' + secrets.token_hex(16)
     state.update(running={'model': model, 'reply': reply is not None, 'marker': marker,
                           'started_before': bool(state.get('started'))}, started=True)
     state.save()
-    log(f"start {model} in session {session['id']} for job {state['job']['job_id']}")
-    text, error = run_opencode({**config, '_transcript': state.transcript}, session['id'], model,
-                              prompt + '\n\n' + marker, [lost])
+    action = "prepare native turn for" if _guarded(config, state) else "start"
+    log(f"{action} {model} in session {session['id']} for job {state['job']['job_id']}")
+    if _guarded(config, state):
+        gate = Boundary(api, state['job'], session, config['instance'], model, lost)
+        # A restart may only read this exact turn after the write-ahead mark.
+        state.transcript.touch(mode=0o600, exist_ok=False)
+        sync_directory(state.transcript.parent)
+        try:
+            text, error = config['_native_port'].run(session, model, prompt + '\n\n' + marker, gate.invoke)
+        except (OSError, ValueError):
+            return _UNCONFIRMED_TURN if gate.started else DENIED
+        if not gate.started:
+            return DENIED
+        if error is not None:
+            return _UNCONFIRMED_TURN  # a started invocation must be read back, never routed again
+    else:
+        text, error = run_opencode({**config, '_transcript': state.transcript}, session['id'], model,
+                                  prompt + '\n\n' + marker, [lost])
     if error is None:
         _save_turn_answer(state, model, text, reply)
     return error
@@ -466,23 +494,29 @@ def _recover_turn(config, api: Api, state: State, session: dict) -> bool:
     pending = state.get('running')
     if not pending:
         return True
-    if not state.transcript.exists():
+    guarded = _guarded(config, state)
+    if not guarded and not state.transcript.exists():
         # The transcript is created, and synced, before OpenCode starts: without it nothing was submitted.
         log(f"turn in session {session['id']} was stopped before launch; it may start now")
         _forget_unlaunched(state)
         return True
-    text, error = transcript_result(state.transcript)
+    text, error = ('', _UNCONFIRMED_TURN) if guarded else transcript_result(state.transcript)
     if error == _UNCONFIRMED_TURN:
         if pending.get('status') != 'reconciliation_pending':
             pending['status'] = 'reconciliation_pending'
             state.save()
             log(f"reconciliation_pending: turn in session {session['id']}")
-        status, _ = api.heartbeat(state['job']['job_id'], state['key'], config['lease_seconds'], session)
+        status, _ = api.heartbeat(state['job']['job_id'], state['key'], config['lease_seconds'],
+                                  None if _guarded(config, state) else session)
         if status != 200:
             lost_job(state, status)
             return False
         marker = pending.get('marker')
-        if marker:
+        if marker and guarded:
+            port = config.get('_native_port')
+            if port is not None:
+                text, error = port.readback(session, marker)  # query-only, never a CLI turn
+        elif marker:
             text, error = _readback(config, session['id'], marker)
         if error == _UNCONFIRMED_TURN:
             return False  # keep the lease; poll readback again, never issue a replacement turn
@@ -505,7 +539,8 @@ def work(config, api: Api, state: State) -> None:
     job, key = state['job'], state['key']
     session = {'harness': 'opencode', 'id': state['session_id'], 'base_url': config['session_base_url']}
     lost, done = LeaseGuard(config['lease_seconds']), threading.Event()
-    link = {'session': session} if state.get('started') else {}
+    guarded = _guarded(config, state)
+    link = {'session': session} if state.get('started') and not guarded else {}
     beater = threading.Thread(target=keep_alive, args=(api, job['job_id'], key, config, done, lost, link), daemon=True)
     beater.start()
     try:
@@ -516,27 +551,33 @@ def work(config, api: Api, state: State) -> None:
             failures, index = [], 0 if order else None
             while index is not None and not lost.is_set():
                 _, account, model = order[index]
-                status, beat = confirmed_heartbeat(api, config, job['job_id'], key, config['lease_seconds'], session,
-                                             guard=lost, start={'instance': config['instance'], 'model': model})
+                start = {} if guarded else {'start': {'instance': config['instance'], 'model': model}}
+                status, beat = confirmed_heartbeat(api, config, job['job_id'], key, config['lease_seconds'],
+                                                   None if guarded else session, guard=lost, **start)
                 if status != 200 or not isinstance(beat, dict):
                     lost_job(state, status)
                     return
                 verdict = beat.get('start') or {}
-                if verdict.get('verdict') != 'allowed':
+                if not guarded and verdict.get('verdict') != 'allowed':
                     failures.append(f"{model}: {verdict.get('reason')}")
                     index = index + 1 if index + 1 < len(order) else None
                     continue
-                if beat.get('session_admitted') is not True:
-                    log('the server did not confirm the linked session; no OpenCode turn started')
-                    return
-                link['session'] = session
+                if not guarded:
+                    if beat.get('session_admitted') is not True:
+                        log('the server did not confirm the linked session; no OpenCode turn started')
+                        return
+                    link['session'] = session
                 state.setdefault('used', {})[account] = time.time()
                 prompt = worker_prompt(job, config['notes'])
                 if state.get('started'):
                     prompt = CONTINUE_PROMPT + '\n\n' + prompt
-                error = _turn(config, state, session, model, prompt, lost)
+                error = (_turn(config, state, session, model, prompt, lost, api=api) if guarded
+                         else _turn(config, state, session, model, prompt, lost))
                 if error is None:
                     break
+                if error == DENIED:
+                    _reporting(state, {'outcome': 'not_done', 'summary': DENIED, 'options': []})
+                    return
                 if lost.is_set():
                     return
                 if error == _UNCONFIRMED_TURN:
@@ -570,8 +611,10 @@ def with_replies(config, api: Api, state: State, session, lost: threading.Event)
         # A configuration change cannot send a reply via a provider no longer permitted.
         if not _MODEL.fullmatch(model):
             break
-        status, beat = confirmed_heartbeat(api, config, job_id, state['key'], config['lease_seconds'], session,
-                                     guard=lost, start={'instance': config['instance'], 'model': model})
+        guarded = _guarded(config, state)
+        start = {} if guarded else {'start': {'instance': config['instance'], 'model': model}}
+        status, beat = confirmed_heartbeat(api, config, job_id, state['key'], config['lease_seconds'],
+                                           None if guarded else session, guard=lost, **start)
         if status != 200 or not isinstance(beat, dict):
             if status in (404, 409):
                 lost_job(state, status)
@@ -581,7 +624,7 @@ def with_replies(config, api: Api, state: State, session, lost: threading.Event)
             # A completed turn is already durable: report it even if the reply read failed.
             _reporting(state, state['answer'])
             return
-        if beat.get('session_admitted') is not True or (beat.get('start') or {}).get('verdict') != 'allowed':
+        if not guarded and (beat.get('session_admitted') is not True or (beat.get('start') or {}).get('verdict') != 'allowed'):
             break
         reply = state.get('pending_reply')
         if reply is None:
@@ -601,9 +644,13 @@ def with_replies(config, api: Api, state: State, session, lost: threading.Event)
             state['pending_reply'] = reply
             state.save()
         log(f'the owner replied on job {job_id}: one more turn')
-        error = _turn(config, state, session, model, REPLY_PROMPT + '\n' + '\n'.join(reply['text']), lost, reply)
+        error = _turn(config, state, session, model, REPLY_PROMPT + '\n' + '\n'.join(reply['text']), lost, reply,
+                      **({'api': api} if guarded else {}))
         if error is not None:
             if lost.is_set():
+                return
+            if error == DENIED:
+                _reply_unprocessed(state)
                 return
             if error == _UNCONFIRMED_TURN:
                 _recover_turn(config, api, state, session)
@@ -630,7 +677,7 @@ def finish(config, api: Api, state: State) -> None:
     session = {'harness': 'opencode', 'id': state['session_id'], 'base_url': config['session_base_url']}
     job_id = state['job']['job_id']
     path = f'/v1/repair-jobs/{job_id}/report'
-    payload = report_body(state['key'], state['answer'], state['job'], session if state.get('started') else None)
+    payload = report_body(state['key'], state['answer'], state['job'], session if state.get('started') and not _guarded(config, state) else None)
     rejected = state.get('report_rejected')
     if rejected and rejected['payload'] == payload:
         return
@@ -671,6 +718,10 @@ def tick(config, api: Api, state: State) -> None:
             'lease_seconds': config['lease_seconds'], 'project': config['project']}
     if not down:
         body['waited_seconds'] = config['waited_seconds']
+    if config.get('native_admission') is True:
+        if config.get('_native_port') is None:
+            raise ConfigError(DENIED)
+        body['native_admission'] = True
     if not state.path.exists():
         state.save()  # a lost first claim response must be reconciled with the same key after restart
     status, answer = api.post(path, body)
@@ -684,6 +735,8 @@ def tick(config, api: Api, state: State) -> None:
     job = answer.get('job')
     if not job:
         return
+    if body.get('native_admission') and not REFERENCE.fullmatch(str(job.get('native_admission'))):
+        raise ConfigError('the server did not confirm native admission for the claim')
     if job.get('project') != config['project']:
         raise ConfigError('worker token must be scoped to this project only; refusing the returned job')
     why = 'herder down' if down else 'nobody claimed a critical job in time'
@@ -715,7 +768,7 @@ def rest(config, api: Api, state: State) -> None:
         if state['phase'] != 'idle' and 'report_rejected' not in state:
             session = {'harness': 'opencode', 'id': state['session_id'], 'base_url': config['session_base_url']}
             status, _ = api.heartbeat(state['job']['job_id'], state['key'], config['lease_seconds'],
-                                      session if state.get('started') else None)
+                                      session if state.get('started') and not _guarded(config, state) else None)
             lost_job(state, status)
         time.sleep(seconds)
 
