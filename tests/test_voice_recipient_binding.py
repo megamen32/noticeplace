@@ -47,19 +47,38 @@ def delivered(center, *, recipient='@recipient:test', status='sent', suffix='one
     return event['incident_id'], row['id']
 
 
-def test_normal_recipient_received_ack_cancels_only_bound_repeat(center):
+def test_normal_recipient_received_ack_cancels_only_bound_repeat(center, monkeypatch):
     from notification_center.voice_recipient import VoiceRecipientContext
     incident_id, delivery_id = delivered(center)
     api = VoiceRecipientContext(center, KEY)
-    binding = api.apply({'proof':proof(), 'action':'resolve'})
+
+    # Advance a simulated second on every clock read. Reusing the one proof
+    # for this call must remain valid even as time moves between API calls.
+    tick = {'now': int(time.time())}
+    def ticking_time():
+        now = tick['now']
+        tick['now'] += 1
+        return now
+    monkeypatch.setattr(time, 'time', ticking_time)
+
+    call_id = 'd89d60d5-a408-47a8-a8de-c6eadc91ea44'
+    call_proof = proof(call_id=call_id)
+    binding = api.apply({'proof':call_proof, 'action':'resolve'})
     assert binding['incident']['id'] == incident_id
     assert binding['delivery_id'] == delivery_id
-    result = api.apply({'proof':proof(), 'action':'ack', 'binding_id':binding['binding_id'],
+
+    changed_proof = proof(call_id=call_id)
+    assert changed_proof != call_proof
+    with pytest.raises(ValidationError, match='recipient binding changed or expired'):
+        api.apply({'proof':changed_proof, 'action':'ack', 'binding_id':binding['binding_id'],
+                   'utterance':'Получил тестовое уведомление'})
+
+    result = api.apply({'proof':call_proof, 'action':'ack', 'binding_id':binding['binding_id'],
                         'utterance':'Получил тестовое уведомление'})
     assert result['incident']['state'] == 'acknowledged'
     queued = center._connection.execute("SELECT COUNT(*) FROM deliveries WHERE incident_id=? AND status IN ('queued','claimed','sending')", (incident_id,)).fetchone()[0]
     assert queued == 0
-    assert api.apply({'proof':proof(), 'action':'ack', 'binding_id':binding['binding_id'],
+    assert api.apply({'proof':call_proof, 'action':'ack', 'binding_id':binding['binding_id'],
                       'utterance':'Получил уведомление'})['incident']['state'] == 'acknowledged'
 
 
