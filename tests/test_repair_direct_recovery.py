@@ -1,6 +1,8 @@
 """The reserve runner keeps its lease between polls, and tells a turn stopped before launch from one that
 may have been submitted."""
 import json
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -38,12 +40,20 @@ def test_full_loop_keeps_the_lease_between_polls_longer_than_the_lease(stack, mo
     beats = []
 
     def heartbeat_call(self, *args, **kwargs):
+        if not beats:
+            # Unrelated threads in the same pytest worker may sleep at any point.
+            before = clock.now
+            sleeper = threading.Thread(target=lambda: time.sleep(0.001))
+            sleeper.start()
+            sleeper.join()
+            assert clock.now == before
         beats.append(clock.now)
         clock.now += latency
         return 200, {}
 
     monkeypatch.setattr(runner.Api, 'heartbeat', heartbeat_call)
-    monkeypatch.setattr(runner.time, 'sleep', clock.sleep)
+    # Replacing time.sleep itself would also advance the test clock in unrelated threads.
+    monkeypatch.setattr(runner, 'time', SimpleNamespace(**(vars(time) | {'sleep': clock.sleep})))
     assert runner.main(['--project', 'test', '--config', str(path), '--state-dir', str(folder)]) == 130
     gaps = [later - earlier for earlier, later in zip(beats, beats[1:] + [clock.now])]
     assert clock.now > 1000 + 5 * 90 and max(gaps) < 60
