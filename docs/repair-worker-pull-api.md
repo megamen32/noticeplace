@@ -253,3 +253,12 @@ Agent Herder hand-out and reserve have a companion change; existing workflows
 and legacy claims are not switched over by this patch. Install neither path
 until the exact linked changes pass CI and a separately authorized native
 composition is available.
+
+For an isolated drill of the native seam, run
+`python3 scripts/repair-direct-drill.py --native-fixture`. This uses a separate
+SQLite database, loopback HTTP, fresh fixture bans and a stand-in Herder.
+The fixture starts the stand-in only through the admitted callback. The drill
+requires one durable invocation, one matching callback, closure by the source
+check, and no new claim or start after Herder returns. It uses no real model,
+provider credentials, or notification recipients; it does not qualify a
+production native port or configure the unit.

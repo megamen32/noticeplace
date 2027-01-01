@@ -3,6 +3,7 @@
 """Drill of the repair runner without Agent Herder, on a separate Notice Place.
 
     python3 scripts/repair-direct-drill.py            # a stand-in opencode: fast, no model
+    python3 scripts/repair-direct-drill.py --native-fixture  # real admission, no provider
     python3 scripts/repair-direct-drill.py --real --model minimax-coding-plan/MiniMax-M3.1-Flash
 
 A stand-in herder (a process that answers /health) dies. The runner, which cannot reach
@@ -33,15 +34,17 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 
-from notification_center import herder_bans_store  # noqa: E402
+from notification_center import herder_bans_store, repair_direct  # noqa: E402
 from notification_center.core import NotificationCenter  # noqa: E402
 from notification_center.http_api import build_handler  # noqa: E402
 from notification_center.repair_direct import _MODEL  # noqa: E402
 from notification_center.repair_pull_store import issue_worker_token  # noqa: E402
-from fake_opencode import install  # noqa: E402
+from fake_opencode import DEFAULT_ANSWER, install  # noqa: E402
 
 PROJECT, DIAGNOSIS = 'drill', 'gptadmin.agent:health-diagnosis'
 FIXTURE_MODEL = 'minimax-coding-plan/drill-stub'
+INSTANCE, ACCOUNT = 'opencode-noticeplace-local', 'minimax/drill'
+LOOPBACK = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def say(message: str) -> None:
@@ -69,7 +72,7 @@ def stand_in(port: int, folder: str) -> int:
 
 def health(port: int) -> bool:
     try:
-        with urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=2) as response:
+        with LOOPBACK.open(f'http://127.0.0.1:{port}/health', timeout=2) as response:
             return response.status == 200 and json.loads(response.read()).get('ok') is True
     except (urllib.error.URLError, OSError, ValueError):
         return False
@@ -97,11 +100,58 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
+class NativeFixture:
+    """The admitted callback can only restart this drill's loopback stand-in."""
+
+    def __init__(self, root: Path, port: int):
+        self.root, self.port = root, port
+
+    def run(self, session, model, prompt, invoke):
+        invocation = 'drill:' + session['id']
+        marker = prompt.rsplit('\n', 1)[-1]
+
+        def start_once():
+            with (self.root / 'native-starts.jsonl').open('a') as log:
+                log.write(json.dumps({'session': session['id'], 'invocation': invocation, 'marker': marker}) + '\n')
+            if start_stand_in(self.port, str(self.root)) != 0:
+                return '', 'Stand-in did not restart'
+            return DEFAULT_ANSWER, None
+
+        return invoke(invocation, INSTANCE, ACCOUNT, model, start_once)
+
+    def readback(self, session, marker):
+        # Query the exact callback and its effect without starting the stand-in again.
+        if (any(row['session'] == session['id'] and row['marker'] == marker for row in native_starts(self.root))
+                and health(self.port)):
+            return DEFAULT_ANSWER, None
+        return '', repair_direct._UNCONFIRMED_TURN
+
+
+def native_fixture_round(root: Path, port: int) -> int:
+    config = repair_direct.load_config(root / 'config.json', PROJECT)
+    assert config['native_admission'] is True
+    config['_native_port'] = NativeFixture(root, port)
+    folder = root / 'state'
+    folder.mkdir(mode=0o700, exist_ok=True)
+    state = repair_direct.State(folder / f'{PROJECT}.json')
+    # The drill always waits for this subprocess before launching another.
+    repair_direct.tick(config, repair_direct.Api(config), state)
+    return 0 if state['phase'] == 'idle' else 1
+
+
+def native_starts(root: Path) -> list:
+    log = root / 'native-starts.jsonl'
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
 # ---- the drill itself ----------------------------------------------------------------------
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--real', action='store_true', help='the real OpenCode instead of the stand-in')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--real', action='store_true', help='the real OpenCode instead of the stand-in')
+    mode.add_argument('--native-fixture', action='store_true', help='exercise native admission with no provider')
+    parser.add_argument('--native-fixture-round', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--model', help='explicit minimax-coding-plan model for --real')
     parser.add_argument('--keep', action='store_true', help='keep the drill folder')
     parser.add_argument('--stand-in', action='store_true', help=argparse.SUPPRESS)
@@ -113,6 +163,9 @@ def main(argv=None) -> int:
         return stand_in(args.port, args.dir)
     if args.start_stand_in:
         return start_stand_in(args.port, args.dir)
+
+    if args.native_fixture_round:
+        return native_fixture_round(Path(args.dir), args.port)
 
     if args.real != bool(args.model) or (args.model and not _MODEL.fullmatch(args.model)):
         parser.error('--real requires an explicit --model minimax-coding-plan/…')
@@ -162,7 +215,7 @@ def drill(args, root: Path, cleanup: ExitStack) -> int:
     cleanup.callback(center._connection.close)
     herder_bans_store.save(center, herder_bans_store.rule.normalize({
         'accounts': {'drill': ['minimax-coding-plan']},
-        'accountPlaces': {'minimax/drill': ['opencode-noticeplace-local/minimax-coding-plan']},
+        'accountPlaces': {ACCOUNT: [f'{INSTANCE}/minimax-coding-plan']},
         'off': [], 'places': {}, 'projects': {PROJECT: {}}}), 'fixture')
     server = ThreadingHTTPServer(('127.0.0.1', 0), build_handler(center, 'health', 'mcp'))
     cleanup.callback(server.server_close)
@@ -175,7 +228,7 @@ def drill(args, root: Path, cleanup: ExitStack) -> int:
                                          headers={'Authorization': 'Bearer ' + bearer, 'Content-Type': 'application/json',
                                                   'Idempotency-Key': 'drill:' + path + ':' + str(time.time())})
         try:
-            with urllib.request.urlopen(request, timeout=10) as response:
+            with LOOPBACK.open(request, timeout=10) as response:
                 return response.status, json.loads(response.read())
         except urllib.error.HTTPError as error:
             return error.code, json.loads(error.read() or b'{}')
@@ -186,7 +239,8 @@ def drill(args, root: Path, cleanup: ExitStack) -> int:
     herder_token = issue_worker_token(center, 'agent-herder', [PROJECT])
     config = {
         'noticeplace_url': base, 'token_file': str(root / 'token'), 'session_base_url': 'https://opencode.example.invalid',
-        'herder_url': f'http://127.0.0.1:{port}/health', 'instance': 'opencode-noticeplace-local',
+        'herder_url': f'http://127.0.0.1:{port}/health', 'instance': INSTANCE,
+        'native_admission': args.native_fixture,
         'model': args.model or FIXTURE_MODEL,
         'workdir': str(root / 'work'), 'waited_seconds': 60, 'poll_seconds': 10, 'max_seconds': 1500,
         'notes': f'This is a drill on a separate Notice Place (database {root / "drill.db"}); nobody and no real service is involved.',
@@ -226,10 +280,11 @@ def drill(args, root: Path, cleanup: ExitStack) -> int:
             status, page = call(f'/v1/verification-requests?project={PROJECT}&source_id=probe', None, 'source', 'GET')
             for request in (page or {}).get('requests', []) if status == 200 else []:
                 state = 'healthy' if health(port) else 'degraded'
+                before = center.get_incident(inc)['state']
                 _, answer = call(f'/v1/incidents/{inc}/health/check-result', {
                     'request_id': request['request_id'], 'generation': request['generation'],
                     'observed_state': state, 'evidence_refs': [f'GET /health on 127.0.0.1:{port}: {state}']}, 'source')
-                checked.append((state, answer.get('observed_state')))
+                checked.append((before, state, answer.get('observed_state')))
 
     done = threading.Event()
     source = threading.Thread(target=source_loop, daemon=True)
@@ -239,12 +294,16 @@ def drill(args, root: Path, cleanup: ExitStack) -> int:
 
     # 4. the runner: herder is unreachable for it. One round at a time, as its unit would run.
     env = dict(os.environ, PYTHONPATH=str(ROOT))
-    if not args.real:
+    if args.native_fixture:
+        env = {'PATH': os.defpath, 'HOME': str(root)}
+    elif not args.real:
         install(root / 'bin')
         env.update(PATH=f"{root / 'bin'}:{os.environ['PATH']}", FAKE_OPENCODE_LOG=str(root / 'opencode.log'),
                    FAKE_OPENCODE_RUN=restart)
     runner = [sys.executable, '-m', 'notification_center.repair_direct', '--project', PROJECT, '--config', str(root / 'config.json'),
               '--state-dir', str(root / 'state'), '--once']
+    if args.native_fixture:
+        runner = [sys.executable, __file__, '--native-fixture-round', '--port', str(port), '--dir', str(root)]
     starts = []
     for attempt in range(3):
         run = run_round(runner, env, timeout=1700)
@@ -273,22 +332,41 @@ def drill(args, root: Path, cleanup: ExitStack) -> int:
         say(f'{"PASS" if holds else "FAIL"} {name}: {detail}')
     proof('the runner claimed the job as np-direct', bool(lease) and lease['worker'] == 'np-direct' and lease['request_key'].startswith(f'direct:{PROJECT}:'),
           f"worker={lease['worker'] if lease else None} key={lease['request_key'] if lease else None}")
-    proof('exactly one session started', len(starts) == 1, f'{len(starts)} start(s): ' + (starts[0].split('repair-direct: ')[-1] if starts else 'none'))
+    if args.native_fixture:
+        admitted = [row['invocation'] for row in center._connection.execute(
+            'SELECT invocation FROM repair_native_invocations')]
+        callbacks = [(row['session'], row['invocation']) for row in native_starts(root)]
+        expected = [(session['id'], admitted[0])] if session and len(admitted) == 1 else []
+        proof('exactly one session started through native admission',
+              bool(expected) and callbacks == expected and not starts,
+              f'grants={len(admitted)} callbacks={len(callbacks)} CLI starts={len(starts)}')
+    else:
+        proof('exactly one session started', len(starts) == 1, f'{len(starts)} start(s): ' + (starts[0].split('repair-direct: ')[-1] if starts else 'none'))
     proof('the session is linked and reported done', bool(session) and bool(report) and report['outcome'] == 'done',
           f"session={session['id'] if session else None} outcome={report['outcome'] if report else None} summary={report['summary'][:120] if report else None}")
     proof('the stand-in herder is back', health(port), f'GET http://127.0.0.1:{port}/health')
-    proof('the source check closed the incident', incident['state'] == 'resolved' and ('healthy', 'healthy') in checked, f'state={incident["state"]} checks={checked}')
+    proof('the source check closed the incident', incident['state'] == 'resolved' and ('open', 'healthy', 'healthy') in checked, f'state={incident["state"]} checks={checked}')
 
     # 6. herder is up again: it starts nothing, and the runner stays out.
     time.sleep(3)
-    claim_status, claimed = call('/v1/repair-jobs/claim', {'request_key': 'agent-herder:after'}, herder_token)
+    claim = {'request_key': 'agent-herder:after'}
+    if args.native_fixture:
+        claim['native_admission'] = True
+    claim_status, claimed = call('/v1/repair-jobs/claim', claim, herder_token)
     run = run_round(runner, env, timeout=120)
     later = [line for line in run.stdout.splitlines() if ' repair-direct: start ' in line]
+    if args.native_fixture:
+        later += native_starts(root)[len(callbacks):]
     proof('herder back up starts nothing a second time',
           claim_status == 200 and 'job' in claimed and claimed['job'] is None and run.returncode == 0 and not later,
           f'herder claim HTTP {claim_status} job={claimed.get("job")}; runner exit={run.returncode}, starts={len(later)}')
-    turns = len((root / 'opencode.log').read_text().splitlines()) if (root / 'opencode.log').exists() else None
-    say(f'stand-in opencode turns: {turns}' if turns is not None else 'real OpenCode ran the session')
+    if args.native_fixture:
+        say('native fixture only: no real model or provider')
+    elif args.real:
+        say('real OpenCode mode')
+    else:
+        log = root / 'opencode.log'
+        say(f'stand-in opencode turns: {len(log.read_text().splitlines()) if log.exists() else 0}')
 
     say('DRILL PASSED' if ok else 'DRILL FAILED')
     return 0 if ok else 1
