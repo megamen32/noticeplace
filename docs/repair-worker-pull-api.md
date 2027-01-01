@@ -182,7 +182,7 @@ Config (`config.json`, one file for every project; `projects.<name>` holds what 
   with every call, since nobody refreshes the copy.
 - `waited_seconds` (60–3600, 300): how long a critical job may wait for herder. `poll_seconds`
   (10–3600, 60, shorter than `waited_seconds`): how often the runner looks. `lease_seconds`
-  (60–3600, 600) and `heartbeat_seconds` (240): the lease. `max_seconds` (4 h): one turn of the
+  (60–3600, 600) and `heartbeat_seconds` (240): the lease. The runner caps renewal cadence and heartbeat HTTP timeout at one third of the lease, and stops local work if a renewal is unconfirmed or arrives too late. `max_seconds` (4 h): one turn of the
   session is killed after that.
 - `instance` (`opencode-noticeplace-local`): the place the bans copy knows. Set the
   explicit subscription `model` (or use ordered lists as described above).

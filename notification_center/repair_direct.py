@@ -32,6 +32,7 @@ from typing import Any, Mapping
 
 from .incident_story import clip
 from .repair_pull import WAIT_DEFAULT, WAIT_MIN, WAIT_MAX
+from .repair_direct_lease import LeaseGuard, confirmed_heartbeat, heartbeat_interval, heartbeat_timeout
 from .repair_direct_turn import (_LIMIT, _UNCONFIRMED_TURN, _readback, _rejected_before_work, run_opencode,
                                  sync_directory, transcript_result)
 
@@ -347,7 +348,8 @@ class Api:
                                          headers={'Authorization': 'Bearer ' + self._token,
                                                   'Content-Type': 'application/json'})
         try:
-            with self._opener.open(request, timeout=30) as response:
+            timeout = heartbeat_timeout(self._config) if path.endswith('/heartbeat') else 30
+            with self._opener.open(request, timeout=timeout) as response:
                 return response.status, json.loads(response.read() or b'null')
         except urllib.error.HTTPError as error:
             with error:
@@ -393,9 +395,9 @@ def herder_down(config: Mapping[str, Any]) -> bool:
 
 def keep_alive(api: Api, job_id: str, key: str, config, done: threading.Event, lost: threading.Event, link: dict) -> None:
     """Extend the lease while the session runs; a refused heartbeat means the job is no longer ours."""
-    while not done.wait(config['heartbeat_seconds']):
-        status, _ = api.heartbeat(job_id, key, config['lease_seconds'], link.get('session'))
-        if status in (409, 404):
+    while not done.wait(heartbeat_interval(config)):
+        status, _ = confirmed_heartbeat(api, config, job_id, key, config['lease_seconds'], link.get('session'), guard=lost)
+        if status != 200:
             log(f'heartbeat refused: HTTP {status}; leaving job {job_id}')
             lost.set()
             return
@@ -502,7 +504,7 @@ def work(config, api: Api, state: State) -> None:
     """Finish a durable turn result first; otherwise run under Notice Place's lease and start verdict."""
     job, key = state['job'], state['key']
     session = {'harness': 'opencode', 'id': state['session_id'], 'base_url': config['session_base_url']}
-    lost, done = threading.Event(), threading.Event()
+    lost, done = LeaseGuard(config['lease_seconds']), threading.Event()
     link = {'session': session} if state.get('started') else {}
     beater = threading.Thread(target=keep_alive, args=(api, job['job_id'], key, config, done, lost, link), daemon=True)
     beater.start()
@@ -514,8 +516,8 @@ def work(config, api: Api, state: State) -> None:
             failures, index = [], 0 if order else None
             while index is not None and not lost.is_set():
                 _, account, model = order[index]
-                status, beat = api.heartbeat(job['job_id'], key, config['lease_seconds'], session,
-                                             start={'instance': config['instance'], 'model': model})
+                status, beat = confirmed_heartbeat(api, config, job['job_id'], key, config['lease_seconds'], session,
+                                             guard=lost, start={'instance': config['instance'], 'model': model})
                 if status != 200 or not isinstance(beat, dict):
                     lost_job(state, status)
                     return
@@ -568,8 +570,8 @@ def with_replies(config, api: Api, state: State, session, lost: threading.Event)
         # A configuration change cannot send a reply via a provider no longer permitted.
         if not _MODEL.fullmatch(model):
             break
-        status, beat = api.heartbeat(job_id, state['key'], config['lease_seconds'], session,
-                                     start={'instance': config['instance'], 'model': model})
+        status, beat = confirmed_heartbeat(api, config, job_id, state['key'], config['lease_seconds'], session,
+                                     guard=lost, start={'instance': config['instance'], 'model': model})
         if status != 200 or not isinstance(beat, dict):
             if status in (404, 409):
                 lost_job(state, status)
@@ -577,7 +579,8 @@ def with_replies(config, api: Api, state: State, session, lost: threading.Event)
             if state.get('pending_reply'):
                 return  # already captured: keep it for the next authorised turn
             # A completed turn is already durable: report it even if the reply read failed.
-            break
+            _reporting(state, state['answer'])
+            return
         if beat.get('session_admitted') is not True or (beat.get('start') or {}).get('verdict') != 'allowed':
             break
         reply = state.get('pending_reply')
@@ -708,7 +711,7 @@ def rest_steps(state: Mapping[str, Any], poll: float, heartbeat: float) -> list[
 
 def rest(config, api: Api, state: State) -> None:
     """Wait for the next poll without losing the job: poll_seconds may be longer than lease_seconds."""
-    for seconds in rest_steps(state, config['poll_seconds'], config['heartbeat_seconds']):
+    for seconds in rest_steps(state, config['poll_seconds'], heartbeat_interval(config)):
         if state['phase'] != 'idle' and 'report_rejected' not in state:
             session = {'harness': 'opencode', 'id': state['session_id'], 'base_url': config['session_base_url']}
             status, _ = api.heartbeat(state['job']['job_id'], state['key'], config['lease_seconds'],

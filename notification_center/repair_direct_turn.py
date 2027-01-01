@@ -136,7 +136,12 @@ def run_opencode(config, session: str, model: str, prompt: str, kill: list[threa
     path = config['_transcript']
     try:
         with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as output:
-            sync_directory(path.parent)  # from here on the turn may have been submitted, also after a power loss
+            sync_directory(path.parent)  # from here on recovery must assume the turn may have been submitted
+            if any(event.is_set() for event in kill):
+                # The lease expired during disk preparation; Popen has not been called.
+                path.unlink()
+                sync_directory(path.parent)
+                return '', _NOT_LAUNCHED
             proc = subprocess.Popen(argv, cwd=config['workdir'], stdout=output, stderr=subprocess.DEVNULL,
                                     start_new_session=True, pass_fds=(config['_lock_fd'],))
     except OSError as error:
