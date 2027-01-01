@@ -212,3 +212,44 @@ already carried by the claimed job; do not invent a different plan field).
 For a mass-repair job it must send `"covers_all": true` only when the summary
 covers every named host; otherwise omit it (or send `false`) and only the lead
 incident is closed.
+
+## Opt-in native invocation admission (source only)
+
+A trusted worker may ask for `native_admission: true` when claiming. The
+claim reply must contain a `native_admission` reference (32 lowercase hex
+characters); a missing reference is **not** legacy permission to run. The
+reference locates one exact job, incident, project, worker and lease. It is
+not a credential and is useless without that worker's Bearer.
+
+Only a trusted native port can use this protocol. At each actual model
+invocation, after all queueing and route selection, the port calls
+`POST /v1/repair-jobs/{job_id}/native-start` using the worker's existing
+authentication. The exact JSON keys are `reference`, `instance`, `account`,
+`model`, `session` (the normal link object with harness `opencode`) and
+`invocation` (stable for recovery of the same invocation, distinct for a new
+one). The request cannot carry a callback, credential or bans override.
+The authority evaluates the current persisted #81 bans copy, which must be
+known, unambiguous and less than ten minutes old. It checks the incident,
+lease, session, and exact account and OpenCode `minimax-coding-plan` model.
+The first allowed call pins the session and route. An allowed response
+contains `verdict: "allowed"`, `job_id`, the exact request in `binding`, and
+`valid_for_ms` (at most 1000 ms, no longer than the lease or fresh copy).
+The host counts the entire authority round trip against this duration; it
+uses the grant only immediately at the one invocation and never stores it.
+
+An invocation ID is consumed before permission leaves Notice Place. Replay,
+expiry, refusal, unknown, missing authority, or mismatched bindings cannot
+start a model or fall through to another route. A denial from the authority
+seals the claim. An expired native claim is not reissued as a legacy claim.
+Heartbeats may keep the lease/bans current but do not grant starts; they
+cannot revive the lease or add the initial session. A report uses the session
+linked by `native-start`, not a proposed link in the report body.
+
+The direct runner's normal OpenCode CLI is **not** a native port: it cannot
+guard internal model calls. The new path needs trusted in-process composition
+and is not installed or enabled by the existing unit/config. An interrupted
+native turn is recovered by query-only readback, not a new CLI turn. The
+Agent Herder hand-out and reserve have a companion change; existing workflows
+and legacy claims are not switched over by this patch. Install neither path
+until the exact linked changes pass CI and a separately authorized native
+composition is available.

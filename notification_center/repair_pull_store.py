@@ -18,6 +18,7 @@ from . import herder_bans as bans_rule
 from . import herder_bans_store as bans
 from . import repair_batch as batch
 from . import repair_pull as rule
+from . import repair_native_start as native_start
 from .incident_story import clip
 
 _LOG = logging.getLogger(__name__)
@@ -33,6 +34,7 @@ _SCHEMA = (
     '''CREATE TABLE IF NOT EXISTS repair_pull_claims (
         worker TEXT NOT NULL, request_key TEXT NOT NULL, delivery_id TEXT NOT NULL,
         created_at REAL NOT NULL, PRIMARY KEY (worker, request_key))''',
+    *native_start.SCHEMA,
     batch.SCHEMA,
     bans.SCHEMA,
 )
@@ -135,6 +137,8 @@ def _job(center, row, lease) -> dict[str, Any]:
         job['also'] = [{k: f[k] for k in ('id', 'title', 'severity', 'source_id', 'host_id') if k in f} for f in others]
     job['prompt'] = (rule.prompt(job_kind, facts, plan=plan, diagnosis=diagnosis, continuation=continuation)
                      + batch.brief(others))
+    if guarded := native_start.opted_in(db, lease['worker'], lease['request_key']):
+        job['native_admission'] = guarded['reference']
     job['bans'] = bans.brief(db, row['project'])  # the dated copy as far as this project goes
     return job
 
@@ -143,6 +147,9 @@ def claim(center, worker: Mapping[str, Any], body: Mapping[str, Any], now: float
           waited: int | None = None) -> dict[str, Any] | None:
     """Hand out the oldest due job; with `waited` only a critical one that sat unclaimed that long."""
     key, seconds = rule.request_key(body), rule.lease_seconds(body)
+    native = body.get('native_admission', False)
+    if not isinstance(native, bool):
+        raise rule.Invalid('native_admission must be a boolean')
     projects = worker['projects']
     project = body.get('project')
     if 'project' in body:
@@ -166,7 +173,13 @@ def claim(center, worker: Mapping[str, Any], body: Mapping[str, Any], now: float
                 raise NotFound('no such repair job')
             if row['project'] not in projects:
                 raise LeaseLost('this request key is bound to a different project')
-            return _job(center, row, _lease(db, row['id']) or {'request_key': key, 'lease_until': 0})
+            lease = _lease(db, row['id'])
+            guarded = native_start.opted_in(db, worker['worker'], key)
+            current_native = lease and native_start.opted_in(db, lease['worker'], lease['request_key'])
+            if (native or guarded or current_native) and (not lease or lease['worker'] != worker['worker']
+                                                          or lease['request_key'] != key):
+                raise LeaseLost('this request does not hold the lease')
+            return _job(center, row, lease or {'worker': '', 'request_key': key, 'lease_until': 0})
         batch.release_left_behind(db, now)
         late = '' if waited is None else f" AND d.due_at<=? AND i.severity IN ({','.join('?' for _ in rule.CRITICAL)})"
         queued = db.execute(f'''SELECT d.*, i.project FROM deliveries d JOIN incidents i ON i.id=d.incident_id
@@ -203,6 +216,9 @@ def claim(center, worker: Mapping[str, Any], body: Mapping[str, Any], now: float
                 request_key=excluded.request_key, lease_until=excluded.lease_until, session_json=NULL, updated_at=excluded.updated_at''',
                 (row['id'], worker['worker'], key, now + seconds, previous['expiries'] if previous else 0, now))
             db.execute('INSERT INTO repair_pull_claims VALUES (?,?,?,?)', (worker['worker'], key, row['id'], now))
+            if native:
+                db.execute('INSERT INTO repair_native_claims(worker, request_key, reference) VALUES (?,?,?)',
+                           (worker['worker'], key, secrets.token_hex(16)))
             if joined:
                 batch.join(db, row['incident_id'], joined, now)
                 center._audit(row['incident_id'], 'repair_joined', 'policy', {'incidents': [r['incident_id'] for r in joined]})
@@ -264,6 +280,11 @@ def heartbeat(center, worker, job_id: str, body: Mapping[str, Any], now: float |
     with center._lock:
         with db:
             row, lease = _held(center, worker, job_id, key)
+            guarded = native_start.opted_in(db, worker['worker'], key)
+            if guarded is not None and (lease['lease_until'] <= now or guarded['blocked']):
+                raise LeaseLost('the native start claim is expired or blocked')
+            if guarded is not None and ('start' in body or link is not None and not lease['session_json']):
+                raise Forbidden('this claim requires native-start to admit a session')
             _running(db, row, lease, now)
             db.execute('UPDATE repair_pull_leases SET lease_until=?, updated_at=? WHERE delivery_id=?',
                        (max(lease['lease_until'], now + seconds), now, job_id))
@@ -334,6 +355,8 @@ def report(center, worker, job_id: str, body: Mapping[str, Any], now: float | No
         if repeated and prior != stored:
             raise LeaseLost('a different report was already recorded')
         if not repeated:
+            if native_start.opted_in(db, worker['worker'], key) and parsed['session']:
+                raise rule.Invalid('native reports use only the session linked by native-start')
             _running(db, row, lease, now)
     effect = rule.report_effect(rule.kind(row['channel'], row['delivery_key']), parsed)
     if not repeated:
@@ -511,6 +534,8 @@ def expire_leases(center, now: float | None = None) -> int:
             WHERE d.status='sending' AND l.report_json IS NULL AND l.lease_until<=? LIMIT 50''', (now,)).fetchall()
         for lease in rows:
             decision = rule.expiry(lease, now)
+            if decision == 'requeue' and native_start.opted_in(db, lease['worker'], lease['request_key']):
+                decision = 'did_not_finish'  # never downgrade an expired native claim to legacy
             if decision == 'requeue':
                 db.execute('''UPDATE deliveries SET status='queued', due_at=COALESCE(claimed_at, ?), claimed_at=NULL,
                     updated_at=? WHERE id=? AND status='sending' ''', (now, now, lease['delivery_id']))
