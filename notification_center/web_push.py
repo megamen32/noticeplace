@@ -147,7 +147,7 @@ def schedule(center, ident, now, resolved=False):
 
 def public_origin(value):
     """Only an explicit HTTP(S) origin can send a browser to another site."""
-    if len(value) > 1024 or any(c.isspace() or ord(c) < 33 or ord(c) == 127 or c in '\\?#%' for c in value):
+    if len(value) > 1024 or any(c.isspace() or ord(c) < 33 or ord(c) == 127 or c in '\\?#%^<>|' for c in value):
         return ''
     try:
         parts = urlsplit(value)
