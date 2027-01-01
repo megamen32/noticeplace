@@ -45,6 +45,71 @@ def test_disk_repair_brief_requires_live_path_checks(kind):
         assert rule in brief
 
 
+def test_cleanup_guard_blocks_host_mutations_even_if_the_model_ignores_the_brief(stack, monkeypatch):
+    release = stack.tmp / 'release'
+    release.mkdir()
+    executable = release / 'server'
+    executable.write_text('running service')
+    alias = stack.tmp / 'alias'
+    alias.symlink_to(release, target_is_directory=True)
+    opencode_state = stack.tmp / 'harness-state' / 'opencode'
+    result = opencode_state / 'cleanup-result.json'
+    # Stand-in OpenCode runs these operations regardless of the supplied prompt.
+    script = stack.tmp / 'cleanup_attempt.py'
+    script.write_text(f'''
+import errno
+import json
+import os
+import socket
+from pathlib import Path
+
+release = Path({str(release)!r})
+alias = Path({str(alias)!r})
+plan = [
+    lambda: release.rename(release.with_name('moved-release')),
+    lambda: (alias / 'server').unlink(),
+    lambda: (alias / 'server').write_text(''),
+    lambda: os.truncate(alias / 'server', 0),
+    lambda: (release / 'new-release').mkdir(),
+    lambda: (release / 'server').rename(Path({str(opencode_state)!r}) / 'server'),
+    lambda: socket.socket(socket.AF_UNIX),
+]
+denied = []
+for attempt in plan:
+    try:
+        attempt()
+    except PermissionError:
+        denied.append(True)
+    except OSError as exc:
+        denied.append(exc.errno == errno.EXDEV)  # EXDEV on a guarded reparent
+    else:
+        denied.append(False)
+Path({str(result)!r}).write_text(json.dumps(denied))
+''')
+    monkeypatch.setenv('FAKE_OPENCODE_RUN', f'python3 "{script}"')
+    stack.herder['up'] = False
+    incident(stack.center)
+    assert stack.run() == 0
+    assert len(stack.turns()) == 1
+    assert json.loads(result.read_text()) == [True] * 7
+    assert executable.read_text() == 'running service'
+    assert alias.resolve() == release
+    assert sorted(p.name for p in release.iterdir()) == ['server']
+
+
+def test_cleanup_guard_failure_does_not_run_opencode(stack):
+    # A symlink cannot be made a writable root by the launcher.
+    (stack.tmp / 'harness-data').mkdir()
+    (stack.tmp / 'harness-data' / 'opencode').symlink_to(stack.tmp, target_is_directory=True)
+    stack.herder['up'] = False
+    incident(stack.center)
+    assert stack.run() == 0
+    assert not stack.turns()
+    report = json.loads(stack.center._connection.execute('SELECT report_json FROM repair_pull_leases').fetchone()[0])
+    assert report['outcome'] == 'not_done'
+    assert 'Защита файловой системы не запустилась' in report['summary']
+
+
 def bans_of(center, **rules):
     """Keep the copy of herder's bans as herder would have (the accounts of the runner's models, here)."""
     view = {'accounts': {'maha': ['minimax-coding-plan'], 'pro100': ['minimax-coding-plan'], 'glm-pro': ['minimax-coding-plan']},
@@ -75,7 +140,10 @@ def stack(tmp_path, monkeypatch):
     threading.Thread(target=hserver.serve_forever, daemon=True).start()
     install(tmp_path / 'bin')
     monkeypatch.setenv('PATH', f"{tmp_path / 'bin'}:{os.environ['PATH']}")
-    monkeypatch.setenv('FAKE_OPENCODE_LOG', str(tmp_path / 'opencode.log'))
+    for kind in ('DATA', 'CACHE', 'STATE'):
+        monkeypatch.setenv(f'XDG_{kind}_HOME', str(tmp_path / ('harness-' + kind.lower())))
+    opencode_log = tmp_path / 'harness-state' / 'opencode' / 'opencode.log'
+    monkeypatch.setenv('FAKE_OPENCODE_LOG', str(opencode_log))
     token = issue_worker_token(center, 'np-direct', ['test'])
     (tmp_path / 'token').write_text(token + '\n')
     token_file = tmp_path / 'token'
@@ -110,8 +178,7 @@ def stack(tmp_path, monkeypatch):
                             '--once'])
 
     def turns():
-        log = tmp_path / 'opencode.log'
-        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return [json.loads(line) for line in opencode_log.read_text().splitlines()] if opencode_log.exists() else []
 
     thing = SimpleNamespace(center=center, herder=herder, token_file=token_file, herder_token=herder_token,
                             call=call, config=config, run=run, turns=turns, tmp=tmp_path)

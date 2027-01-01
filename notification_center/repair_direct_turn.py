@@ -10,6 +10,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import repair_direct_guard as guard
+
 _LIMIT = re.compile(r'limit|quota|exhaust|429|rate.?limit|usage cap', re.I)
 
 
@@ -26,6 +28,8 @@ def run_result(lines: list[str], returncode: int | None) -> tuple[str, str | Non
             continue
         if event.get('type') == 'error':
             error = event.get('error') or {}
+            if error.get('name') == guard.GUARD_FAILED:
+                return '', _GUARD_FAILED
             data = error.get('data') or {}
             kind = error.get('type') or error.get('name')
             message = error.get('message') or data.get('message')
@@ -48,6 +52,7 @@ def sync_directory(path: Path) -> None:
         os.close(directory)
 
 
+_GUARD_FAILED = 'The local OpenCode cleanup guard could not be installed.'
 _NOT_LAUNCHED = 'The turn was stopped before OpenCode was started.'
 _UNCONFIRMED_TURN = 'OpenCode did not confirm the end of the turn; check the linked session before another repair.'
 
@@ -82,7 +87,7 @@ def transcript_result(path: Path, returncode: int | None = None) -> tuple[str, s
 def _readback(config, session: str, marker: str) -> tuple[str, str | None]:
     """Read the exact turn from the harness, not merely the last answer in this session."""
     try:
-        proc = subprocess.run(['opencode', 'session', 'export', session], cwd=config['workdir'],
+        proc = subprocess.run(guard.argv(['session', 'export', session]), cwd=config['workdir'], stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, check=True)
         export = json.loads(proc.stdout)
         if export['info']['id'] != session:
@@ -132,7 +137,7 @@ def run_opencode(config, session: str, model: str, prompt: str, kill: list[threa
     """One turn; write JSON directly to disk so a restarted runner can read back its result."""
     if any(event.is_set() for event in kill):
         return '', _NOT_LAUNCHED
-    argv = ['opencode', 'run', '--format', 'json', '--session', session, '-m', model, prompt]
+    argv = guard.argv(['run', '--format', 'json', '--session', session, '-m', model, prompt])
     path = config['_transcript']
     try:
         with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as output:
@@ -142,7 +147,8 @@ def run_opencode(config, session: str, model: str, prompt: str, kill: list[threa
                 path.unlink()
                 sync_directory(path.parent)
                 return '', _NOT_LAUNCHED
-            proc = subprocess.Popen(argv, cwd=config['workdir'], stdout=output, stderr=subprocess.DEVNULL,
+            proc = subprocess.Popen(argv, cwd=config['workdir'], stdin=subprocess.DEVNULL,
+                                    stdout=output, stderr=subprocess.DEVNULL,
                                     start_new_session=True, pass_fds=(config['_lock_fd'],))
     except OSError as error:
         return '', f'opencode could not start: {error}'

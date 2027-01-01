@@ -16,6 +16,7 @@ import argparse
 from contextlib import ExitStack
 import json
 import os
+import shlex
 import signal
 import shutil
 import socket
@@ -150,10 +151,17 @@ def run_round(runner, env, timeout):
 
 
 def drill(args, root: Path, cleanup: ExitStack) -> int:
-    cleanup.callback(stop_stand_in, root)
+    # Only the fixture daemon's own PID/port files need sandbox write access.
+    state_home = Path(os.environ.get('XDG_STATE_HOME', '')) if args.real else root
+    if not state_home.is_absolute():
+        state_home = Path.home() / '.local/state'
+    opencode_state = state_home / 'opencode'
+    opencode_state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stand_in_dir = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=opencode_state)))
+    cleanup.callback(stop_stand_in, stand_in_dir)
     port = free_port()
-    restart = f'python3 {ROOT / "scripts" / "repair-direct-drill.py"} --start-stand-in --port {port} --dir {root}'
-    assert start_stand_in(port, str(root)) == 0
+    restart = shlex.join(['python3', __file__, '--start-stand-in', '--port', str(port), '--dir', str(stand_in_dir)])
+    assert start_stand_in(port, str(stand_in_dir)) == 0
     say(f'stand-in herder is up on 127.0.0.1:{port}; the drill folder is {root}')
 
     center = NotificationCenter(root / 'drill.db', {
@@ -195,12 +203,12 @@ def drill(args, root: Path, cleanup: ExitStack) -> int:
     (root / 'config.json').chmod(0o600)
 
     # 1. herder dies: no process answers on the port.
-    stop_stand_in(root)
+    stop_stand_in(stand_in_dir)
     for _ in range(50):
         if not health(port):
             break
         time.sleep(0.1)
-    (root / 'herder.pid').unlink()
+    (stand_in_dir / 'herder.pid').unlink()
     assert not health(port)
 
     # 2. the watchdog reports it as a critical incident; the job is due at once (backdated past the two-minute settle).
@@ -241,8 +249,9 @@ def drill(args, root: Path, cleanup: ExitStack) -> int:
     env = dict(os.environ, PYTHONPATH=str(ROOT))
     if not args.real:
         install(root / 'bin')
-        env.update(PATH=f"{root / 'bin'}:{os.environ['PATH']}", FAKE_OPENCODE_LOG=str(root / 'opencode.log'),
-                   FAKE_OPENCODE_RUN=restart)
+        env.update(PATH=f"{root / 'bin'}:{os.environ['PATH']}", FAKE_OPENCODE_LOG=str(opencode_state / 'opencode.log'),
+                   FAKE_OPENCODE_RUN=restart, XDG_STATE_HOME=str(state_home),
+                   XDG_CACHE_HOME=str(root / 'cache'), XDG_DATA_HOME=str(root / 'data'))
     runner = [sys.executable, '-m', 'notification_center.repair_direct', '--project', PROJECT, '--config', str(root / 'config.json'),
               '--state-dir', str(root / 'state'), '--once']
     starts = []
@@ -287,7 +296,8 @@ def drill(args, root: Path, cleanup: ExitStack) -> int:
     proof('herder back up starts nothing a second time',
           claim_status == 200 and 'job' in claimed and claimed['job'] is None and run.returncode == 0 and not later,
           f'herder claim HTTP {claim_status} job={claimed.get("job")}; runner exit={run.returncode}, starts={len(later)}')
-    turns = len((root / 'opencode.log').read_text().splitlines()) if (root / 'opencode.log').exists() else None
+    log = opencode_state / 'opencode.log'
+    turns = len(log.read_text().splitlines()) if not args.real and log.exists() else None
     say(f'stand-in opencode turns: {turns}' if turns is not None else 'real OpenCode ran the session')
 
     say('DRILL PASSED' if ok else 'DRILL FAILED')
