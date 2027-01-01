@@ -143,3 +143,22 @@ def test_a_start_verdict_arriving_after_the_lease_cannot_launch(stack, monkeypat
     monkeypatch.setattr(runner.Api, 'heartbeat', delayed)
     assert stack.run(stack.config(lease_seconds=60, heartbeat_seconds=20)) == 1
     assert not stack.turns()
+
+
+def test_lease_expiring_while_preparing_launch_cannot_start(stack, monkeypatch):
+    from notification_center import repair_direct_turn
+
+    incident(stack.center)
+    stack.herder['up'] = False
+    clock = Clock(1100)
+    actual = repair_direct_turn.sync_directory
+
+    def delayed(path):
+        actual(path)
+        clock.now += 61
+
+    monkeypatch.setattr(runner.time, 'monotonic', clock.time)
+    monkeypatch.setattr(repair_direct_turn, 'sync_directory', delayed)
+    assert stack.run(stack.config(lease_seconds=60, heartbeat_seconds=20)) == 1
+    assert not stack.turns()
+    assert not (stack.tmp / 'state' / 'test.turn.jsonl').exists()
