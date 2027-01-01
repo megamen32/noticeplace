@@ -160,3 +160,20 @@ def test_guarded_direct_runner_neither_downgrades_nor_replays_after_restart(stac
     assert cfg['_native_port'].calls == []
     assert len(cfg['_native_port'].recoveries) == 1
     assert stack.turns() == []
+
+
+def test_guarded_recovery_reads_back_after_claim_refusal_and_keeps_pending_if_unknown(stack):
+    job, _ = claim(stack)
+    cfg = runner.load_config(stack.config(native_admission=True), 'test')
+    cfg['_native_port'] = FakePort()
+    api = runner.Api(cfg)
+    state = runner.State(stack.tmp / 'refused-heartbeat-state.json')
+    state.update(phase='working', key=job['request_key'], job=job, session_id=SESSION['id'],
+                 running={'model': MODEL, 'reply': False, 'marker': 'stable-marker'}, started=True)
+    state.save()
+    api.heartbeat = lambda *args: (409, {})
+
+    assert not runner._recover_turn(cfg, api, state, SESSION)
+    assert cfg['_native_port'].recoveries == ['stable-marker']
+    assert state['running']['status'] == 'reconciliation_pending'
+    assert state['phase'] == 'working'

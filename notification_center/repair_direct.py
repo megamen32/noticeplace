@@ -509,6 +509,18 @@ def _recover_turn(config, api: Api, state: State, session: dict) -> bool:
         status, _ = api.heartbeat(state['job']['job_id'], state['key'], config['lease_seconds'],
                                   None if _guarded(config, state) else session)
         if status != 200:
+            if guarded:
+                # A sealed or expired claim cannot renew, but its admitted invocation
+                # still requires query-only reconciliation before local state is cleared.
+                port = config.get('_native_port')
+                marker = pending.get('marker')
+                if port is not None and marker:
+                    text, error = port.readback(session, marker)
+                    if error is None:
+                        _save_turn_answer(state, pending['model'], text,
+                                          state.get('pending_reply') if pending['reply'] else None)
+                        return True
+                return False
             lost_job(state, status)
             return False
         marker = pending.get('marker')
@@ -769,7 +781,9 @@ def rest(config, api: Api, state: State) -> None:
             session = {'harness': 'opencode', 'id': state['session_id'], 'base_url': config['session_base_url']}
             status, _ = api.heartbeat(state['job']['job_id'], state['key'], config['lease_seconds'],
                                       session if state.get('started') and not _guarded(config, state) else None)
-            lost_job(state, status)
+            if not (_guarded(config, state) and state.get('running')
+                    and state['running'].get('status') == 'reconciliation_pending'):
+                lost_job(state, status)
         time.sleep(seconds)
 
 
