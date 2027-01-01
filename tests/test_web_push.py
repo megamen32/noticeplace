@@ -43,6 +43,72 @@ def test_owner_api(tmp_path, monkeypatch):
             thread.join()
 
 
+def test_relay_bearer_can_only_mutate_owner_subscriptions(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from http.client import HTTPConnection
+    from http.server import ThreadingHTTPServer
+    from threading import Thread
+
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    from notification_center.http_api import build_handler
+
+    token = 'relay-fixture-not-a-production-secret'
+    digest = sha256(token.encode()).hexdigest()
+    monkeypatch.setenv('NOTIFY_PUSH_RELAY_TOKEN_SHA256', digest)
+    monkeypatch.setenv('NOTIFY_PUSH_TOKEN', 'fixture-owner')
+    monkeypatch.setenv('NOTIFY_PUSH_OWNER', 'me')
+    monkeypatch.setattr(push, 'config', lambda: {'enabled': True, 'reason': ''})
+    center = NotificationCenter(tmp_path / 'db', {'producer': dict(project='test', max_severity='critical')})
+    with ThreadingHTTPServer(('127.0.0.1', 0), build_handler(center, 'health', 'mcp')) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            def request(method, path, *, bearer=token, body=None):
+                conn = HTTPConnection(*server.server_address, timeout=3)
+                try:
+                    conn.request(method, path, json.dumps(body or {}),
+                                 {'Authorization': 'Bearer ' + bearer, 'Content-Type': 'application/json',
+                                  'Idempotency-Key': 'push-relay-scope-fixture'})
+                    response = conn.getresponse()
+                    return response.status, json.loads(response.read())
+                finally:
+                    conn.close()
+
+            path = '/v1/push/subscriptions'
+            endpoint = 'https://fcm.googleapis.com/relay-fixture'
+            public = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+                Encoding.X962, PublicFormat.UncompressedPoint)
+            sub = {'endpoint': endpoint, 'owner': 'someone-else',
+                   'keys': {'auth': 'A' * 22, 'p256dh': base64.urlsafe_b64encode(public).decode().rstrip('=')}}
+            assert request('POST', path, bearer=digest, body=sub)[0] == 403
+            assert request('POST', path, bearer='wrong', body=sub)[0] == 403
+
+            status, enrolled = request('POST', path, body=sub)
+            assert status == 200
+            assert request('POST', path, body=sub) == (200, enrolled)
+            assert request('GET', path)[0] == 403
+            assert request('GET', '/v1/push/config')[0] == 403
+            assert request('POST', '/v1/push/test', body={'id': enrolled['id']})[0] == 403
+            assert request('DELETE', '/v1/push/test', body={'id': enrolled['id']})[0] == 403
+            assert request('POST', path + '?scope=other', body=sub)[0] == 403
+            event = dict(schema='notify.event.v1', project='test', recipient='me', kind='incident',
+                         severity='critical', title='Fixture', body='Fixture', dedup_key='relay-scope')
+            assert request('POST', '/v1/events', body=event)[0] == 401
+            assert request('GET', '/health')[0] == 401
+
+            status, listed = request('GET', path, bearer='fixture-owner')
+            assert status == 200
+            assert [d['id'] for d in listed['devices']] == [enrolled['id']]
+            assert request('DELETE', path, body={'endpoint': endpoint}) == (200, {'removed': True})
+            assert request('DELETE', path, body={'endpoint': endpoint}) == (200, {'removed': False})
+            monkeypatch.delenv('NOTIFY_PUSH_RELAY_TOKEN_SHA256')
+            assert request('POST', path, body=sub)[0] == 403
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def test_push(tmp_path, monkeypatch):
     pytest.importorskip('pywebpush')
     import requests, http_ece
