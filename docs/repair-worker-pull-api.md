@@ -158,7 +158,10 @@ per project; set each project’s token_file to its own token path):
 Way back: `systemctl --user disable --now noticeplace-repair-direct@<project>.service`. Jobs then
 wait for herder as before. Keep or revoke the worker token separately. Use the same state
 directory for the manual runner and the service; a per-project process lock prevents
-overlap. The runner first reads the local transcript. Without a terminal receipt it keeps
+overlap. Between polls the runner keeps the lease of the job it holds, so `poll_seconds` may be
+longer than `lease_seconds`. The transcript file is created before OpenCode starts: a turn without
+one was stopped before launch, and it starts after a fresh verdict. Otherwise the runner first
+reads the local transcript. Without a terminal receipt it keeps
 the turn as `reconciliation_pending` in its private state file and logs the session ID.
 While renewing the lease, it uses query-only `opencode session export <id>` to reconcile
 the exact turn's reference. An unavailable or incomplete export leaves the turn pending;

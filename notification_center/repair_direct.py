@@ -311,6 +311,15 @@ def run_result(lines: list[str], returncode: int | None) -> tuple[str, str | Non
 
 # ---- effects: files, HTTP, the session -------------------------------------
 
+def sync_directory(path: Path) -> None:
+    """Make a created, renamed or removed file name survive a power loss."""
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 class State(dict):
     """One project's progress, saved whole after every change; it survives a restart."""
 
@@ -338,11 +347,7 @@ class State(dict):
                 os.fsync(tmp.fileno())
                 tmp.close()
                 os.replace(tmp.name, self.path)
-                directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
+                sync_directory(self.path.parent)
             finally:
                 Path(tmp.name).unlink(missing_ok=True)
 
@@ -420,6 +425,7 @@ def herder_down(config: Mapping[str, Any]) -> bool:
     return True
 
 
+_NOT_LAUNCHED = 'The turn was stopped before OpenCode was started.'
 _UNCONFIRMED_TURN = 'OpenCode did not confirm the end of the turn; check the linked session before another repair.'
 
 
@@ -502,11 +508,12 @@ def _rejected_before_work(path: Path, error: str) -> bool:
 def run_opencode(config, session: str, model: str, prompt: str, kill: list[threading.Event]) -> tuple[str, str | None]:
     """One turn; write JSON directly to disk so a restarted runner can read back its result."""
     if any(event.is_set() for event in kill):
-        return '', _UNCONFIRMED_TURN
+        return '', _NOT_LAUNCHED
     argv = ['opencode', 'run', '--format', 'json', '--session', session, '-m', model, prompt]
     path = config['_transcript']
     try:
         with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as output:
+            sync_directory(path.parent)  # from here on the turn may have been submitted, also after a power loss
             proc = subprocess.Popen(argv, cwd=config['workdir'], stdout=output, stderr=subprocess.DEVNULL,
                                     start_new_session=True, pass_fds=(config['_lock_fd'],))
     except OSError as error:
@@ -579,7 +586,8 @@ def _save_turn_answer(state: State, model: str, text: str, reply: dict | None) -
 def _turn(config, state: State, session, model: str, prompt: str, lost, reply=None):
     state.transcript.unlink(missing_ok=True)
     marker = 'Notice Place turn reference (do not include in your answer): ' + secrets.token_hex(16)
-    state.update(started=True, running={'model': model, 'reply': reply is not None, 'marker': marker})
+    state.update(running={'model': model, 'reply': reply is not None, 'marker': marker,
+                          'started_before': bool(state.get('started'))}, started=True)
     state.save()
     log(f"start {model} in session {session['id']} for job {state['job']['job_id']}")
     text, error = run_opencode({**config, '_transcript': state.transcript}, session['id'], model,
@@ -594,9 +602,20 @@ def _reply_unprocessed(state: State) -> None:
     _reporting(state, {**answer, 'summary': 'Ответ владельца не обработан. ' + str(answer.get('summary') or '')})
 
 
+def _forget_unlaunched(state: State) -> None:
+    """Undo `_turn`'s record of a turn that never reached OpenCode; an owner's reply stays pending."""
+    state['started'] = state.pop('running').get('started_before', True)
+    state.save()
+
+
 def _recover_turn(config, api: Api, state: State, session: dict) -> bool:
     pending = state.get('running')
     if not pending:
+        return True
+    if not state.transcript.exists():
+        # The transcript is created, and synced, before OpenCode starts: without it nothing was submitted.
+        log(f"turn in session {session['id']} was stopped before launch; it may start now")
+        _forget_unlaunched(state)
         return True
     text, error = transcript_result(state.transcript)
     if error == _UNCONFIRMED_TURN:
@@ -637,11 +656,7 @@ def work(config, api: Api, state: State) -> None:
     beater.start()
     try:
         if not _recover_turn(config, api, state, session):
-            # A pending readback still owns the lease. Keep the heartbeat alive
-            # through the next poll even when poll_seconds exceeds lease_seconds.
-            if (state.get('running') or {}).get('status') == 'reconciliation_pending':
-                done.wait(config['poll_seconds'])
-            return
+            return  # a pending readback still owns the lease: `rest` keeps it until the next poll
         if 'answer' not in state:
             order = candidates(config, state, probe(config.get('ocx_health')), time.time())
             failures, index = [], 0 if order else None
@@ -825,6 +840,31 @@ def tick(config, api: Api, state: State) -> None:
         finish(config, api, state)
 
 
+def rest_steps(state: Mapping[str, Any], poll: float, heartbeat: float) -> list[float]:
+    """The sleeps until the next poll: one, or short ones with a heartbeat before each while a job is held.
+
+    A report the server refused waits for a person, so it does not hold the lease.
+    """
+    if state['phase'] == 'idle' or 'report_rejected' in state:
+        return [poll]
+    steps = []
+    while poll > 0:
+        steps.append(min(poll, heartbeat))
+        poll -= heartbeat
+    return steps
+
+
+def rest(config, api: Api, state: State) -> None:
+    """Wait for the next poll without losing the job: poll_seconds may be longer than lease_seconds."""
+    for seconds in rest_steps(state, config['poll_seconds'], config['heartbeat_seconds']):
+        if state['phase'] != 'idle' and 'report_rejected' not in state:
+            session = {'harness': 'opencode', 'id': state['session_id'], 'base_url': config['session_base_url']}
+            status, _ = api.heartbeat(state['job']['job_id'], state['key'], config['lease_seconds'],
+                                      session if state.get('started') else None)
+            lost_job(state, status)
+        time.sleep(seconds)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='Repair Notice Place jobs without Agent Herder.')
     parser.add_argument('--project', required=True, help='the Notice Place project this instance works for')
@@ -855,7 +895,7 @@ def main(argv=None) -> int:
                 tick(config, api, state)
                 if args.once:
                     return 0 if state['phase'] == 'idle' else 1
-                time.sleep(config['poll_seconds'])
+                rest(config, api, state)
         except ConfigError as error:
             print(f'repair-direct: {error}', file=sys.stderr)
             return 2
