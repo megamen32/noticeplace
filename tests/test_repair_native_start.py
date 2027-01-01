@@ -177,3 +177,25 @@ def test_guarded_recovery_reads_back_after_claim_refusal_and_keeps_pending_if_un
     assert cfg['_native_port'].recoveries == ['stable-marker']
     assert state['running']['status'] == 'reconciliation_pending'
     assert state['phase'] == 'working'
+
+
+def test_guarded_recovery_handles_terminal_readback_error_after_claim_refusal(stack):
+    job, _ = claim(stack)
+    cfg = runner.load_config(stack.config(native_admission=True), 'test')
+    class FailedReadbackPort(FakePort):
+        def readback(self, session, marker):
+            self.recoveries.append(marker)
+            return '', 'OpenCode reported a failed or cancelled turn'
+    cfg['_native_port'] = FailedReadbackPort()
+    api = runner.Api(cfg)
+    state = runner.State(stack.tmp / 'terminal-refused-heartbeat-state.json')
+    state.update(phase='working', key=job['request_key'], job=job, session_id=SESSION['id'],
+                 running={'model': MODEL, 'reply': False, 'marker': 'stable-marker'}, started=True)
+    state.save()
+    api.heartbeat = lambda *args: (409, {})
+
+    assert not runner._recover_turn(cfg, api, state, SESSION)
+    assert cfg['_native_port'].recoveries == ['stable-marker']
+    assert state['phase'] == 'reporting'
+    assert 'running' not in state
+    assert state['answer']['outcome'] == 'not_done'

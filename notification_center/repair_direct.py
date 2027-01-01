@@ -501,6 +501,7 @@ def _recover_turn(config, api: Api, state: State, session: dict) -> bool:
         _forget_unlaunched(state)
         return True
     text, error = ('', _UNCONFIRMED_TURN) if guarded else transcript_result(state.transcript)
+    readback_done = False
     if error == _UNCONFIRMED_TURN:
         if pending.get('status') != 'reconciliation_pending':
             pending['status'] = 'reconciliation_pending'
@@ -516,19 +517,24 @@ def _recover_turn(config, api: Api, state: State, session: dict) -> bool:
                 marker = pending.get('marker')
                 if port is not None and marker:
                     text, error = port.readback(session, marker)
+                    readback_done = True
                     if error is None:
                         _save_turn_answer(state, pending['model'], text,
                                           state.get('pending_reply') if pending['reply'] else None)
                         return True
+                    if error == _UNCONFIRMED_TURN:
+                        return False  # keep reconciliation_pending and query again next poll
+                    # A confirmed terminal readback error must use the shared failure handling below.
+                    marker = None  # do not issue a second query in the common path below
+            if not (guarded and port is not None and pending.get('marker') and error != _UNCONFIRMED_TURN):
+                lost_job(state, status)
                 return False
-            lost_job(state, status)
-            return False
         marker = pending.get('marker')
-        if marker and guarded:
+        if marker and guarded and not readback_done:
             port = config.get('_native_port')
             if port is not None:
                 text, error = port.readback(session, marker)  # query-only, never a CLI turn
-        elif marker:
+        elif marker and not guarded:
             text, error = _readback(config, session['id'], marker)
         if error == _UNCONFIRMED_TURN:
             return False  # keep the lease; poll readback again, never issue a replacement turn
