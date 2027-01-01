@@ -24,8 +24,8 @@ class Clock:
             raise KeyboardInterrupt
 
 
-@pytest.mark.parametrize('heartbeat', [20, 59])
-def test_full_loop_keeps_the_lease_between_polls_longer_than_the_lease(stack, monkeypatch, heartbeat):
+@pytest.mark.parametrize('heartbeat, latency', [(20, 0), (59, 0), (59, 2)])
+def test_full_loop_keeps_the_lease_between_polls_longer_than_the_lease(stack, monkeypatch, heartbeat, latency):
     """lease 60, poll 90, wait 120 is a valid config: no gap between two heartbeats may outlive the lease."""
     clock = Clock(1000 + 6 * 90)
     path = stack.config(lease_seconds=60, heartbeat_seconds=heartbeat, poll_seconds=90, waited_seconds=120)
@@ -39,6 +39,7 @@ def test_full_loop_keeps_the_lease_between_polls_longer_than_the_lease(stack, mo
 
     def heartbeat_call(self, *args, **kwargs):
         beats.append(clock.now)
+        clock.now += latency
         return 200, {}
 
     monkeypatch.setattr(runner.Api, 'heartbeat', heartbeat_call)
@@ -124,3 +125,21 @@ def test_a_turn_that_may_have_been_submitted_is_never_sent_again(stack, monkeypa
         assert stack.run() == 130
     assert stack.run() == 1 and not stack.turns()
     assert runner.State(stack.tmp / 'state' / 'test.json')['running']['status'] == 'reconciliation_pending'
+
+
+def test_a_start_verdict_arriving_after_the_lease_cannot_launch(stack, monkeypatch):
+    incident(stack.center)
+    stack.herder['up'] = False
+    clock = Clock(1100)
+    actual = runner.Api.heartbeat
+
+    def delayed(self, *args, **kwargs):
+        answer = actual(self, *args, **kwargs)
+        if kwargs.get('start'):
+            clock.now += 61
+        return answer
+
+    monkeypatch.setattr(runner.time, 'monotonic', clock.time)
+    monkeypatch.setattr(runner.Api, 'heartbeat', delayed)
+    assert stack.run(stack.config(lease_seconds=60, heartbeat_seconds=20)) == 1
+    assert not stack.turns()
