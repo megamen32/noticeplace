@@ -11,6 +11,8 @@ def digest(tmp_path, monkeypatch):
     for key in ('NOTICEPLACE_WEEKLY_SUMMARY', 'NOTICEPLACE_WEEKLY_DIGEST_SEND',
                 'NOTICEPLACE_WEEKLY_SUMMARY_CHANNEL'):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv('NOTICEPLACE_WEEKLY_DIGEST_CHAT_ID', '-100123')
+    monkeypatch.setenv('NOTICEPLACE_WEEKLY_DIGEST_TOPIC_ID', '7')
     monkeypatch.setenv('NOTICEPLACE_WEEKLY_SUMMARY_WEEKDAY', '0')
     monkeypatch.setenv('NOTICEPLACE_WEEKLY_SUMMARY_HOUR', '0')
     monkeypatch.setenv('NOTICEPLACE_WEEKLY_SUMMARY_MINUTE', '0')
@@ -150,3 +152,17 @@ def test_pure_digest_policy_and_schedule():
     value = public_summary({'resolved_count': 1, 'average_repair_minutes': 2, 'unrepaired_count': 1,
                             'repeated': [{'title': 'secret'}], 'unrepaired': ['secret']})
     assert value == {'resolved_count': 1, 'average_repair_minutes': 2, 'unrepaired_count': 1, 'repeated_cause_count': 1}
+
+
+@pytest.mark.parametrize('chat,topic', [(None, '7'), ('-100456', '7'), ('-100123', None), ('-100123', '8')])
+def test_weekly_digest_requires_explicit_matching_recipient_pin(digest, monkeypatch, chat, topic):
+    center, worker, sent = digest
+    monkeypatch.setenv('NOTICEPLACE_WEEKLY_DIGEST_SEND', '1')
+    for key, value in (('NOTICEPLACE_WEEKLY_DIGEST_CHAT_ID', chat), ('NOTICEPLACE_WEEKLY_DIGEST_TOPIC_ID', topic)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    delivery = worker({'notify': {'chat_id': '-100123', 'message_thread_id': 7}})
+    assert delivery.claim_due(channel_group='message') == []
+    assert count(center) == 0 and sent == []

@@ -19,7 +19,7 @@ COPY notification_center/__init__.py notification_center/admin.py notification_c
      notification_center/historical_discard.py notification_center/history_compaction.py notification_center/http_api.py \
      notification_center/human_request_original.py notification_center/human_request_progress.py notification_center/incident_call_chain.py \
      notification_center/incident_card.py notification_center/incident_classifier.py notification_center/incident_lifecycle.py notification_center/source_silence.py \
-     notification_center/call_outcomes.py notification_center/fenced_call_client.py notification_center/open_incidents.py \
+     notification_center/call_outcomes.py notification_center/fenced_call_client.py notification_center/open_incidents.py notification_center/weekly_digest.py \
      notification_center/progress_receipts.py notification_center/reconciliation_policy.py notification_center/repair_loop.py \
      notification_center/incident_model_policy.py notification_center/off_watch.py notification_center/incident_story.py notification_center/mini_app.py notification_center/repair_batch.py notification_center/repair_pull.py notification_center/repair_pull_http.py notification_center/repair_pull_store.py notification_center/repair_native_start.py notification_center/herder_bans.py notification_center/herder_bans_store.py notification_center/incident_session_policy.py \
      notification_center/incident_skills.py notification_center/instructions.py notification_center/landing.py \
