@@ -19,10 +19,12 @@ def digest(tmp_path, monkeypatch):
                                 default_quiet_hours=[])
     sent = []
 
-    def worker(routes, modes={'notify'}):
-        sender = TelegramSender('fixture-token', '', severity_routes=routes, active_modes=modes)
+    def worker(routes, modes=None):
+        if modes is None:
+            modes = {'notify'}
+        sender = TelegramSender('fixture-token', '-100999', severity_routes=routes, active_modes=modes)
         def fake_send(payload):
-            destination = telegram_delivery_destination('', routes, payload, modes)
+            destination = telegram_delivery_destination('-100999', routes, payload, modes)
             sent.append((destination, payload))
             return {'message_id': 42, 'chat_id': destination['chat_id']}
         monkeypatch.setattr(sender, 'send', fake_send)
@@ -84,3 +86,67 @@ def test_weekly_digest_sends_once_on_existing_owner_route(digest, monkeypatch):
     assert payload['weekly_summary']['resolved_count'] == 0
     row = center._connection.execute('SELECT d.status,i.state FROM deliveries d JOIN incidents i ON i.id=d.incident_id').fetchone()
     assert (row['status'], row['state']) == ('sent', 'resolved')
+
+
+def test_weekly_digest_revoked_route_is_not_sent(digest, monkeypatch):
+    center, worker, sent = digest
+    monkeypatch.setenv('NOTICEPLACE_WEEKLY_DIGEST_SEND', '1')
+    routes = {'notify': {'chat_id': '-100123', 'message_thread_id': 7}}
+    delivery = worker(routes)
+    first = delivery.claim_due(channel_group='message')
+    assert len(first) == 1
+    routes['notify']['chat_id'] = '-100456'
+    delivery.deliver(first[0])
+    assert sent == []
+    assert count(center) == 1
+    assert center._connection.execute('SELECT status FROM deliveries').fetchone()[0] == 'cancelled'
+
+
+def test_weekly_digest_opt_out_after_claim_is_not_sent(digest, monkeypatch):
+    center, worker, sent = digest
+    monkeypatch.setenv('NOTICEPLACE_WEEKLY_DIGEST_SEND', '1')
+    delivery = worker({'notify': {'chat_id': '-100123', 'message_thread_id': 7}})
+    first = delivery.claim_due(channel_group='message')
+    assert len(first) == 1
+    monkeypatch.delenv('NOTICEPLACE_WEEKLY_DIGEST_SEND')
+    delivery.deliver(first[0])
+    assert sent == []
+    assert count(center) == 1
+    assert center._connection.execute('SELECT status FROM deliveries').fetchone()[0] == 'cancelled'
+
+
+def test_weekly_digest_payload_aggregates_do_not_disclose_incident_titles(digest, monkeypatch):
+    import time
+    center, worker, sent = digest
+    now = time.time()
+    with center._connection:
+        center._connection.execute(
+            "INSERT INTO incidents(id,project,recipient,kind,severity,title,body,dedup_key,state,occurrences,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            ('foreign-fixture', 'demo', 'another-consumer', 'incident', 'notice', 'SECRET FIXTURE TITLE', 'SECRET FIXTURE BODY', 'foreign', 'open', 1, now - 60, now))
+    monkeypatch.setenv('NOTICEPLACE_WEEKLY_DIGEST_SEND', '1')
+    delivery = worker({'notify': {'chat_id': '-100123', 'message_thread_id': 7}})
+    first = delivery.claim_due(channel_group='message')
+    assert len(first) == 1
+    delivery.deliver(first[0])
+    assert len(sent) == 1
+    payload = sent[0][1]
+    assert payload['weekly_summary']['unrepaired_count'] == 1
+    assert 'SECRET FIXTURE' not in str(payload)
+
+
+def test_pure_digest_policy_and_schedule():
+    from datetime import datetime, timezone
+    from notification_center.weekly_digest import settings, week_due, owner_route, route_matches, public_summary
+    assert settings({'NOTICEPLACE_WEEKLY_SUMMARY': '1'}) is None
+    assert settings({'NOTICEPLACE_WEEKLY_DIGEST_SEND': '1'}) == (0, 9, 0)
+    assert settings({'NOTICEPLACE_WEEKLY_DIGEST_SEND': '1', 'NOTICEPLACE_WEEKLY_SUMMARY_WEEKDAY': '7'}) is None
+    assert week_due(datetime(2026, 12, 28, 8, tzinfo=timezone.utc).timestamp(), (0, 9, 0)) is None
+    assert week_due(datetime(2026, 12, 28, 9, tzinfo=timezone.utc).timestamp(), (0, 9, 0)) == '2026-W53'
+    assert owner_route({'notify': {'chat_id': '123'}}, {'notify'}) is None
+    route = owner_route({'notify': {'chat_id': '-100123', 'message_thread_id': 7}}, {'notify'})
+    assert route == {'chat_id': '-100123', 'topic_id': '7'}
+    assert route_matches({'chat_id': '-100123', 'topic_id': '7'}, route)
+    assert not route_matches({'chat_id': '-100123'}, route)
+    value = public_summary({'resolved_count': 1, 'average_repair_minutes': 2, 'unrepaired_count': 1,
+                            'repeated': [{'title': 'secret'}], 'unrepaired': ['secret']})
+    assert value == {'resolved_count': 1, 'average_repair_minutes': 2, 'unrepaired_count': 1, 'repeated_cause_count': 1}
