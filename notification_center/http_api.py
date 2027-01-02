@@ -189,6 +189,10 @@ def telegram_mode_for_payload(payload: Mapping[str, Any]) -> str:
     A question or plan keyboard makes the card a «Решения» card regardless of
     the incident severity: the owner must always see the buttons.
     """
+    from .weekly_digest import is_digest
+    incident = payload.get('incident') or {}
+    if is_digest(incident.get('id'), incident.get('event_type'), payload.get('target')):
+        return 'notify'
     if (payload.get('health_outcome') or {}).get('options') or any(payload.get(key) for key in ("human_question", "choices", "health_plans", "health_session")):
         return "decisions"
     # Exact existing-card outcomes pass the server-side admission gate and
@@ -525,6 +529,10 @@ class TelegramSender:
         if not self._token or not self._chat_id:
             raise RuntimeError("Telegram sender is not configured")
         incident = payload["incident"]
+        from .weekly_digest import is_digest, route_matches, settings
+        if is_digest(incident.get('id'), incident.get('event_type'), payload.get('target')):
+            if settings(os.environ) is None or not route_matches(payload['target'], self.weekly_digest_route()):
+                raise TelegramModeInactive('weekly digest opt-in or owner route changed')
         from .incident_card import render, projection_key, setting
         health_plans = payload.get('health_plans')
         choice_options = payload.get('choices')
@@ -696,6 +704,12 @@ class TelegramSender:
         card = canonical or {'chat_id': str(chat_id), 'message_id': message_id}
         update = {**payload, 'target': {**(payload.get('target') or {}), 'incident_card': card}}
         return self.send(update)
+
+    def weekly_digest_route(self) -> dict[str, str] | None:
+        from .weekly_digest import owner_route, pinned_owner_route
+        if not self._token or not self._chat_id:
+            return None
+        return pinned_owner_route(owner_route(self._routes(), self.active_modes), os.environ)
 
     @property
     def active_modes(self) -> set[str] | None:
@@ -1220,6 +1234,11 @@ class DeliveryWorker:
 
     def claim_due(self, limit: int = 20, channel_group: str | None = None) -> list[dict[str, Any]]:
         """Claim a bounded batch without blocking the dispatcher heartbeat."""
+        from .weekly_digest import schedule, settings
+        if channel_group in (None, 'message') and (configured := settings(os.environ)) is not None:
+            resolve = getattr(self._telegram, 'weekly_digest_route', None)
+            if resolve is not None and (route := resolve()) is not None:
+                schedule(self._center, route, configured)
         deliveries = self._center.claim_due_deliveries(lease_seconds=self._lease_seconds, limit=limit, channel_group=channel_group)
         self._center.mark_dispatcher_healthy()
         return deliveries
@@ -1507,6 +1526,14 @@ class DeliveryWorker:
                             attempt=delivery.get("attempt"),
                         )
                         return
+                    from .weekly_digest import is_digest, route_matches, settings
+                    digest = is_digest(payload['incident'].get('id'), payload['incident'].get('event_type'), payload.get('target'))
+                    if digest:
+                        resolve = getattr(self._telegram, 'weekly_digest_route', None)
+                        if settings(os.environ) is None or not route_matches(payload['target'], resolve() if resolve else None):
+                            self._center.complete_delivery(delivery['id'], 'cancelled', 'weekly digest opt-in or owner route changed',
+                                claimed_at=delivery.get('claimed_at'), attempt=delivery.get('attempt'))
+                            return
                     active_modes = getattr(self._telegram, "active_modes", None)
                     if telegram_mode_inactive(payload, active_modes):
                         if delivery["channel"] == "telegram.main" and is_health:
@@ -1577,7 +1604,7 @@ class DeliveryWorker:
                     attempt=delivery.get("attempt"),
                     result=send_result if isinstance(send_result, dict) else None,
                 )
-                if delivery["channel"] == "telegram.main":
+                if delivery["channel"] == "telegram.main" and not digest:
                     self._after_telegram_delivery(delivery, incident)
                 return
             elif str(delivery["channel"]).endswith(".message"):

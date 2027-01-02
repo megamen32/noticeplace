@@ -239,3 +239,30 @@ EnvironmentFile.
 автоматически. Telegram разрешает удалять обычные сообщения младше48часов;
 отказ или неоднозначный результат записывается без слепого повтора. Принятое
 удаление не создаёт новую карточку при запоздалом обновлении.
+
+
+### Optional weekly digest
+
+The owner console summary flag `NOTICEPLACE_WEEKLY_SUMMARY=1` remains display-only.
+External delivery is **off by default** and needs a separate explicit opt-in:
+`NOTICEPLACE_WEEKLY_DIGEST_SEND=1` on the existing NoticePlace worker. The
+owner must additionally set `NOTICEPLACE_WEEKLY_DIGEST_CHAT_ID` to the exact
+existing, authorized `notify` group and, if that route has a topic,
+`NOTICEPLACE_WEEKLY_DIGEST_TOPIC_ID` to the exact existing topic. A group can
+have other participants; its configuration alone does not prove that the
+owner is the only viewer. Choose the destination deliberately. This pin only
+matches the existing, active `notify` route through `telegram.main`: it
+cannot create a route, supply a new address, or use a default, private,
+consumer or call route. Missing, disabled, changed or mismatched configuration
+fails closed. Incident titles and content stay in the authenticated console;
+the notification contains only aggregate weekly counts and repair time.
+
+The default schedule is Monday 09:00 UTC. Optional
+`NOTICEPLACE_WEEKLY_SUMMARY_WEEKDAY` (Monday=0 through Sunday=6),
+`NOTICEPLACE_WEEKLY_SUMMARY_HOUR` (0–23) and
+`NOTICEPLACE_WEEKLY_SUMMARY_MINUTE` (0–59) select the UTC due time. Unknown
+channel overrides are rejected; leave `NOTICEPLACE_WEEKLY_SUMMARY_CHANNEL`
+unset or `telegram.main`. Removing `NOTICEPLACE_WEEKLY_DIGEST_SEND` stops
+new scheduling and refuses an unsent claim. Each ISO week uses one durable
+incident and the ordinary delivery receipt lifecycle; an uncertain outcome
+is not sent again merely because the worker restarts.

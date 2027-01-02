@@ -3530,7 +3530,10 @@ class NotificationCenter:
             incident = self._row(self._connection.execute(
                 "SELECT severity, event_type FROM incidents WHERE id = ?", (incident_id,)
             ).fetchone())
-            if self._pending_operator_question(incident_id) or ((target or {}).get('health_outcome') or {}).get('options'):
+            from .weekly_digest import is_digest
+            if incident and is_digest(incident_id, incident['event_type'], target):
+                mode = 'notify'
+            elif self._pending_operator_question(incident_id) or ((target or {}).get('health_outcome') or {}).get('options'):
                 mode = 'decisions'
             elif incident and (self._manual_card_update_allowed(incident_id, channel, target)
                                or self._resolved_card_update_allowed(incident_id, channel, target)):
@@ -4125,6 +4128,10 @@ class NotificationCenter:
                 delivery_target = json.loads(row["target_json"] or "{}")
             except json.JSONDecodeError:
                 delivery_target = {}
+            from .weekly_digest import is_digest, mark_sent
+            digest = is_digest(row['incident_id'], row['event_type'], delivery_target)
+            if digest:
+                schedule_failure_neighbours = False
             pending_question_clear = (delivery_target.get("repair_question_clear_job_id")
                                       if isinstance(delivery_target, dict) else None)
             if reconciliation and str(row["status"]) != RECONCILIATION_PENDING:
@@ -4218,7 +4225,7 @@ class NotificationCenter:
             if outcome == 'sent' and isinstance(result, Mapping) and result.get('card_deleted'):
                 self._audit(str(row['incident_id']), 'telegram_card_deleted', 'worker',
                             {'chat_id': result['chat_id'], 'message_id': result['message_id'], 'delivery_id': delivery_id})
-            if outcome == 'sent' and str(row['channel']).startswith('telegram.') and not str(row['channel']).endswith('.call') and not row['delivery_key'].endswith(':calls-missed') and isinstance(result, Mapping) and result.get('message_id') and not result.get('card_deleted'):
+            if outcome == 'sent' and not digest and str(row['channel']).startswith('telegram.') and not str(row['channel']).endswith('.call') and not row['delivery_key'].endswith(':calls-missed') and isinstance(result, Mapping) and result.get('message_id') and not result.get('card_deleted'):
                 if not result.get('coalesced'):
                     self._connection.execute("UPDATE incidents SET telegram_card_updated_at=?,telegram_card_projection=COALESCE(?,telegram_card_projection) WHERE id=?",
                                              (now, result.get('card_projection'), self.telegram_card_owner(str(row['incident_id']))))
@@ -4267,6 +4274,8 @@ class NotificationCenter:
                         {"delivery_id": delivery_id, "error": str(followup_error)[:1000]},
                     )
             self._audit(str(row["incident_id"]), f"delivery_{outcome}", "worker", {"delivery_id": delivery_id, "error": safe_error})
+            if digest and outcome == 'sent':
+                mark_sent(self, str(row['incident_id']), now, delivery_target, result)
             # A failed executor launch escalates regardless of the incident's
             # review state: the owner policy is about the executor, not the card.
             # A receipt that merely ran out is no news about launches today, and
@@ -7143,6 +7152,9 @@ class NotificationCenter:
                 target = None
             if isinstance(target, dict):
                 payload["target"] = target
+                from .weekly_digest import is_digest
+                if is_digest(incident.get('id'), incident.get('event_type'), target):
+                    payload['weekly_summary'] = target['weekly_summary']
                 incident_model = self._delivery_incident_model(target)
                 if isinstance(target.get("health_session"), dict) or isinstance(target.get("health_outcome"), dict):
                     confirmed_card = self.original_telegram_card(str(incident["id"]))
