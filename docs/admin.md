@@ -245,11 +245,16 @@ EnvironmentFile.
 
 The owner console summary flag `NOTICEPLACE_WEEKLY_SUMMARY=1` remains display-only.
 External delivery is **off by default** and needs a separate explicit opt-in:
-`NOTICEPLACE_WEEKLY_DIGEST_SEND=1` on the existing NoticePlace worker. It uses
-only the configured and active `notify` Telegram group and its configured topic
-through `telegram.main`; a missing, disabled, changed or private route cannot
-be used as a fallback. No new address is accepted, and call and consumer routes
-are not used. Incident titles and content stay in the authenticated console;
+`NOTICEPLACE_WEEKLY_DIGEST_SEND=1` on the existing NoticePlace worker. The
+owner must additionally set `NOTICEPLACE_WEEKLY_DIGEST_CHAT_ID` to the exact
+existing, authorized `notify` group and, if that route has a topic,
+`NOTICEPLACE_WEEKLY_DIGEST_TOPIC_ID` to the exact existing topic. A group can
+have other participants; its configuration alone does not prove that the
+owner is the only viewer. Choose the destination deliberately. This pin only
+matches the existing, active `notify` route through `telegram.main`: it
+cannot create a route, supply a new address, or use a default, private,
+consumer or call route. Missing, disabled, changed or mismatched configuration
+fails closed. Incident titles and content stay in the authenticated console;
 the notification contains only aggregate weekly counts and repair time.
 
 The default schedule is Monday 09:00 UTC. Optional

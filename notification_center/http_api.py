@@ -706,8 +706,10 @@ class TelegramSender:
         return self.send(update)
 
     def weekly_digest_route(self) -> dict[str, str] | None:
-        from .weekly_digest import owner_route
-        return owner_route(self._routes(), self.active_modes) if self._token and self._chat_id else None
+        from .weekly_digest import owner_route, pinned_owner_route
+        if not self._token or not self._chat_id:
+            return None
+        return pinned_owner_route(owner_route(self._routes(), self.active_modes), os.environ)
 
     @property
     def active_modes(self) -> set[str] | None:

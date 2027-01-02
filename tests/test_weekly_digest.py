@@ -138,7 +138,7 @@ def test_weekly_digest_payload_aggregates_do_not_disclose_incident_titles(digest
 
 def test_pure_digest_policy_and_schedule():
     from datetime import datetime, timezone
-    from notification_center.weekly_digest import settings, week_due, owner_route, route_matches, public_summary
+    from notification_center.weekly_digest import settings, week_due, owner_route, route_matches, public_summary, pinned_owner_route
     assert settings({'NOTICEPLACE_WEEKLY_SUMMARY': '1'}) is None
     assert settings({'NOTICEPLACE_WEEKLY_DIGEST_SEND': '1'}) == (0, 9, 0)
     assert settings({'NOTICEPLACE_WEEKLY_DIGEST_SEND': '1', 'NOTICEPLACE_WEEKLY_SUMMARY_WEEKDAY': '7'}) is None
@@ -147,6 +147,11 @@ def test_pure_digest_policy_and_schedule():
     assert owner_route({'notify': {'chat_id': '123'}}, {'notify'}) is None
     route = owner_route({'notify': {'chat_id': '-100123', 'message_thread_id': 7}}, {'notify'})
     assert route == {'chat_id': '-100123', 'topic_id': '7'}
+    assert pinned_owner_route(route, {}) is None
+    assert pinned_owner_route(route, {'NOTICEPLACE_WEEKLY_DIGEST_CHAT_ID': '-100123'}) is None
+    assert pinned_owner_route(route, {'NOTICEPLACE_WEEKLY_DIGEST_CHAT_ID': '-100456', 'NOTICEPLACE_WEEKLY_DIGEST_TOPIC_ID': '7'}) is None
+    assert pinned_owner_route(route, {'NOTICEPLACE_WEEKLY_DIGEST_CHAT_ID': '-100123', 'NOTICEPLACE_WEEKLY_DIGEST_TOPIC_ID': '7'}) == route
+    assert pinned_owner_route({'chat_id': '-100123'}, {'NOTICEPLACE_WEEKLY_DIGEST_CHAT_ID': '-100123'}) == {'chat_id': '-100123'}
     assert route_matches({'chat_id': '-100123', 'topic_id': '7'}, route)
     assert not route_matches({'chat_id': '-100123'}, route)
     value = public_summary({'resolved_count': 1, 'average_repair_minutes': 2, 'unrepaired_count': 1,
@@ -166,3 +171,16 @@ def test_weekly_digest_requires_explicit_matching_recipient_pin(digest, monkeypa
     delivery = worker({'notify': {'chat_id': '-100123', 'message_thread_id': 7}})
     assert delivery.claim_due(channel_group='message') == []
     assert count(center) == 0 and sent == []
+
+
+def test_weekly_digest_recipient_pin_change_after_claim_is_not_sent(digest, monkeypatch):
+    center, worker, sent = digest
+    monkeypatch.setenv('NOTICEPLACE_WEEKLY_DIGEST_SEND', '1')
+    delivery = worker({'notify': {'chat_id': '-100123', 'message_thread_id': 7}})
+    first = delivery.claim_due(channel_group='message')
+    assert len(first) == 1
+    monkeypatch.setenv('NOTICEPLACE_WEEKLY_DIGEST_TOPIC_ID', '8')
+    delivery.deliver(first[0])
+    assert sent == []
+    assert count(center) == 1
+    assert center._connection.execute('SELECT status FROM deliveries').fetchone()[0] == 'cancelled'

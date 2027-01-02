@@ -57,6 +57,15 @@ def owner_route(routes: Mapping[str, Any], modes: set[str] | None) -> dict[str, 
     return candidate
 
 
+def pinned_owner_route(route: Mapping[str, str] | None, environment: Mapping[str, str]) -> dict[str, str] | None:
+    """The owner must explicitly name the existing destination, not just enable the digest."""
+    chat = environment.get('NOTICEPLACE_WEEKLY_DIGEST_CHAT_ID', '').strip()
+    topic = environment.get('NOTICEPLACE_WEEKLY_DIGEST_TOPIC_ID', '').strip() or None
+    if not chat or route is None or chat != route.get('chat_id') or topic != route.get('topic_id'):
+        return None
+    return dict(route)
+
+
 def is_digest(incident_id: Any, event_type: Any, target: Any) -> bool:
     return (event_type == EVENT and re.fullmatch(r'weekly_summary:[0-9]{4}-W[0-9]{2}', str(incident_id)) is not None
             and isinstance(target, Mapping) and isinstance(target.get('weekly_summary'), Mapping))
