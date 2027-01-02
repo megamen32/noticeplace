@@ -153,6 +153,6 @@ def owner_week(week):
     count, average = week['resolved']
     unrepaired_count, titles = week['unrepaired']
     repeated = project_open_incidents([dict(row, state='open') for row in week['causes']])['repeated']
-    return {'repeated': repeated[:5], 'resolved_count': count,
+    return {'repeated': repeated[:5], 'repeated_cause_count': len(repeated), 'resolved_count': count,
             'average_repair_minutes': round(float(average) / 60, 1) if count and average is not None else None,
             'unrepaired_count': unrepaired_count, 'unrepaired': titles}

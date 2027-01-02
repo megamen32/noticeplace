@@ -255,7 +255,10 @@ matches the existing, active `notify` route through `telegram.main`: it
 cannot create a route, supply a new address, or use a default, private,
 consumer or call route. Missing, disabled, changed or mismatched configuration
 fails closed. Incident titles and content stay in the authenticated console;
-the notification contains only aggregate weekly counts and repair time.
+the notification contains only aggregate weekly counts and repair time. The
+repeat count covers all groups, even though the console shows at most five
+examples. Causes without confirmed repair include quietly closed incidents;
+this is not the count of incidents that are still open.
 
 The default schedule is Monday 09:00 UTC. Optional
 `NOTICEPLACE_WEEKLY_SUMMARY_WEEKDAY` (Monday=0 through Sunday=6),
