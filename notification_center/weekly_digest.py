@@ -77,15 +77,15 @@ def route_matches(target: Mapping[str, Any], route: Mapping[str, str] | None) ->
 
 def public_summary(summary: Mapping[str, Any]) -> dict[str, Any]:
     """Aggregate only: incident titles and details stay in the authenticated console."""
-    return {key: summary[key] for key in ('resolved_count', 'average_repair_minutes', 'unrepaired_count')} | {
-        'repeated_cause_count': len(summary['repeated'])}
+    return {key: summary[key] for key in ('resolved_count', 'average_repair_minutes',
+                                         'unrepaired_count', 'repeated_cause_count')}
 
 
 def summary_text(summary: Mapping[str, Any]) -> str:
-    lines = [TITLE, f"Закрыто инцидентов: {int(summary.get('resolved_count') or 0)}."]
+    lines = [TITLE, f"Устранено инцидентов: {int(summary.get('resolved_count') or 0)}."]
     if summary.get('average_repair_minutes') is not None:
         lines.append(f"Среднее время исправления: {summary['average_repair_minutes']} мин.")
-    lines.extend((f"Незакрытых причин: {int(summary.get('unrepaired_count') or 0)}.",
+    lines.extend((f"Без подтверждения исправления: {int(summary.get('unrepaired_count') or 0)}.",
                   f"Повторяющихся причин в сводке: {int(summary.get('repeated_cause_count') or 0)}.",
                   'Подробности — в панели NoticePlace.'))
     return '\n'.join(lines)
