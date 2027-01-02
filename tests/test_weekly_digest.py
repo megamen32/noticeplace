@@ -136,6 +136,68 @@ def test_weekly_digest_payload_aggregates_do_not_disclose_incident_titles(digest
     assert 'SECRET FIXTURE' not in str(payload)
 
 
+def _seed_closed_week(center):
+    """Six distinct repeated groups, one quietly closed cause, no active incidents."""
+    import time
+    now = time.time()
+    captions = ('fixture memory', 'fixture backlog', 'fixture latency',
+                'fixture cache', 'fixture disk', 'fixture process')
+    with center._connection:
+        for index, title in enumerate((*captions, 'fixture quiet closure')):
+            incident_id = f'week-fixture-{index}'
+            repeated = index < len(captions)
+            center._connection.execute(
+                "INSERT INTO incidents(id,project,recipient,kind,severity,title,body,dedup_key,state,"
+                "occurrences,created_at,updated_at,resolved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (incident_id, 'demo', 'owner', 'incident', 'notice', title, 'fixture body',
+                 incident_id, 'resolved' if repeated else 'closed_silent',
+                 2 if repeated else 1, now - 120, now - 10, now - 10 if repeated else None))
+            center._audit(incident_id, 'incident_created', 'fixture', {})
+            if repeated:
+                center._audit(incident_id, 'incident_repeated', 'fixture', {})
+    assert center._connection.execute(
+        "SELECT count(*) FROM incidents WHERE kind='incident' AND state IN ('open','acknowledged','snoozed')"
+    ).fetchone()[0] == 0
+    return time.time()
+
+
+def test_weekly_digest_counts_all_repeat_groups_but_console_examples_stay_bounded(digest, monkeypatch):
+    from notification_center.open_incidents import console_overview
+    center, worker, sent = digest
+    now = _seed_closed_week(center)
+    monkeypatch.setenv('NOTICEPLACE_WEEKLY_SUMMARY', '1')
+    console = console_overview(center, now=now)['owner_week']
+    assert len(console['repeated']) == 5
+
+    monkeypatch.setenv('NOTICEPLACE_WEEKLY_DIGEST_SEND', '1')
+    delivery = worker({'notify': {'chat_id': '-100123', 'message_thread_id': 7}})
+    first = delivery.claim_due(channel_group='message')
+    assert len(first) == 1
+    delivery.deliver(first[0])
+    assert len(sent) == 1
+    payload = sent[0][1]
+    assert payload['weekly_summary']['repeated_cause_count'] == 6
+    assert payload['weekly_summary']['resolved_count'] == 6
+    assert payload['weekly_summary']['unrepaired_count'] == 1
+    assert 'fixture memory' not in str(payload)
+    assert delivery.claim_due(channel_group='message') == []
+
+
+def test_weekly_digest_does_not_call_quiet_closure_open_or_confirmed_repair(digest, monkeypatch):
+    center, worker, sent = digest
+    _seed_closed_week(center)
+    monkeypatch.setenv('NOTICEPLACE_WEEKLY_DIGEST_SEND', '1')
+    delivery = worker({'notify': {'chat_id': '-100123', 'message_thread_id': 7}})
+    first = delivery.claim_due(channel_group='message')
+    assert len(first) == 1
+    delivery.deliver(first[0])
+    assert len(sent) == 1
+    body = sent[0][1]['incident']['body']
+    assert 'Устранено инцидентов: 6.' in body
+    assert 'Без подтверждения исправления: 1.' in body
+    assert 'Незакрытых причин' not in body
+
+
 def test_pure_digest_policy_and_schedule():
     from datetime import datetime, timezone
     from notification_center.weekly_digest import settings, week_due, owner_route, route_matches, public_summary, pinned_owner_route
@@ -155,8 +217,8 @@ def test_pure_digest_policy_and_schedule():
     assert route_matches({'chat_id': '-100123', 'topic_id': '7'}, route)
     assert not route_matches({'chat_id': '-100123'}, route)
     value = public_summary({'resolved_count': 1, 'average_repair_minutes': 2, 'unrepaired_count': 1,
-                            'repeated': [{'title': 'secret'}], 'unrepaired': ['secret']})
-    assert value == {'resolved_count': 1, 'average_repair_minutes': 2, 'unrepaired_count': 1, 'repeated_cause_count': 1}
+                            'repeated_cause_count': 6, 'repeated': [{'title': 'secret'}], 'unrepaired': ['secret']})
+    assert value == {'resolved_count': 1, 'average_repair_minutes': 2, 'unrepaired_count': 1, 'repeated_cause_count': 6}
 
 
 @pytest.mark.parametrize('chat,topic', [(None, '7'), ('-100456', '7'), ('-100123', None), ('-100123', '8')])
