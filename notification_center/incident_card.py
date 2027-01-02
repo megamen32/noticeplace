@@ -91,6 +91,10 @@ def question_rows(codec: Any, request: Mapping[str, Any]) -> list[list[dict[str,
 
 def render(payload: Mapping[str, Any], codec: Any = None) -> tuple[str, dict[str, Any]]:
     incident = payload['incident']
+    weekly_summary = payload.get('weekly_summary')
+    if isinstance(weekly_summary, Mapping):
+        from .open_incidents import _weekly_summary_text
+        return truncate_utf16(_weekly_summary_text(weekly_summary), 4000), {'inline_keyboard': []}
     outcome = payload.get('health_outcome') or {}
     session = payload.get('ai_session') or payload.get('health_session') or {}
     # A recorded native launch outranks producer display metadata. Display-only

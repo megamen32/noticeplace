@@ -186,9 +186,12 @@ def telegram_mode(incident: dict[str, Any]) -> str:
 def telegram_mode_for_payload(payload: Mapping[str, Any]) -> str:
     """Resolve the delivery mode with the card's interactive content.
 
+    A weekly owner digest is an owner notification, not routine log noise.
     A question or plan keyboard makes the card a «Решения» card regardless of
     the incident severity: the owner must always see the buttons.
     """
+    if isinstance(payload.get("weekly_summary"), Mapping):
+        return "notify"
     if (payload.get('health_outcome') or {}).get('options') or any(payload.get(key) for key in ("human_question", "choices", "health_plans", "health_session")):
         return "decisions"
     # Exact existing-card outcomes pass the server-side admission gate and
@@ -1219,9 +1222,17 @@ class DeliveryWorker:
 
     def claim_due(self, limit: int = 20, channel_group: str | None = None) -> list[dict[str, Any]]:
         """Claim a bounded batch without blocking the dispatcher heartbeat."""
+        if channel_group in (None, "message"):
+            from .open_incidents import schedule_weekly_summary
+            schedule_weekly_summary(self._center)
         deliveries = self._center.claim_due_deliveries(lease_seconds=self._lease_seconds, limit=limit, channel_group=channel_group)
         self._center.mark_dispatcher_healthy()
         return deliveries
+
+    def _close_weekly_summary(self, payload: Mapping[str, Any]) -> None:
+        if isinstance(payload.get("weekly_summary"), Mapping):
+            from .open_incidents import close_weekly_summary
+            close_weekly_summary(self._center, str(payload["incident"]["id"]))
 
     def _matrix_delay_seconds(self, severity: str) -> float:
         if severity == "critical":
@@ -1576,6 +1587,7 @@ class DeliveryWorker:
                     attempt=delivery.get("attempt"),
                     result=send_result if isinstance(send_result, dict) else None,
                 )
+                self._close_weekly_summary(payload)
                 if delivery["channel"] == "telegram.main":
                     self._after_telegram_delivery(delivery, incident)
                 return
@@ -1612,6 +1624,7 @@ class DeliveryWorker:
                     claimed_at=delivery.get("claimed_at"), attempt=delivery.get("attempt"),
                     result=result if isinstance(result, Mapping) else None,
                 )
+                self._close_weekly_summary(payload)
                 return
             elif (str(delivery['channel']) in {'matrix.call','telegram.call'}
                   and call_chain_metadata(delivery)):

@@ -3530,7 +3530,9 @@ class NotificationCenter:
             incident = self._row(self._connection.execute(
                 "SELECT severity, event_type FROM incidents WHERE id = ?", (incident_id,)
             ).fetchone())
-            if self._pending_operator_question(incident_id) or ((target or {}).get('health_outcome') or {}).get('options'):
+            if isinstance(target, Mapping) and isinstance(target.get('weekly_summary'), Mapping):
+                mode = 'notify'
+            elif self._pending_operator_question(incident_id) or ((target or {}).get('health_outcome') or {}).get('options'):
                 mode = 'decisions'
             elif incident and (self._manual_card_update_allowed(incident_id, channel, target)
                                or self._resolved_card_update_allowed(incident_id, channel, target)):
@@ -7138,6 +7140,8 @@ class NotificationCenter:
                 target = None
             if isinstance(target, dict):
                 payload["target"] = target
+                if isinstance(target.get("weekly_summary"), dict):
+                    payload["weekly_summary"] = target["weekly_summary"]
                 incident_model = self._delivery_incident_model(target)
                 if isinstance(target.get("health_session"), dict) or isinstance(target.get("health_outcome"), dict):
                     confirmed_card = self.original_telegram_card(str(incident["id"]))

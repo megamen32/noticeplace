@@ -1,9 +1,13 @@
-"""Small, side-effect-free rules for ending and presenting open incidents."""
+"""Rules for ending, presenting, and durably scheduling open-incident summaries."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
+import time
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 
 DAY = 86400.0
@@ -156,3 +160,110 @@ def owner_week(week):
     return {'repeated': repeated[:5], 'resolved_count': count,
             'average_repair_minutes': round(float(average) / 60, 1) if count and average is not None else None,
             'unrepaired_count': unrepaired_count, 'unrepaired': titles}
+
+
+WEEKLY_SUMMARY_EVENT = 'noticeplace.weekly_summary'
+WEEKLY_SUMMARY_CHANNELS = frozenset({'telegram.main', 'telegram.message'})
+
+
+def _weekly_summary_channel() -> str | None:
+    channel = os.getenv('NOTICEPLACE_WEEKLY_SUMMARY_CHANNEL', 'telegram.main').strip()
+    if (channel in WEEKLY_SUMMARY_CHANNELS
+            or channel.startswith('telegram.consumer:')
+            or channel.endswith('.message')):
+        return channel
+    return None
+
+
+def _weekly_summary_due(now: float) -> tuple[str, float] | None:
+    current = datetime.fromtimestamp(float(now), timezone.utc)
+    try:
+        weekday = int(os.getenv('NOTICEPLACE_WEEKLY_SUMMARY_WEEKDAY', '0'))
+        hour = int(os.getenv('NOTICEPLACE_WEEKLY_SUMMARY_HOUR', '9'))
+        minute = int(os.getenv('NOTICEPLACE_WEEKLY_SUMMARY_MINUTE', '0'))
+    except ValueError:
+        return None
+    if not 0 <= weekday <= 6 or not 0 <= hour <= 23 or not 0 <= minute <= 59:
+        return None
+    week_start = current.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=current.weekday())
+    due = week_start + timedelta(days=weekday, hours=hour, minutes=minute)
+    if current < due:
+        return None
+    return current.strftime('%G-W%V'), due.timestamp()
+
+
+def _weekly_summary_text(summary: Mapping[str, Any]) -> str:
+    lines = ['Еженедельная сводка NoticePlace']
+    lines.append(f"Закрыто инцидентов: {int(summary.get('resolved_count') or 0)}.")
+    average = summary.get('average_repair_minutes')
+    if average is not None:
+        lines.append(f"Среднее время исправления: {average} мин.")
+    lines.append(f"Незакрытых причин: {int(summary.get('unrepaired_count') or 0)}.")
+    repeated = summary.get('repeated') or []
+    if repeated:
+        lines.append('Повторяющиеся причины:')
+        lines.extend(f"• {item.get('title', 'Без названия')} — {int(item.get('count') or 0)}"
+                     for item in repeated[:5] if isinstance(item, Mapping))
+    unrepaired = summary.get('unrepaired') or []
+    if unrepaired:
+        lines.append('Открытые причины:')
+        lines.extend(f'• {title}' for title in unrepaired[:5])
+    return '\n'.join(lines)
+
+
+def schedule_weekly_summary(center: Any, *, now: float | None = None) -> str | None:
+    # This is deliberately opt-in; the existing console flag is the switch.
+    if os.getenv('NOTICEPLACE_WEEKLY_SUMMARY') != '1':
+        return None
+    channel = _weekly_summary_channel()
+    current = time.time() if now is None else float(now)
+    due = _weekly_summary_due(current)
+    if channel is None or due is None:
+        return None
+    week_key, _ = due
+    with center._lock, center._connection:
+        existing = center._connection.execute(
+            'SELECT id FROM deliveries WHERE delivery_key LIKE ? ORDER BY created_at LIMIT 1',
+            (f'weekly_summary:{week_key}:%',),
+        ).fetchone()
+        if existing is not None:
+            return str(existing['id'])
+        summary = console_overview(center, now=current).get('owner_week') or {
+            'repeated': [], 'resolved_count': 0, 'average_repair_minutes': None,
+            'unrepaired_count': 0, 'unrepaired': [],
+        }
+        incident_id = f'weekly_summary:{week_key}'
+        center._connection.execute(
+            'INSERT INTO incidents(id,project,recipient,kind,severity,title,body,dedup_key,state,occurrences,'
+            'created_at,updated_at,last_signal_at,event_type,producer,plugin) '
+            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (incident_id, 'noticeplace', 'owner', 'notification', 'notice',
+             'Еженедельная сводка NoticePlace', _weekly_summary_text(summary), incident_id,
+             'open', 1, current, current, current, WEEKLY_SUMMARY_EVENT, 'noticeplace', 'weekly'),
+        )
+        delivery_key = f'weekly_summary:{week_key}:{channel}'
+        delivery_id = 'dlv_' + hashlib.sha256(delivery_key.encode()).hexdigest()
+        target = json.dumps({'weekly_summary': summary}, ensure_ascii=False, sort_keys=True)
+        center._connection.execute(
+            'INSERT INTO deliveries(id,incident_id,channel,delivery_key,due_at,status,attempt,target_json,created_at,updated_at) '
+            "VALUES(?,?,?,?,?,'queued',0,?,?,?)",
+            (delivery_id, incident_id, channel, delivery_key, current, target, current, current),
+        )
+        center._audit(incident_id, 'delivery_scheduled', 'weekly-summary',
+                      {'delivery_id': delivery_id, 'channel': channel, 'week': week_key})
+        return delivery_id
+
+
+def close_weekly_summary(center: Any, incident_id: str) -> None:
+    with center._lock, center._connection:
+        row = center._connection.execute(
+            'SELECT state,event_type FROM incidents WHERE id=?', (incident_id,)
+        ).fetchone()
+        if row is None or row['event_type'] != WEEKLY_SUMMARY_EVENT or row['state'] != 'open':
+            return
+        now = time.time()
+        center._connection.execute(
+            "UPDATE incidents SET state='resolved',resolved_at=?,updated_at=? WHERE id=? AND state='open'",
+            (now, now, incident_id),
+        )
+        center._audit(incident_id, 'weekly_summary_delivered', 'weekly-summary', {})
